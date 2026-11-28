@@ -6,6 +6,7 @@ import hashlib
 import json
 import logging
 import math
+import socket
 import ssl
 import sys
 import urllib.error
@@ -53,6 +54,11 @@ USAGE_PROBE_SYSTEM = "You are Claude Code, Anthropic's official CLI for Claude."
 USAGE_PROBE_SCOPED_MODELS = {"claude-fable-5-1": "7d_oi"}
 
 _logger = logging.getLogger("ccswap")
+
+# Refresh failures that happen before any byte of the request is written: the
+# name did not resolve, the connection was refused, or the TLS handshake
+# rejected the certificate.
+_NEVER_SENT = (socket.gaierror, ConnectionRefusedError, ssl.SSLCertVerificationError)
 
 
 def extract_access_token(credentials: str) -> str | None:
@@ -342,15 +348,31 @@ def try_refresh_oauth_credentials(
             _warn_grant_fate_unknown(credentials, f"HTTP {e.code}")
         return RefreshOutcome(None, "transient")
     except urllib.error.URLError as e:
-        # The request did not go out whole: urllib wraps resolve, connect, TLS
-        # and send failures in URLError and leaves a failure while reading the
-        # reply unwrapped. No grant was spent, so this stays quiet.
-        _logger.debug("OAuth refresh not sent: %r", e)
+        # urllib wraps every failure before the reply is read in URLError:
+        # name lookup, connect, TLS and writing the request. A failure while
+        # reading the reply arrives unwrapped, below.
+        reason = e.reason
+        what = reason if isinstance(reason, str) else type(reason).__name__
+        if isinstance(reason, (str, *_NEVER_SENT)):
+            # Nothing reached the server, so no grant can have been spent.
+            # The ordinary offline case; it stays quiet.
+            _logger.debug("OAuth refresh not sent: %s", what)
+        else:
+            # A timeout or a reset here can be the connect or the write, and
+            # the exception does not say which. INFO, because the default log
+            # keeps it and it is not a reason for alarm.
+            _logger.info(
+                "OAuth refresh for %s failed while connecting or sending "
+                "(%s); whether the request reached the server is unknown.",
+                credential_fingerprint(credentials)[:19],
+                what,
+            )
         return RefreshOutcome(None, "transient")
     except Exception as e:
         # The request went out and no usable reply came back: a timeout or
-        # reset while waiting, or a reply that could not be read.
-        _logger.debug("OAuth refresh failed: %r", e)
+        # reset while waiting, or a reply that could not be read. The type
+        # name only: a decode error's repr holds the reply bytes.
+        _logger.debug("OAuth refresh failed: %s", type(e).__name__)
         _warn_grant_fate_unknown(credentials, type(e).__name__)
         return RefreshOutcome(None, "transient")
 
