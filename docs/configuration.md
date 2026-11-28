@@ -30,6 +30,7 @@ ccswap config set usage.wasteWarningHours 6 # warn within this many hours of the
 ccswap config set usage.wasteWarningPct 40  # and only when at least this pct is unused (1 to 100)
 ccswap config set usage.headerProbe true    # opt-in: setup-token usage via a 1-token request (see add-token)
 ccswap config set usage.fableProbe true     # opt-in: also their Fable weekly limit, via a 1-token Fable request
+ccswap config set usage.requestLog true    # opt-in: log one line per usage request (slot, token tag, request id, cf-ray)
 ccswap config unset autoswitch.threshold   # back to the default
 ccswap config path                         # where settings.json lives
 ```
