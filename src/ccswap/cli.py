@@ -1342,7 +1342,8 @@ def _config_command(argv: list[str]) -> None:
 
     Pre-dispatched before the main parser is built, like `run` and `auto`
     (same limitation: `config` must be the first argument). Edits
-    settings.json in the backup root with strict validation — unlike loading,
+    settings.json in the backup root (or settings.local.json once someone has
+    created it) with strict validation — unlike loading,
     which forgivingly clamps — so a typo'd key or out-of-range value errors
     loudly here instead of silently degrading at `cswap auto` time. `list`
     also names the keys a hand edit left in the file that nothing reads.
@@ -1356,7 +1357,7 @@ def _config_command(argv: list[str]) -> None:
         parse_setting_value,
         set_setting,
         setting_spec,
-        settings_path,
+        settings_write_path,
         unrecognized_keys,
         unset_setting,
     )
@@ -1384,7 +1385,7 @@ Examples:
   ccswap config unset autoswitch.threshold   # back to the default
   ccswap config set claude.statusline on     # ccswap statusline in Claude Code
   ccswap config set claude.mod on            # install the ccswap mod
-  ccswap config path                         # where settings.json lives
+  ccswap config path                         # the file `set` writes
         """,
     )
     parser.add_argument(
@@ -1416,7 +1417,11 @@ Examples:
     p_set.add_argument("value", metavar="VALUE")
     p_unset = sub.add_parser("unset", help="Remove one setting (revert to the default)")
     p_unset.add_argument("key", metavar="KEY")
-    sub.add_parser("path", help="Print the settings.json location")
+    sub.add_parser(
+        "path",
+        help="Print the file `set` writes (settings.json, or "
+        "settings.local.json once it exists)",
+    )
 
     args = parser.parse_args(argv)
     json_mode = bool(getattr(args, "json", False))
@@ -1433,14 +1438,14 @@ Examples:
         root = switcher.backup_dir
 
         if action == "path":
-            print(settings_path(root))
+            print(settings_write_path(root))
         elif action == "list":
             rows = effective_settings(root)
             ignored = unrecognized_keys(root)
             if json_mode:
                 payload = {
                     "schemaVersion": 1,
-                    "path": str(settings_path(root)),
+                    "path": str(settings_write_path(root)),
                     "settings": [
                         {"key": spec.dotted, "value": value, "isSet": is_set}
                         for spec, value, is_set in rows
@@ -1528,15 +1533,31 @@ Examples:
             if args.key == "credentials.backend":
                 switcher._refuse_leaving_file_backend()
             if unset_setting(root, args.key):
-                default = setting_spec(args.key).default
-                print(f"{args.key} unset (default: {format_setting_value(default)})")
+                spec = setting_spec(args.key)
+                value, is_set = next(
+                    (v, s) for sp, v, s in effective_settings(root) if sp is spec
+                )
+                # With settings.local.json in play, settings.json may still set it.
+                now = (
+                    f"now {format_setting_value(value)}, from settings.json"
+                    if is_set
+                    else f"default: {format_setting_value(spec.default)}"
+                )
+                print(f"{args.key} unset ({now})")
                 if args.key == "credentials.backend":
                     print(dimmed(
                         "Restart any running ccswap auto, menubar, or TUI instance "
                         "to use the new credential backend."
                     ))
             else:
-                print(muted(f"{args.key} is not set; nothing to do"), file=sys.stderr)
+                spec = setting_spec(args.key)
+                from_base = any(s for sp, _, s in effective_settings(root) if sp is spec)
+                why = (
+                    "is set in settings.json, which this command does not write"
+                    if from_base
+                    else "is not set"
+                )
+                print(muted(f"{args.key} {why}; nothing to do"), file=sys.stderr)
     except ClaudeSwitchError as e:
         if json_mode:
             print(json.dumps(error_envelope(e), indent=2))

@@ -35,7 +35,7 @@ from ccswap.settings import (
     _read_raw_for_write,
     atomic_write_json,
     settings_lock,
-    settings_path,
+    settings_write_path,
 )
 
 _logger = logging.getLogger("ccswap")
@@ -145,7 +145,7 @@ def _saved_previous(raw: dict, slot: str) -> dict | None:
 def _update_ccswap_section(backup_root: Path, slot: str, entry: dict | None) -> None:
     """Save ``entry`` for ``slot`` (``None`` clears it), re-reading settings.json under its lock."""
     with settings_lock(backup_root):
-        raw = _read_raw_for_write(settings_path(backup_root))
+        raw = _read_raw_for_write(settings_write_path(backup_root))
         section = raw.get(_SECTION)
         if not isinstance(section, dict):
             section = {}
@@ -167,7 +167,7 @@ def _update_ccswap_section(backup_root: Path, slot: str, entry: dict | None) -> 
         else:
             raw.pop(_SECTION, None)
         raw["schemaVersion"] = raw.get("schemaVersion", SETTINGS_SCHEMA_VERSION)
-        atomic_write_json(settings_path(backup_root), raw)
+        atomic_write_json(settings_write_path(backup_root), raw)
 
 
 def statusline_installed() -> bool:
@@ -201,7 +201,7 @@ def uninstall_statusline(backup_root: Path) -> str:
         return "Claude statusline is not ccswap's; left unchanged"
     # Strict read before touching Claude's file: a corrupt ccswap settings
     # file must fail here, not after the user's statusLine is gone.
-    raw = _read_raw_for_write(settings_path(backup_root))
+    raw = _read_raw_for_write(settings_write_path(backup_root))
     slot = _slot(path)
     previous = _saved_previous(raw, slot)
     if previous is None:

@@ -723,16 +723,11 @@ class SettingsScreen(Screen):
 
     def _in_file(self, action_id: str) -> bool:
         """Whether settings.json sets this row's key (else it is the default)."""
-        import json
-
-        from ccswap.settings import settings_path
+        from ccswap.settings import _read_raw, settings_path
 
         section, _dot, name = _CONFIG_KEYS.get(action_id, ".").partition(".")
-        try:
-            raw = json.loads(settings_path(self.app.switcher_for("claude").backup_dir).read_text())
-        except (OSError, ValueError):
-            return False
-        node = raw.get(section) if isinstance(raw, dict) else None
+        raw = _read_raw(settings_path(self.app.switcher_for("claude").backup_dir))
+        node = raw.get(section)
         return isinstance(node, dict) and name in node
 
     def _set_row_editing(self, on: bool) -> None:

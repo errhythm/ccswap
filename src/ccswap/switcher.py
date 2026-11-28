@@ -105,7 +105,7 @@ from ccswap.settings import (
     load_ui_settings,
     load_usage_settings,
     parse_window_selection,
-    settings_path,
+    settings_stamp,
 )
 from ccswap.usage_store import (
     FetchRecord,
@@ -2296,11 +2296,7 @@ class ClaudeAccountSwitcher:
         if self._poll_inputs_override is not None:
             threshold, models, windows = self._poll_inputs_override
             return threshold, models, windows, dict(self._poll_gate_overrides or {})
-        path = settings_path(self.backup_dir)
-        try:
-            mtime: float | None = path.stat().st_mtime
-        except OSError:
-            mtime = None
+        mtime = settings_stamp(self.backup_dir)
         if self._poll_inputs_cache is not None and self._poll_inputs_cache[0] == mtime:
             return self._poll_inputs_cache[1]
         loaded = load_settings(self.backup_dir)
@@ -2322,13 +2318,9 @@ class ClaudeAccountSwitcher:
         return threshold, models, windows
 
     def _usage_settings(self) -> UsageSettings:
-        """The ``usage`` section of the settings file (reloaded only when it
-        changes — one stat per fetch)."""
-        path = settings_path(self.backup_dir)
-        try:
-            mtime: float | None = path.stat().st_mtime
-        except OSError:
-            mtime = None
+        """The ``usage`` section of the settings files (reloaded only when
+        either changes; two stats per fetch)."""
+        mtime = settings_stamp(self.backup_dir)
         cache = getattr(self, "_usage_settings_cache", None)
         if cache is not None and cache[0] == mtime:
             return cache[1]
