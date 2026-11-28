@@ -1367,7 +1367,7 @@ def effective_settings(
 
     "Set" means the key is present in the merged settings.json plus
     settings.local.json — an explicit value equal to the default still counts
-    — so `cswap config`'s "(default)" marker reflects the files, not value
+    — so `ccswap config`'s "(default)" marker reflects the files, not value
     equality. Action keys report Claude Code's
     live state instead, "set" when on. ``only`` limits the rows to one key,
     so a single lookup doesn't shell out to `claude plugin list` for nothing.

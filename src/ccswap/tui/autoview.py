@@ -33,6 +33,7 @@ from ccswap.autoswitch import (
 from ccswap.codex_autoswitch import CodexAutoSwitchEngine
 from ccswap.i18n import localize_bindings, mark
 from ccswap.models import AccountsSnapshot
+from ccswap.oauth import window_reset_passed
 from ccswap.settings import (
     SETTING_SPECS,
     effective_model_names,
@@ -580,8 +581,15 @@ class AutoScreen(Screen):
         for acc in snap.accounts:
             if acc.number == active_number or not acc.switchable:
                 continue
+            # A window past its reset has no figure (it describes a window
+            # that ended); with none left the row reads as usage unknown.
+            last_good = acc.usage.last_good
+            if isinstance(last_good, dict):
+                last_good = {
+                    k: v for k, v in last_good.items() if not window_reset_passed(v)
+                }
             pct = binding_pct(
-                acc.usage.last_good,
+                last_good,
                 models,
                 windows,
                 gate_thresholds=overrides or None,

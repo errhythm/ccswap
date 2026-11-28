@@ -130,6 +130,16 @@ class TestStatusline:
         ci.uninstall_statusline(root)
         assert _read(path) == {"statusLine": None}
 
+    def test_uninstall_restores_previous_saved_before_local_settings(self, env):
+        # Installed with only settings.json; settings.local.json came later.
+        path, root = env
+        _write(path, {"statusLine": CUSTOM})
+        ci.install_statusline(root)
+        _write(root / "settings.local.json", {})
+        ci.uninstall_statusline(root)
+        assert _read(path)["statusLine"] == CUSTOM
+        assert "claude" not in _read(root / "settings.json")
+
     def test_uninstall_leaves_foreign_statusline_alone(self, env):
         path, root = env
         _write(path, {"statusLine": CUSTOM})

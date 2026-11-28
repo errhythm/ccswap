@@ -35,6 +35,7 @@ from ccswap.settings import (
     _read_raw_for_write,
     atomic_write_json,
     settings_lock,
+    settings_path,
     settings_write_path,
 )
 
@@ -142,10 +143,14 @@ def _saved_previous(raw: dict, slot: str) -> dict | None:
     return entry if isinstance(entry, dict) and "value" in entry else None
 
 
-def _update_ccswap_section(backup_root: Path, slot: str, entry: dict | None) -> None:
-    """Save ``entry`` for ``slot`` (``None`` clears it), re-reading settings.json under its lock."""
+def _update_ccswap_section(
+    backup_root: Path, slot: str, entry: dict | None, path: Path | None = None
+) -> None:
+    """Save ``entry`` for ``slot`` (``None`` clears it) in ``path`` (default:
+    the settings write path), re-reading it under the settings lock."""
+    path = path or settings_write_path(backup_root)
     with settings_lock(backup_root):
-        raw = _read_raw_for_write(settings_write_path(backup_root))
+        raw = _read_raw_for_write(path)
         section = raw.get(_SECTION)
         if not isinstance(section, dict):
             section = {}
@@ -167,7 +172,7 @@ def _update_ccswap_section(backup_root: Path, slot: str, entry: dict | None) -> 
         else:
             raw.pop(_SECTION, None)
         raw["schemaVersion"] = raw.get("schemaVersion", SETTINGS_SCHEMA_VERSION)
-        atomic_write_json(settings_write_path(backup_root), raw)
+        atomic_write_json(path, raw)
 
 
 def statusline_installed() -> bool:
@@ -200,16 +205,21 @@ def uninstall_statusline(backup_root: Path) -> str:
     if not _is_ours(data.get("statusLine")):
         return "Claude statusline is not ccswap's; left unchanged"
     # Strict read before touching Claude's file: a corrupt ccswap settings
-    # file must fail here, not after the user's statusLine is gone.
-    raw = _read_raw_for_write(settings_write_path(backup_root))
+    # file must fail here, not after the user's statusLine is gone. Both
+    # files: the install may predate settings.local.json, so the saved
+    # statusline can sit in settings.json.
+    write_path = settings_write_path(backup_root)
+    own_paths = list(dict.fromkeys((write_path, settings_path(backup_root))))
     slot = _slot(path)
-    previous = _saved_previous(raw, slot)
+    saved = [_saved_previous(_read_raw_for_write(p), slot) for p in own_paths]
+    previous = next((e for e in saved if e is not None), None)
     if previous is None:
         del data["statusLine"]
     else:
         data["statusLine"] = previous["value"]
     _write_claude_settings(path, data, text)
-    _update_ccswap_section(backup_root, slot, None)
+    for own in own_paths:
+        _update_ccswap_section(backup_root, slot, None, own)
     if previous is None:
         return "Claude statusline off"
     return "Claude statusline off (previous statusline restored)"

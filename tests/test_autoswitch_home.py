@@ -205,3 +205,20 @@ def test_per_gate_override_keeps_home_out(temp_home):
     outcome = h.tick_with_usage({"1": _usage7(10, 65), "2": _usage7(10, 10)})
     assert outcome is TickOutcome.NO_ACTION
     assert h.active_number() == 2
+
+
+def test_no_return_on_a_frozen_home_reading(temp_home):
+    # Home's refresh is being refused (429) and its poll is not due: the store
+    # still serves the old 70%, which only bounds usage from below.
+    from ccswap.usage_store import UsageEntry
+
+    h = _harness(temp_home)
+    now = h.clock.now
+    home = UsageEntry(
+        last_good=_usage(70), fetched_at=now - 900, age_s=900.0,
+        consecutive_failures=3, last_error="http-429",
+        backoff_until=now + 3000, next_poll_at=now + 3000, trust_extended=True,
+    )
+    active = UsageEntry(last_good=_usage(30), fetched_at=now, age_s=0.0)
+    assert h.tick_with_entries({"1": home, "2": active}) is TickOutcome.NO_ACTION
+    assert h.active_number() == 2

@@ -10,6 +10,7 @@ thread worker: the Claude selector reads the sequence file.
 from __future__ import annotations
 
 import re
+import time
 from dataclasses import dataclass
 from datetime import datetime
 from functools import partial
@@ -114,7 +115,7 @@ def up_next(
         )
     }
     tightest = None  # (pct - gate, window, gate)
-    for window in account_windows(active.usage.last_good):
+    for window in account_windows(active.usage.last_good, now=time.time()):
         if window.pct is None or window.label == "$$":
             continue
         if ("weekly" if window.label == "wk" else window.label.lower()) not in watched:

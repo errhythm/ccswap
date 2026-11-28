@@ -2025,6 +2025,11 @@ class AutoSwitchEngine:
             if not recovered(fresh_headroom.get(home), fresh_policy.get(home)):
                 self._home_blocked(None)
                 return None
+        # A refresh failed since home's last success: the store can keep a
+        # 429-frozen figure trusted, and returning on it re-enters the blind
+        # account the engine just left as `active-stale`.
+        if stored is None or stored.consecutive_failures:
+            return None
         email = self.switcher.account_email(home)
         left = (
             headroom.get(current),
