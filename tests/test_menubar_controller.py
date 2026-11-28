@@ -625,3 +625,28 @@ def test_quiesce_waits_for_a_refresh_and_refuses_while_one_runs(env):
     threading.Timer(0.3, engine_gate.set).start()
     assert ctl.quiesce(wait=5) is True and done == [1] and len(stopped) == 1
     assert not ctl._engine_threads["claude"].is_alive()  # waited for, not given up on
+
+
+def test_window_past_its_reset_has_no_figure_in_the_payload():
+    """The stored figure describes the window that ended: ``pct`` goes null and
+    the pace fields with it, the reset time stays for the popover to print."""
+    import time as _time
+    from datetime import datetime, timedelta, timezone
+
+    now = _time.time()
+
+    def at(seconds: float) -> str:
+        return (datetime.fromtimestamp(now, tz=timezone.utc) + timedelta(seconds=seconds)).isoformat()
+
+    row = {"windows": [
+        {"id": "5h", "pct": 19.0, "resetsAt": at(-3600)},
+        {"id": "7d", "pct": 95.0, "resetsAt": at(-86400), "expectedPct": 10.0, "aheadOfPace": True,
+         "projectedExhaustionAt": at(100), "willLastToReset": False},
+        {"id": "model:Fable", "pct": 22.0, "resetsAt": at(3 * 86400), "expectedPct": 30.0},
+        {"id": "weekly", "pct": 0.0, "resetsAt": None},
+    ]}
+    five, seven, fable, bare = mc._blank_passed_windows(row, now)["windows"]
+    assert five["pct"] is None and five["resetsAt"]
+    assert seven["pct"] is None and not set(seven) & set(mc._PACE_FIELDS)
+    assert fable["pct"] == 22.0 and fable["expectedPct"] == 30.0
+    assert bare["pct"] == 0.0

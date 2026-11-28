@@ -7,6 +7,12 @@ sections, plus ``claude`` (the statusline saved by ``claude_integration``);
 other sections can be added additively.
 Unknown keys (future fields, other tools' experiments) survive a round trip.
 
+``settings.local.json`` beside it is opt-in: once someone creates it, it
+overrides ``settings.json`` (a section present in both merges key by key, local
+wins; any other value is replaced) and takes every write, so a version-controlled
+``settings.json`` is left alone. ``settings_write_path`` names the file a write
+lands in.
+
 Reading is forgiving — a missing or corrupt file yields defaults with a logged
 warning, never a crash — so a bad hand edit degrades to default behavior.
 A key nothing reads (a typo, or a key from another version) is kept in the
@@ -33,6 +39,7 @@ from ccswap.locking import FileLock
 
 SETTINGS_SCHEMA_VERSION = 1
 SETTINGS_FILENAME = "settings.json"
+LOCAL_SETTINGS_FILENAME = "settings.local.json"
 
 _logger = logging.getLogger("ccswap")
 
@@ -176,6 +183,10 @@ class UsageSettings:
     show its row. A second opt-in because it spends Fable quota, which
     agreeing to a Haiku token did not cover. It acts only with
     ``header_probe`` on.
+
+    ``request_log``: log one INFO line per usage endpoint request (outcome,
+    slot, a token tag, process, request and cf-ray ids) so a 429 can be traced
+    to what sent it. Off by default; it adds no request.
     """
 
     header_probe: bool = False
@@ -185,6 +196,7 @@ class UsageSettings:
     waste_warning_hours: int = 6
     waste_warning_pct: int = 40
     fable_probe: bool = False
+    request_log: bool = False
 
 
 TITLE_PCT_CHOICES: tuple[str, ...] = ("off", "5h", "7d", "both")
@@ -408,6 +420,10 @@ SETTING_SPECS: dict[str, SettingSpec] = {
             help="With usage.headerProbe, also read Fable's weekly limit from a 1-token Fable request (opt-in: uses Fable quota)",
         ),
         SettingSpec(
+            "usage", "requestLog", "request_log", "bool",
+            help="Log one line per usage request (slot, token tag, request id, cf-ray) to trace a 429 (opt-in)",
+        ),
+        SettingSpec(
             "usage", "wasteWarning", "waste_warning", "bool",
             help="Warn shortly before a weekly window resets with much of it unused",
         ),
@@ -526,6 +542,34 @@ def settings_lock(backup_root: Path) -> FileLock:
 
 def settings_path(backup_root: Path) -> Path:
     return backup_root / SETTINGS_FILENAME
+
+
+def settings_stamp(backup_root: Path) -> tuple[float | None, float | None]:
+    """Change token for the effective settings: both files' mtimes."""
+    stamp = []
+    for path in (settings_path(backup_root), backup_root / LOCAL_SETTINGS_FILENAME):
+        try:
+            stamp.append(path.stat().st_mtime)
+        except OSError:
+            stamp.append(None)
+    return tuple(stamp)
+
+
+def settings_write_path(backup_root: Path) -> Path:
+    """The file a settings write lands in: ``settings.local.json`` once someone
+    has created it, else ``settings.json``. ``lexists``: a dangling link counts,
+    as it does for ``atomic_write_json``."""
+    local = backup_root / LOCAL_SETTINGS_FILENAME
+    return local if os.path.lexists(local) else settings_path(backup_root)
+
+
+def _overlay(base: dict, local: dict) -> dict:
+    """``base`` with ``local`` laid over it, one level under each section."""
+    out = dict(base)
+    for key, value in local.items():
+        old = out.get(key)
+        out[key] = {**old, **value} if isinstance(value, dict) and isinstance(old, dict) else value
+    return out
 
 
 def parse_model_names(value: str | None) -> tuple[str, ...]:
@@ -805,8 +849,13 @@ def _clamped(settings: AutoSwitchSettings) -> AutoSwitchSettings:
 
 
 def _read_raw(path: Path) -> dict:
+    """``settings.json`` with the ``settings.local.json`` beside it laid over it."""
+    return _overlay(_read_file(path), _read_file(path.with_name(LOCAL_SETTINGS_FILENAME)))
+
+
+def _read_file(path: Path) -> dict:
     try:
-        raw = json.loads(path.read_text(encoding="utf-8"))
+        raw = json.loads(path.read_text(encoding="utf-8").strip() or "{}")
     except FileNotFoundError:
         return {}
     except (OSError, json.JSONDecodeError, UnicodeDecodeError) as e:
@@ -1022,7 +1071,7 @@ def save_menubar_settings(backup_root: Path, config: MenuBarConfig) -> None:
     Defaults stay out of the file so a later default change reaches everyone
     (the reason ``set_setting`` writes one key at a time).
     """
-    path = settings_path(backup_root)
+    path = settings_write_path(backup_root)
     default = MenuBarConfig()
     with settings_lock(backup_root):
         raw = _read_raw_for_write(path)
@@ -1136,9 +1185,9 @@ def load_usage_settings(backup_root: Path) -> UsageSettings:
 
 def save_settings(backup_root: Path, settings: AutoSwitchSettings) -> None:
     """Write the autoswitch section, preserving unknown keys and sections."""
-    path = settings_path(backup_root)
+    path = settings_write_path(backup_root)
     with settings_lock(backup_root):
-        raw = _read_raw(path)
+        raw = _read_file(path)
         raw["schemaVersion"] = raw.get("schemaVersion", SETTINGS_SCHEMA_VERSION)
         section = raw.get("autoswitch")
         if not isinstance(section, dict):
@@ -1246,7 +1295,7 @@ def _read_raw_for_write(path: Path) -> dict:
     except (OSError, UnicodeDecodeError) as e:
         raise ConfigError(f"could not read {path}: {e}") from e
     try:
-        raw = json.loads(text)
+        raw = json.loads(text.strip() or "{}")  # a touched, empty file is {}
     except json.JSONDecodeError as e:
         raise ConfigError(
             f"{path} is not valid JSON ({e}); fix or delete it before "
@@ -1275,7 +1324,7 @@ def set_setting(backup_root: Path, dotted_key: str, raw_value: str):
 
         set_enabled(backup_root, dotted_key, value)
         return value
-    path = settings_path(backup_root)
+    path = settings_write_path(backup_root)
     if spec.section == "menubar" and not isinstance(_read_raw_for_write(path).get("menubar"), dict):
         # Creating the section would skip the one-time import for good.
         # Outside the lock: the import writes through save_menubar_settings.
@@ -1293,9 +1342,9 @@ def set_setting(backup_root: Path, dotted_key: str, raw_value: str):
 
 
 def unset_setting(backup_root: Path, dotted_key: str) -> bool:
-    """Remove one key from settings.json; False if it wasn't set (no write)."""
+    """Remove one key from the file writes land in; False if not set there (no write)."""
     spec = setting_spec(dotted_key)
-    path = settings_path(backup_root)
+    path = settings_write_path(backup_root)
     with settings_lock(backup_root):
         raw = _read_raw_for_write(path)
         section = raw.get(spec.section)
@@ -1316,9 +1365,10 @@ def effective_settings(
 ) -> list[tuple[SettingSpec, object, bool]]:
     """(spec, effective value, explicitly set?) per key, in registry order.
 
-    "Set" means the key is present in the raw file — an explicit value equal
-    to the default still counts — so `cswap config`'s "(default)" marker
-    reflects the file, not value equality. Action keys report Claude Code's
+    "Set" means the key is present in the merged settings.json plus
+    settings.local.json — an explicit value equal to the default still counts
+    — so `cswap config`'s "(default)" marker reflects the files, not value
+    equality. Action keys report Claude Code's
     live state instead, "set" when on. ``only`` limits the rows to one key,
     so a single lookup doesn't shell out to `claude plugin list` for nothing.
     """

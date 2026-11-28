@@ -295,6 +295,20 @@ def reset_clock(window: dict | None, now: float) -> str | None:
     )
 
 
+def passed_reset_parts(
+    window: dict | None, now: float, *, tr: Callable[[str], str] = str
+) -> tuple[str, str | None] | None:
+    """``("reset 3h 5m ago", "Nov 26 03:42")`` for a window whose reset has
+    passed (``oauth.window_reset_passed``), else None: the stored figure then
+    describes the window that ended, and the row says when instead."""
+    if not oauth.window_reset_passed(window, now):
+        return None
+    reset_utc = datetime.fromisoformat(str(window["resets_at"]))
+    ago = tr("reset {duration} ago").format(duration=format_duration(now - reset_utc.timestamp()))
+    clock = oauth.reset_clock_string(reset_utc, datetime.fromtimestamp(now, tz=timezone.utc))
+    return ago, clock
+
+
 def window_reset_text(last_good: dict | None, key: str, now: float) -> str | None:
     """`reset_text` for one of the top-level 5h/7d windows."""
     if not isinstance(last_good, dict):

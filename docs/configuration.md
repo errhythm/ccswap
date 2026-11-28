@@ -2,7 +2,7 @@
 
 ## Configuration
 
-Tool preferences live in `settings.json` in the backup root; `ccswap config` reads and edits it with validation, so you never have to find the file or guess valid ranges.
+Tool preferences live in `settings.json` in the backup root; `ccswap config` reads and edits it with validation, so you never have to find the file or guess valid ranges. To keep a `settings.json` under version control untouched, create an untracked `settings.local.json` beside it: it overrides `settings.json`, and edits are then written to it alone.
 
 ```bash
 ccswap config                              # list effective settings ("(default)" = not set)
@@ -30,8 +30,9 @@ ccswap config set usage.wasteWarningHours 6 # warn within this many hours of the
 ccswap config set usage.wasteWarningPct 40  # and only when at least this pct is unused (1 to 100)
 ccswap config set usage.headerProbe true    # opt-in: setup-token usage via a 1-token request (see add-token)
 ccswap config set usage.fableProbe true     # opt-in: also their Fable weekly limit, via a 1-token Fable request
+ccswap config set usage.requestLog true    # opt-in: log one line per usage request (slot, token tag, request id, cf-ray)
 ccswap config unset autoswitch.threshold   # back to the default
-ccswap config path                         # where settings.json lives
+ccswap config path                         # the file `set` writes
 ```
 
 `ccswap config --help` lists every key with its valid range and default. Hand-editing the file still works — `ccswap config` is just a safer front door, and it points out any key in the file that nothing reads (a typo, say); `ccswap auto` logs the same keys when it starts. `list` and `get` take `--json` for scripting.

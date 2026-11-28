@@ -324,3 +324,36 @@ def test_tick_colour_follows_the_gate(pct, tick, expected):
         at = text.plain.index("┃")
         styles = [str(s.style) for s in text.spans if s.start <= at < s.end]
         assert styles == [getattr(palette, expected)]
+
+
+# ---------------------------------------------------------------------------
+# a window whose recorded reset has passed shows no figure
+# ---------------------------------------------------------------------------
+
+
+def _passed_entry() -> UsageEntry:
+    return _entry(
+        five_hour=_win(19, -(3 * 3600 + 330)),
+        seven_day=_win(22, 3 * 86400),
+        scoped=[{"name": "Fable", "pct": 100.0, "resets_at": _iso(-(3 * 3600 + 330))}],
+    )
+
+
+def test_window_past_its_reset_is_a_row_drawn_as_unknown():
+    five, seven, fable = overview.account_windows(_passed_entry().last_good, FROZEN)
+    assert (five.pct, five.extra) == (None, "")
+    assert seven.pct == 22.0
+    assert (fable.pct, fable.extra) == (None, "")  # no "(!)" for a window that ended
+    # Without a clock nothing is blanked (the sidebar names triggers from stored figures).
+    assert [w.pct for w in overview.account_windows(_passed_entry().last_good)] == [19.0, 22.0, 100.0]
+    acc = _acc(1, "a@x.com", _passed_entry(), active=True)
+    text = overview.account_block(
+        acc, "claude", width=132, now=FROZEN, palette=Palette.DARK
+    ).plain
+    assert "19%" not in text and "100%" not in text
+    assert "usage unknown" in text and "reset 3h 5m ago · " in text
+    assert "22%" in text and "resets 3d" in text
+    compact = overview.compact_block(
+        _acc(2, "b@x.com", _passed_entry()), "claude", width=132, now=FROZEN, palette=Palette.DARK
+    ).plain
+    assert "5h" in compact and "19%" not in compact and "(!)" not in compact

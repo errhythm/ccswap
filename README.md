@@ -30,7 +30,7 @@
 ## What it does
 
 - Keeps several Claude Code and Codex CLI logins side by side and switches the active one with `ccswap switch 2` or `ccswap codex switch 2`.
-- Shows every account's 5-hour, 7-day and Codex weekly usage with reset times in `ccswap list`.
+- Shows every account's 5-hour, 7-day and Codex weekly usage with reset times in `ccswap list`. A `last read 2h ago (http-429)` line above an account's numbers means its latest check failed, and a row reading `?   reset <time>` (a bare `?` in the menu bar) is a window that has reset since the numbers were read.
 - `ccswap auto` switches to the account with the most quota left once the active one crosses 90%, before the rate limit hits.
 - `ccswap run 2` starts Claude Code as account 2 in one terminal only, so two accounts work in parallel.
 - A full-screen dashboard (`ccswap`) on macOS, Linux and Windows, and an optional macOS menu bar app.

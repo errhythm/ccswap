@@ -53,8 +53,6 @@ from ccswap.menubar import (
     EngineStoppedEvent,
     MenuBarSettings,
     _adapt_snapshot,
-    _rolled_scoped_window,
-    _rolled_weekly_window,
     _take_worker_snapshot,
     _usage_log_key,
     active_usage_age,
@@ -884,17 +882,20 @@ class MenuBarController:
         subprocess.run(["open", "-R", str(target)], check=False)
 
 
-def _rolled_usage(usage: dict | None, now: float) -> dict | None:
-    """A usage dict with passed weekly resets rolled forward (5h windows untouched)."""
-    if not isinstance(usage, dict):
-        return usage
-    out = dict(usage)
-    for key in ("seven_day", "weekly"):
-        if key in out:
-            out[key] = _rolled_weekly_window(out[key], now)
-    if "scoped" in out:
-        out["scoped"] = [_rolled_scoped_window(w, now) for w in out["scoped"]]
-    return out
+_PACE_FIELDS = ("expectedPct", "aheadOfPace", "projectedExhaustionAt", "willLastToReset")
+
+
+def _blank_passed_windows(row: dict, now: float) -> dict:
+    """``row`` with a figure-less ``pct`` for each window whose reset has passed
+    (``oauth.window_reset_passed``): the stored figure describes the window
+    that ended, so the popover shows ``?`` and the reset time. Pace and run-out
+    fields go with it. The window keeps its ``resetsAt``."""
+    for window in row.get("windows") or []:
+        if oauth.window_reset_passed({"resets_at": window.get("resetsAt")}, now):
+            window["pct"] = None
+            for key in _PACE_FIELDS:
+                window.pop(key, None)
+    return row
 
 
 def _plan(acc, provider_label: str) -> str | None:
@@ -918,14 +919,14 @@ def _account_row(acc, now: float, provider_label: str = "") -> dict:
         "alias": acc.alias or None,
         "active": acc.is_active,
         "disabled": acc.disabled,
-        **usage_row_fields(
-            _rolled_usage(entry.decision_value(), now),
+        **_blank_passed_windows(usage_row_fields(
+            entry.decision_value(),
             usage_fetched_at=entry.fetched_at,
             usage_age_s=entry.age_s,
-            last_good_usage=_rolled_usage(entry.last_good, now),
+            last_good_usage=entry.last_good,
             last_error=entry.last_error,
             backoff_until=entry.backoff_until if entry.in_backoff(now) else None,
-        ),
+        ), now),
         "note": (menu_note(SENTINEL_NOTES.get(entry.sentinel, entry.sentinel)) if entry.sentinel
                  else "Recovery required: run ccswap agy add" if entry.recovery else None),
         "loginNote": oauth.format_login_expiry(acc.login_expires_at, quarantined, now),

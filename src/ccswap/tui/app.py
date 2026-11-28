@@ -26,7 +26,10 @@ from ccswap.models import AccountSnapshot, AccountsSnapshot, org_tag_shown
 from ccswap.settings import (
     AutoSwitchSettings,
     gate_thresholds,
+    LOCAL_SETTINGS_FILENAME,
     load_settings,
+    settings_path,
+    settings_stamp,
     load_ui_settings,
     parse_model_names,
     set_setting,
@@ -807,16 +810,14 @@ class CswapApp(App):
         import json
 
         root = self.switcher_for("claude").backup_dir
-        path = root / "settings.json"
-        try:
-            stamp = path.stat().st_mtime_ns
-        except OSError:
-            stamp = None
+        path = settings_path(root)
+        stamp = settings_stamp(root)
         if stamp != getattr(self, "_gate_stamp", object()):
             cached = getattr(self, "_gate_cache", self._auto_settings)
             try:
-                if stamp is not None:
-                    json.loads(path.read_text(encoding="utf-8"))  # load_settings hides a corrupt file
+                for part in (path, path.with_name(LOCAL_SETTINGS_FILENAME)):
+                    if part.exists():
+                        json.loads(part.read_text(encoding="utf-8").strip() or "{}")  # load_settings hides a corrupt file
                 self._gate_cache = load_settings(root)
             except Exception:
                 self._gate_cache = cached

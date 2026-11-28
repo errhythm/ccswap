@@ -159,3 +159,18 @@ def test_spend_without_amounts_shows_percentage():
 
     line = _spend_line({"used_percentage": 40, "resets_at": None}, None, DARK)
     assert line is not None and "40%" in line
+
+
+def test_cached_window_past_its_reset_has_no_figure(backup):
+    """The cache fallback reads a stale figure: a window whose reset has passed
+    prints ``?`` and its reset time, not the percentage of the window that ended."""
+    path = backup / "cache" / "usage.json"
+    store = json.loads(path.read_text())
+    store["accounts"]["2"]["lastGood"]["five_hour"] = {"pct": 77.0, "resets_at": "2020-01-01T00:00:00+00:00"}
+    path.write_text(json.dumps(store))
+    data = {k: v for k, v in SAMPLE.items() if k != "rate_limits"}
+    text = plain(statusline.render(data, statusline.DARK, backup))
+    assert "77%" not in text
+    assert re.search(r"5h \? reset ", text) and re.search(r"7d .*  60%", text)
+    # Claude Code's own live numbers are taken as given.
+    assert "24%" in plain(statusline.render(SAMPLE, statusline.DARK, backup))
