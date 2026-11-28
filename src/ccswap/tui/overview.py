@@ -156,8 +156,17 @@ class Window:
     extra: str = ""  # spend amounts, "(!)"
 
 
-def account_windows(last_good: dict | None) -> list[Window]:
-    """Every window the account reports, Antigravity groups excepted."""
+def _passed(window: dict, now: float | None) -> bool:
+    """``oauth.window_reset_passed`` at ``now``; never when no clock is given."""
+    return now is not None and oauth.window_reset_passed(window, now)
+
+
+def account_windows(last_good: dict | None, now: float | None = None) -> list[Window]:
+    """Every window the account reports, Antigravity groups excepted.
+
+    With ``now``, a 5h, 7d, weekly or per-model window whose reset has passed
+    (``oauth.window_reset_passed``) carries no ``pct`` and no marker: the
+    stored figure describes the window that ended."""
     if not isinstance(last_good, dict):
         return []
     out: list[Window] = []
@@ -168,7 +177,7 @@ def account_windows(last_good: dict | None) -> list[Window]:
     for key, label in _WINDOWS:
         window = last_good.get(key)
         if isinstance(window, dict):
-            pct = window.get("pct")
+            pct = None if _passed(window, now) else window.get("pct")
             out.append(
                 Window(
                     label,
@@ -180,14 +189,14 @@ def account_windows(last_good: dict | None) -> list[Window]:
     for window in last_good.get("scoped") or []:
         if "group" in window:
             continue
-        pct = float(window["pct"])
+        pct = None if _passed(window, now) else float(window["pct"])
         out.append(
             Window(
                 window["name"],
                 pct,
                 window,
                 window.get("window") != "5h",
-                "(!)" if pct >= 100 else "",
+                "(!)" if pct is not None and pct >= 100 else "",
             )
         )
     return out
@@ -269,9 +278,14 @@ def _window_line(
     parts: list[str] = []
     if result is not None and result.ahead and window.pct is not None and window.pct < 100:
         parts.append("ahead of pace")
-    reset = data.reset_text(window.raw, now)
+    passed = None if window.label == "$$" else data.passed_reset_parts(window.raw, now)
+    if passed is not None:
+        reset, clock_text = passed
+    else:
+        reset, clock_text = data.reset_text(window.raw, now), None
+        if reset:
+            clock_text = data.reset_clock(window.raw, now)
     if reset:
-        clock_text = data.reset_clock(window.raw, now)
         if clock_text and not narrow:
             reset += f" · {clock_text}"
         parts.append(reset)
@@ -314,13 +328,15 @@ def _group_lines(
             if window is None:
                 line.append(" " * cell_w(bar, counts))
                 continue
-            pct = float(window["pct"])
+            pct = None if oauth.window_reset_passed(window, now) else float(window["pct"])
             line.append(f"{label} ", style=palette.dim)
             tick = threshold_for(window["name"]) if threshold_for is not None else None
             line.append(gauge(pct, bar, palette, tick=tick, stale=stale))
             line.append(_pct_text(pct, palette, stale=stale, width=5))
             if counts:
-                left = data.reset_countdown(window, now) or ""
+                left = (
+                    "" if pct is None else data.reset_countdown(window, now) or ""
+                )
                 line.append(("  " + left).ljust(2 + count_w), style=palette.dim)
         lines.append(_fit(line.rstrip() or line, width))
     return lines
@@ -495,7 +511,7 @@ def account_block(
     if acc.usage.sentinel is not None:
         return _join(lines + _sentinel_lines(acc, palette), width)
     last_good = acc.usage.last_good
-    windows = account_windows(last_good)
+    windows = account_windows(last_good, now)
     groups = model_groups(last_good)
     money = _money_lines(last_good, now, palette, compact=False)
     if not windows and not groups and not money:
@@ -562,8 +578,9 @@ def compact_block(
         return _join([head] + extra, width)
     last_good = acc.usage.last_good
     stale = acc.usage.age_s is not None and acc.usage.age_s > STALE_OK_S
-    main = [w for w in account_windows(last_good) if w.label in ("5h", "7d", "wk")]
-    scoped = [w for w in account_windows(last_good) if w.label not in ("5h", "7d", "wk", "$$")]
+    shown = account_windows(last_good, now)
+    main = [w for w in shown if w.label in ("5h", "7d", "wk")]
+    scoped = [w for w in shown if w.label not in ("5h", "7d", "wk", "$$")]
     inline = Text()
     for window in main:
         inline.append("   ")

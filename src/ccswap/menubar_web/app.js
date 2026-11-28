@@ -92,11 +92,13 @@
     if (!isFinite(ms)) return "";
     return ms <= 0 ? "resetting" : dur(ms);
   }
+  // "Resets in 2h (20:39)", or "Reset Tue 03:20" once it has passed: the figure above it is blank then.
+  const resetLine = (iso) => (Date.parse(iso) <= Date.now() ? `Reset ${clock(iso)}` : `Resets in ${countdown(iso)} (${clock(iso)})`);
   function clock(iso) {
     const t = Date.parse(iso);
     if (!isFinite(t)) return "";
     const d = new Date(t);
-    return t - Date.now() > 20 * 3600000 ? `${d.toLocaleDateString([], { weekday: "short" })} ${hhmm(d)}` : hhmm(d);
+    return Math.abs(t - Date.now()) > 20 * 3600000 ? `${d.toLocaleDateString([], { weekday: "short" })} ${hhmm(d)}` : hhmm(d);
   }
 
   // --- window model: every window tagged 5h/wk and account-wide vs per-model ---
@@ -313,7 +315,7 @@
         h("span", { class: "n" }, name, x.model ? h("small", { text: "per-model" }) : (x.kind === "wk" ? h("small", { text: "all models" }) : null)),
         h("span", { style: "color:var(--level);font-weight:600", text: known ? `${round(w.pct)}%` : "?" })),
       bar(w.pct, w.expectedPct),
-      w.resetsAt ? h("div", { class: "muted", text: `Resets in ${countdown(w.resetsAt)} (${clock(w.resetsAt)})` }) : null);
+      w.resetsAt ? h("div", { class: "muted", text: resetLine(w.resetsAt) }) : null);
     if (known && typeof w.expectedPct === "number" && !x.model) {
       const d = round(w.pct - w.expectedPct);
       const ro = runsOut(w);

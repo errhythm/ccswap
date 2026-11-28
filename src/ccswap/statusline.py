@@ -22,7 +22,7 @@ from dataclasses import dataclass
 from datetime import datetime
 from pathlib import Path
 
-from ccswap import paths
+from ccswap import oauth, paths
 from ccswap.settings import load_ui_settings
 from ccswap.tui.data import present_alias, present_email
 from ccswap.usage_store import UsageStore
@@ -189,7 +189,9 @@ def _accounts(backup_root: Path, mask: bool = False) -> tuple[_Account | None, _
 def _worst_pct(usage: dict) -> float | None:
     pcts = [
         p for key in ("five_hour", "seven_day")
-        if isinstance(usage.get(key), dict) and (p := _num(usage[key].get("pct"))) is not None
+        if isinstance(usage.get(key), dict)
+        and not oauth.window_reset_passed(usage[key])  # that figure belongs to a window that ended
+        and (p := _num(usage[key].get("pct"))) is not None
     ]
     return max(pcts) if pcts else None
 
@@ -199,6 +201,15 @@ def _rate_line(label: str, pct: float, reset: float | None, with_date: bool, p: 
     if reset:
         line += f" {_c(p.muted, '⟳')} {_c(p.fg, _clock(reset, with_date))}"
     return line
+
+
+def _passed_line(label: str, reset: float, with_date: bool, p: _Palette) -> str:
+    """A cached window whose reset has passed: no figure, since the stored one
+    describes the window that ended (``oauth.window_reset_passed``)."""
+    return (
+        f"{_c(p.fg, label)} {_c(p.muted, '?')} "
+        f"{_c(p.muted, 'reset')} {_c(p.fg, _clock(reset, with_date))}"
+    )
 
 
 def _spend_line(live: object, cached: object, p: _Palette) -> str | None:
@@ -280,6 +291,9 @@ def render(
         if pct is None:
             win = cached.get(key) or {}
             pct, reset = _num(win.get("pct")), _epoch(win.get("resets_at"))
+            if pct is not None and reset and oauth.window_reset_passed(win):
+                bars.append(_passed_line(label, reset, True, p))
+                continue
         if pct is not None:
             bars.append(_rate_line(label, pct, reset, with_date, p))
     if line := _spend_line(rates.get("spend_limit"), cached.get("spend"), p):
