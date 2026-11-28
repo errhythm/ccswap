@@ -591,9 +591,9 @@ class TestTryRefreshOAuthCredentials:
             assert len(warnings) == 1
             assert f"HTTP {code}" in warnings[0].getMessage()
 
-    def test_unreadable_reply_keeps_its_bytes_out_of_the_warning(self, caplog):
+    def test_unreadable_reply_keeps_its_bytes_out_of_the_log(self, caplog):
         """A decode error's repr is the reply body, and a reply body can hold
-        tokens: the warning names the exception type and nothing more."""
+        tokens: every line names the exception type and nothing more."""
         import logging
 
         mock_response = MagicMock()
@@ -603,30 +603,126 @@ class TestTryRefreshOAuthCredentials:
 
         with patch(
             "ccswap.oauth.urllib.request.urlopen", return_value=mock_response
-        ), caplog.at_level(logging.WARNING, logger="ccswap"):
+        ), caplog.at_level(logging.DEBUG, logger="ccswap"):
             outcome = oauth.try_refresh_oauth_credentials(self._make_credentials())
 
         assert outcome.error == "transient"
         warnings = [r for r in caplog.records if r.levelno == logging.WARNING]
         assert len(warnings) == 1
         assert "UnicodeDecodeError" in warnings[0].getMessage()
-        assert "leak-me" not in warnings[0].getMessage()
+        # The debug line too: with --debug it reaches the console and the file.
+        assert caplog.records
+        assert not [r for r in caplog.records if "leak-me" in r.getMessage()]
 
-    def test_unsent_or_answered_refresh_is_not_logged_as_no_reply(self, caplog):
-        """URLError means the request never reached the server; a 4xx is the
-        server's answer. Neither can leave the grant's fate unknown."""
+    def test_a_request_that_never_left_is_not_logged(self, caplog):
+        """A failed name lookup, a refused connection or a rejected
+        certificate happens before any byte is written: no grant can have been
+        spent, and an offline machine must not fill the log."""
         import logging
         import socket
 
-        errors = [
-            urllib.error.URLError(socket.gaierror(8, "nodename nor servname")),
-            urllib.error.URLError(TimeoutError("timed out")),
-            urllib.error.URLError(ConnectionRefusedError(61, "refused")),
+        for cause in (
+            socket.gaierror(11001, "getaddrinfo failed"),
+            ConnectionRefusedError(10061, "refused"),
+            ssl.SSLCertVerificationError("self-signed certificate"),
+            "no host given",
+        ):
+            with patch(
+                "ccswap.oauth.urllib.request.urlopen",
+                side_effect=urllib.error.URLError(cause),
+            ), caplog.at_level(logging.INFO, logger="ccswap"):
+                outcome = oauth.try_refresh_oauth_credentials(
+                    self._make_credentials()
+                )
+            assert outcome.error == "transient"
+        assert not caplog.records
+
+    def test_a_failure_while_connecting_or_sending_leaves_delivery_open(
+        self, caplog
+    ):
+        """urllib reports a failed connect and a failed write the same way, so
+        a timeout or a reset there says what was seen and no more. INFO: the
+        default log keeps it, and it is not the no-reply warning."""
+        import logging
+
+        creds = self._make_credentials()
+        for cause in (TimeoutError("timed out"), ConnectionResetError(54, "reset")):
+            caplog.clear()
+            with patch(
+                "ccswap.oauth.urllib.request.urlopen",
+                side_effect=urllib.error.URLError(cause),
+            ), caplog.at_level(logging.INFO, logger="ccswap"):
+                outcome = oauth.try_refresh_oauth_credentials(creds)
+            assert outcome.error == "transient"
+            [record] = caplog.records
+            assert record.levelno == logging.INFO
+            message = record.getMessage()
+            assert oauth.credential_fingerprint(creds)[:19] in message
+            assert type(cause).__name__ in message
+            assert "unknown" in message
+            assert "spent" not in message
+
+    @pytest.mark.parametrize("code, warned", [(502, True), (400, False)])
+    def test_an_error_reply_that_stops_mid_read_is_transient(
+        self, caplog, code, warned
+    ):
+        """A gateway can drop the connection while the error body is read.
+        That must come back as an outcome, not raise through the caller."""
+        import http.client
+        import logging
+
+        err = self._http_error(code, b"")
+        err.read = MagicMock(side_effect=http.client.IncompleteRead(b"par"))
+
+        with patch(
+            "ccswap.oauth.urllib.request.urlopen", side_effect=err
+        ), caplog.at_level(logging.DEBUG, logger="ccswap"):
+            outcome = oauth.try_refresh_oauth_credentials(self._make_credentials())
+
+        assert outcome.error == "transient"
+        assert outcome.credentials is None
+        warnings = [r for r in caplog.records if r.levelno == logging.WARNING]
+        assert bool(warnings) is warned
+        assert "IncompleteRead" in caplog.text
+
+    def test_reply_text_stays_out_of_the_log_at_every_level(self, caplog):
+        """The error body is whatever a server or a proxy chose to send, and
+        --debug output gets pasted into issues: only the status, a known
+        OAuth error code and exception types are logged."""
+        import logging
+
+        failures = (
+            self._http_error(
+                400, b'{"error": "invalid_request", "error_description": "MARKER"}'
+            ),
+            self._http_error(400, b'{"error": "MARKER"}'),
+            self._http_error(400, b'{"error": {"nested": "MARKER"}}'),
+            self._http_error(503, b"<html>MARKER</html>"),
+            urllib.error.URLError("MARKER"),
+        )
+        with caplog.at_level(logging.DEBUG, logger="ccswap"):
+            for failure in failures:
+                with patch(
+                    "ccswap.oauth.urllib.request.urlopen", side_effect=failure
+                ):
+                    outcome = oauth.try_refresh_oauth_credentials(
+                        self._make_credentials()
+                    )
+                assert outcome.error == "transient"
+
+        assert "MARKER" not in caplog.text
+        assert "HTTP 400, error invalid_request" in caplog.text
+        assert "HTTP 400, error unrecognised" in caplog.text
+
+    def test_answered_refresh_is_not_logged_as_no_reply(self, caplog):
+        """A 4xx is the server's answer to the request, whatever it says."""
+        import logging
+
+        for err in (
             self._http_error(400, b'{"error": "invalid_grant"}'),
             self._http_error(400, b'{"error": "temporarily_unavailable"}'),
             self._http_error(429, b"slow down"),
-        ]
-        for err in errors:
+        ):
             with patch(
                 "ccswap.oauth.urllib.request.urlopen", side_effect=err
             ), caplog.at_level(logging.WARNING, logger="ccswap"):
@@ -2354,7 +2450,9 @@ class TestConsumeBusyIsDeterministic:
     spending a request per pass to learn nothing.
     """
 
-    @pytest.mark.parametrize("kind", ["consume-busy", "session-unreadable"])
+    @pytest.mark.parametrize(
+        "kind", ["consume-busy", "session-unreadable", "live-login"]
+    )
     def test_a_deferred_gate_does_not_spend_a_doomed_request(self, kind):
         creds = json.dumps({
             "claudeAiOauth": {
