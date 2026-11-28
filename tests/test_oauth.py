@@ -2354,7 +2354,9 @@ class TestConsumeBusyIsDeterministic:
     spending a request per pass to learn nothing.
     """
 
-    @pytest.mark.parametrize("kind", ["consume-busy", "session-unreadable"])
+    @pytest.mark.parametrize(
+        "kind", ["consume-busy", "session-unreadable", "live-login"]
+    )
     def test_a_deferred_gate_does_not_spend_a_doomed_request(self, kind):
         creds = json.dumps({
             "claudeAiOauth": {
