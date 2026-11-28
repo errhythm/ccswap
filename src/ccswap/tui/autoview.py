@@ -85,6 +85,18 @@ def event_text(
     return text
 
 
+
+def current_windows(last_good: dict | None) -> dict | None:
+    """``last_good`` without the windows whose reset has passed, per-model
+    (``scoped``) ones included: their figures describe windows that ended.
+    With none left, ``binding_pct`` reads the account as unknown."""
+    if not isinstance(last_good, dict):
+        return last_good
+    out = {k: v for k, v in last_good.items() if not window_reset_passed(v)}
+    if isinstance(out.get("scoped"), list):
+        out["scoped"] = [w for w in out["scoped"] if not window_reset_passed(w)]
+    return out
+
 class AutoScreen(Screen):
     BINDINGS = [
         Binding("l", "toggle_live", mark("Go live / dry-run")),
@@ -581,15 +593,8 @@ class AutoScreen(Screen):
         for acc in snap.accounts:
             if acc.number == active_number or not acc.switchable:
                 continue
-            # A window past its reset has no figure (it describes a window
-            # that ended); with none left the row reads as usage unknown.
-            last_good = acc.usage.last_good
-            if isinstance(last_good, dict):
-                last_good = {
-                    k: v for k, v in last_good.items() if not window_reset_passed(v)
-                }
             pct = binding_pct(
-                last_good,
+                current_windows(acc.usage.last_good),
                 models,
                 windows,
                 gate_thresholds=overrides or None,

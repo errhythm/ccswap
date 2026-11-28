@@ -3468,3 +3468,21 @@ def test_top_level_help_lists_agy():
         [sys.executable, "-m", "ccswap", "--help"], capture_output=True, text=True, check=True
     ).stdout
     assert "agy <command>" in out
+
+
+def test_auto_view_candidates_drop_windows_past_their_reset():
+    from ccswap.tui.autoview import current_windows
+
+    past, future = "2020-01-01T00:00:00+00:00", "2999-01-01T00:00:00+00:00"
+    last_good = {
+        "five_hour": {"utilization": 90.0, "resets_at": past},
+        "seven_day": {"utilization": 20.0, "resets_at": future},
+        "scoped": [
+            {"name": "Fable", "pct": 100.0, "resets_at": past},
+            {"name": "Opus", "pct": 10.0, "resets_at": future},
+        ],
+    }
+    out = current_windows(last_good)
+    assert "five_hour" not in out and "seven_day" in out
+    assert [w["name"] for w in out["scoped"]] == ["Opus"]
+    assert current_windows(None) is None
