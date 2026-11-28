@@ -24,7 +24,10 @@ activation the target's token is *freshened* (refreshed if it expires within
 under-lock re-read sees a fresh token and aborts its own refresh); a target
 whose refresh token is dead gets quarantined instead of activated. When the
 active account's own usage becomes unreadable for ``unhealthy_ticks``
-consecutive ticks, the engine fails over to any healthy candidate.
+consecutive ticks, the engine fails over to any healthy candidate. When it is
+a 429 that keeps the active account's usage from being refreshed, the engine
+instead leaves only for an account it has just measured with room to spare
+(``_active_reading_blind``).
 
 Cooldown and quarantine persist in ``<backup_root>/autoswitch_state.json``
 (so cron-driven ``cswap auto --once`` ticks behave across processes), mutated
@@ -40,7 +43,7 @@ import math
 import random
 import threading
 import time
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field, replace
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
@@ -67,6 +70,8 @@ from ccswap.settings import (
 )
 from ccswap.switcher import ClaudeAccountSwitcher
 from ccswap.usage_store import (
+    STALE_OK_S,
+    UsageEntry,
     due_candidate,
     plan_oversleeps_interval,
 )
@@ -418,7 +423,9 @@ class PollEvent(AutoSwitchEvent):
 @dataclass(frozen=True)
 class SwitchEvent(AutoSwitchEvent):
     kind: ClassVar[str] = "switch"
-    trigger: str  # "proactive" | "at-limit" | "failover" | "consume-first" | "home"
+    # "proactive" | "at-limit" | "failover" | "consume-first" | "home"
+    # | "active-stale"
+    trigger: str
     from_ref: dict | None
     to_ref: dict | None
     warnings: list[str] = field(default_factory=list)
@@ -761,6 +768,57 @@ def _headroom_by_account(
         )
         for num, value in usage.items()
     }
+
+
+def _active_reading_blind(entry: UsageEntry | None, now: float) -> bool:
+    """Whether a 429 is keeping the ACTIVE account's usage from being read.
+
+    True while the account's usage refresh is being refused with a 429 and
+    the reading it left behind is older than ``STALE_OK_S``, or there is
+    none.
+
+    The store keeps such a reading decision-trusted until its window resets,
+    because usage only rises within a window: the reading is a lower bound.
+    A lower bound can show that an account has reached its line. It cannot
+    show that the account is still below it, and the active account is the
+    one being spent while its refresh is refused (a frozen 70% under a 90
+    line while the account stood at 96%).
+
+    So the engine reads the stored value in one direction only. At or over a
+    line it acts on it like any other reading. Below every line, or with the
+    store's trust gone (the window reset during the backoff), the tick counts
+    toward ``unhealthy_ticks`` and the engine then leaves under the
+    ``active-stale`` trigger: after the cooldown, and only for an account
+    ``_rank_verified_landings`` accepts. With no such account it stays, since
+    an account it cannot measure is no better a place to be.
+
+    One 429 starts the count. A ``Retry-After: 3600`` is honored as a
+    75-minute backoff (``usage_store._failure_backoff_s``), so waiting for a
+    second refusal would wait that long.
+
+    A reading another machine hands over (``ccswap import-usage``) is being
+    refreshed there, so it is not blind. A failure other than a 429 keeps the
+    store's own trust rules and, once those lapse, the failover.
+    """
+    return (
+        entry is not None
+        and entry.sentinel is None
+        and entry.last_error == "http-429"
+        and (entry.age_s is None or entry.age_s > STALE_OK_S)
+        and not entry.held(now)
+    )
+
+
+def _reading_verified(entry: UsageEntry | None, now: float) -> bool:
+    """Whether an account's stored reading is a current measurement: taken
+    within the serve TTL, with no failed refresh since. ``fresh`` alone reads
+    the time of the last success, which a later 429 does not move."""
+    return (
+        entry is not None
+        and entry.sentinel is None
+        and entry.consecutive_failures == 0
+        and entry.fresh(now)
+    )
 
 
 class AutoSwitchEngine:
@@ -1319,7 +1377,40 @@ class AutoSwitchEngine:
 
         active_headroom = headroom.get(current)
         active_policy = policy.get(current)
-        if active_is_api_key:
+        active_entry = entries.get(current)
+        if self._decision_gates.overrides:
+            at_line = (
+                active_policy is not None
+                and (100.0 - active_policy) >= settings.threshold
+            )
+        else:
+            at_line = (
+                active_headroom is not None
+                and (100.0 - active_headroom) >= settings.threshold
+            )
+        if (
+            not active_is_api_key
+            and not at_line
+            and _active_reading_blind(active_entry, self.clock())
+        ):
+            # A reading at or over its line never comes here: a crossing the
+            # store still trusts is acted on below, at once.
+            self._idle_hold_since = None
+            self._unhealthy_ticks += 1
+            if self._unhealthy_ticks < settings.unhealthy_ticks:
+                self._emit(
+                    NoSwitchEvent(
+                        reason="active-usage-stale",
+                        detail=(
+                            f"{self._blind_detail(usage.get(current), active_headroom, active_entry)}; "
+                            f"{self._unhealthy_ticks}/{settings.unhealthy_ticks} "
+                            "before moving to an account with a recent reading"
+                        ),
+                    )
+                )
+                return TickOutcome.NO_ACTION
+            trigger = "active-stale"
+        elif active_is_api_key:
             # An active API key reads no quota by design (headroom None): a
             # resting state, not a failing poll. Counted as unhealthy it failed
             # over to a nearly spent subscription, then bounced back. Hold it
@@ -1436,9 +1527,9 @@ class AutoSwitchEngine:
             trigger = "failover"
 
         decided_now = self.clock()
-        if trigger in ("proactive", "consume-first") and self._in_cooldown(
-            state, now=decided_now,
-        ):
+        if trigger in (
+            "proactive", "consume-first", "active-stale"
+        ) and self._in_cooldown(state, now=decided_now):
             self._emit(NoSwitchEvent(reason="cooldown"))
             return TickOutcome.NO_ACTION
 
@@ -1460,6 +1551,13 @@ class AutoSwitchEngine:
             if settings.include_api_key_accounts
             else []
         )
+        if trigger == "active-stale" and not oauth_candidates:
+            # No OAuth peer to measure: staying, as "nothing to do", whether
+            # or not the store still serves the last reading, so the outcome
+            # does not change when that reading's window resets. An API-key
+            # account is the last resort for an account that must be left,
+            # which this is not.
+            return self._stay_blind(usage.get(current), active_headroom, active_entry)
         if (
             trigger == "consume-first"
             and not oauth_candidates
@@ -1533,6 +1631,20 @@ class AutoSwitchEngine:
             Cheap: the retry runs only when the barred list came back empty,
             which is the tick that was about to do nothing anyway.
             """
+            if trigger == "active-stale":
+                # Its own landing rule, and no no-return bar: the account
+                # this engine left qualifies again only once it has been
+                # read anew, which is what the bar would otherwise ask.
+                return (
+                    self._rank_verified_landings(
+                        oauth_candidates=kw["oauth_candidates"],
+                        entries=entries, usage=kw["usage"],
+                        headroom=kw["headroom"], policy=kw["policy"],
+                        settings=kw["settings"], now=kw["now"],
+                    ),
+                    True,
+                    None,
+                )
             # Recomputed per snapshot, never once per tick: the consume-first
             # two-phase commit replaces `headroom` and `active_headroom` and
             # re-ranks, and the ratio release consumes exactly those two
@@ -1547,6 +1659,7 @@ class AutoSwitchEngine:
                 kw["settings"],
                 kw["now"],
                 kw["current"],
+                entries=entries,
             )
             no_return = self._no_return_account(
                 trigger,
@@ -1565,6 +1678,33 @@ class AutoSwitchEngine:
                     return unbarred
             return ranked
 
+        if trigger == "active-stale":
+            # The landing must be measured in this pass, and an idle peer is
+            # otherwise read every five to ten minutes. Asked for only now,
+            # once the count and the cooldown allow a move, so the ticks
+            # spent waiting keep every peer on its own poll plan. The active
+            # row is left to its own backoff.
+            entries = self.switcher.usage_entries_by_account(
+                fetch=set(oauth_candidates)
+            )
+            decided_now = self.clock()
+            if not _active_reading_blind(entries.get(current), decided_now):
+                # Another surface read the active account while this tick
+                # ran. The reason to leave is gone; the next tick decides on
+                # the new reading.
+                self._unhealthy_ticks = 0
+                self._emit(
+                    NoSwitchEvent(
+                        reason="active-usage-refreshed",
+                        detail="read again during this check",
+                    )
+                )
+                return TickOutcome.NO_ACTION
+            usage = {num: entry.decision_value() for num, entry in entries.items()}
+            headroom = _headroom_by_account(usage, self._models, self._windows)
+            policy = self._policy_headroom_map(usage, headroom)
+            active_headroom = headroom.get(current)
+
         ordered, any_known, active_reset_ts = _rank(
             trigger=trigger,
             consume_first=consume_first,
@@ -1577,6 +1717,9 @@ class AutoSwitchEngine:
             settings=settings,
             now=decided_now,
         )
+
+        if trigger == "active-stale" and not ordered:
+            return self._stay_blind(usage.get(current), active_headroom, active_entry)
 
         if trigger == "consume-first" and ordered:
             # Two-phase commit: the provisional pick may have ridden a
@@ -2035,6 +2178,9 @@ class AutoSwitchEngine:
         settings: AutoSwitchSettings,
         now: float,
         current: str | None = None,
+        # The tick's entries, for the one departure that is judged on more
+        # than a decision value (`active-stale`, below).
+        entries: Mapping[str, UsageEntry] | None = None,
     ) -> bool:
         """Is the account we left a better proposition than when we left it?
 
@@ -2161,8 +2307,16 @@ class AutoSwitchEngine:
         # two-null inference for it (unchanged behaviour for pre-upgrade
         # state).
         left_trigger = state.get("leftTrigger")
+        if left_trigger == "active-stale" and entries is not None:
+            # Left because a 429 kept it from being read. Until a refresh of
+            # it succeeds, the number it shows is the one that was not
+            # trusted, however good it looks beside the active's.
+            left = entries.get(barred)
+            if left is None or left.consecutive_failures > 0:
+                return False
         is_failover_snapshot = (
-            left_trigger == "failover"
+            # `active-stale` left with no baseline it trusted, like failover.
+            left_trigger in ("failover", "active-stale")
             if left_trigger is not None
             else (left_headroom is None and left_recovery is None)
         )
@@ -2284,6 +2438,84 @@ class AutoSwitchEngine:
             )
             < was - RECOVERY_HYSTERESIS_S
         )
+
+    def _blind_detail(
+        self, usage_value, absolute_headroom: float | None, entry: UsageEntry | None
+    ) -> str:
+        """What the engine last knew of an active account that is
+        ``_active_reading_blind``, for the events that explain a hold or a move."""
+        binding = _binding_window(
+            usage_value if isinstance(usage_value, dict) else None,
+            self._models, self._windows, self._active_gates(),
+        )
+        if (
+            absolute_headroom is None
+            or binding is None
+            or entry is None
+            or entry.age_s is None
+        ):
+            return "no current reading, usage refresh rate-limited"
+        return (
+            f"{binding[0]} {pct_label(binding[1])}% read "
+            f"{round(entry.age_s / 60)}m ago, usage refresh rate-limited"
+        )
+
+    def _stay_blind(
+        self, usage_value, absolute_headroom: float | None, entry: UsageEntry | None
+    ) -> TickOutcome:
+        """Keep a blind active account for want of a measured landing.
+        Staying is the decision, not a block: nothing measured is better."""
+        self._emit(
+            NoSwitchEvent(
+                reason="no-verified-target",
+                detail=(
+                    f"{self._blind_detail(usage_value, absolute_headroom, entry)}; "
+                    "staying: no other account has a recent reading with room "
+                    "to spare"
+                ),
+            )
+        )
+        return TickOutcome.NO_ACTION
+
+    def _rank_verified_landings(
+        self, *, oauth_candidates: list[str], entries: Mapping[str, UsageEntry],
+        usage: dict[str, dict | str | None], headroom: dict[str, float | None],
+        policy: dict[str, float | None], settings: AutoSwitchSettings, now: float,
+    ) -> list[str]:
+        """Where an ``active-stale`` move may land, best first.
+
+        The move is made because the active account cannot be measured, so
+        the landing has to be: a reading that is ``_reading_verified``, below
+        every one of its own gates, with the hysteresis margin of room under
+        each (the room a ``consume-first`` landing needs, for the same
+        reason: the cooldown this move starts must not hold the engine on an
+        account about to cross). The active's stored number is not compared
+        against, since it is the one figure here that is not a measurement.
+
+        Ordered as the strategy orders a forced move: soonest weekly reset
+        under ``consume-first``, else most room before the next gate.
+        """
+        by_reset = settings.strategy == "consume-first"
+        ranked: list[tuple[tuple, str]] = []
+        for num in oauth_candidates:
+            h = headroom.get(num)
+            if h is None or h <= 0 or not _reading_verified(entries.get(num), now):
+                continue
+            p = policy.get(num)
+            if p is None:
+                p = h
+            # Room under the nearest gate: on the policy scale a gate trips
+            # at ``100 - threshold``.
+            room = p - (100.0 - settings.threshold)
+            if room <= 0 or room < settings.hysteresis_pct:
+                continue
+            reset = _seven_day_reset_ts(usage.get(num), now)
+            soonest = _reset_hour(reset) if reset is not None else float("inf")
+            key = (soonest, -p) if by_reset else (-p,)
+            ranked.append((key, num))
+        # List order (sequence order) breaks ties.
+        ranked.sort(key=lambda t: t[0])
+        return [num for _, num in ranked]
 
     def _rank_candidates(
         self,
@@ -2701,7 +2933,24 @@ class AutoSwitchEngine:
                 active_headroom is not None
                 and 100.0 - active_headroom >= threshold - ESCALATION_MARGIN_PCT
             )
-        escalate = bool(candidates) and (
+        # A blind active below its lines is waiting out its count, on a
+        # reading that cannot move. The tick reads the landings itself once
+        # it may leave (`_tick_inner`), so refreshing every peer on each
+        # waiting tick would only spend their request budgets.
+        if gates.overrides:
+            policy_now = self._policy_headroom_value(
+                active_value if isinstance(active_value, dict) else None, gates
+            )
+            at_line = policy_now is not None and 100.0 - policy_now >= threshold
+        else:
+            at_line = (
+                active_headroom is not None
+                and 100.0 - active_headroom >= threshold
+            )
+        waiting_blind = (
+            _active_reading_blind(entries.get(current), now) and not at_line
+        )
+        escalate = bool(candidates) and not waiting_blind and (
             (active_headroom is None and active_value != USAGE_TOKEN_EXPIRED)
             or near_threshold
         )
@@ -2765,7 +3014,9 @@ class AutoSwitchEngine:
         # state lock.
         with self._state_lock():
             state = self._read_state()
-            if trigger in ("proactive", "consume-first", "home") and self._in_cooldown(state):
+            if trigger in (
+                "proactive", "consume-first", "home", "active-stale"
+            ) and self._in_cooldown(state):
                 self._emit(NoSwitchEvent(reason="cooldown"))
                 return TickOutcome.NO_ACTION
 
