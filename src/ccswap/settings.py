@@ -285,7 +285,7 @@ SETTING_SPECS: dict[str, SettingSpec] = {
     spec.dotted: spec
     for spec in (
         SettingSpec(
-            "autoswitch", "threshold", "threshold", "float", 50.0, 99.9,
+            "autoswitch", "threshold", "threshold", "float", 40.0, 99.9,
             help="Switch when the binding 5h/7d window reaches this pct",
         ),
         SettingSpec(
@@ -556,7 +556,7 @@ def parse_window_selection(value: str | None) -> tuple[str, ...]:
 
 def _pct_bounds() -> tuple[float, float]:
     """Per-gate percentage bounds. Wider than ``autoswitch.threshold``
-    (floor 50) so a precious window such as Fable can trip earlier."""
+    (floor 40) so a precious window such as Fable can trip earlier."""
     spec = SETTING_SPECS["autoswitch.threshold5h"]
     return float(spec.lo), float(spec.hi)
 
