@@ -1497,6 +1497,57 @@ class TestAutoCommand:
             assert payload["event"] == "no-switch"
             assert payload["schemaVersion"] == 1
 
+    def _run_with_agy(self, argv, temp_home):
+        from ccswap.autoswitch import NoSwitchEvent
+
+        class FakeAgyEngine(self.FakeEngine):
+            instances: list = []
+
+            def tick(self):
+                self.on_event(NoSwitchEvent(reason="below-threshold"))
+                return super().tick()
+
+        with patch("ccswap.agy_autoswitch.AgyAutoSwitchEngine", FakeAgyEngine):
+            code = self._run(argv, temp_home)
+        return code, FakeAgyEngine.instances
+
+    def test_antigravity_is_off_by_default(self, temp_home):
+        _, agy_engines = self._run_with_agy(["--once"], temp_home)
+        assert agy_engines == []
+
+    def test_antigravity_once_ticks_both_and_keeps_claude_exit_code(
+        self, temp_home, capsys
+    ):
+        from ccswap.autoswitch import TickOutcome
+
+        self.FakeEngine.tick_outcome = TickOutcome.SWITCHED
+        code, agy_engines = self._run_with_agy(
+            ["--once", "--antigravity", "--dry-run"], temp_home
+        )
+        assert code == 0
+        assert len(agy_engines) == 1
+        assert agy_engines[0].dry_run is True
+        assert agy_engines[0].settings is self.FakeEngine.instances[0].settings
+        assert "Antigravity: no switch: below-threshold" in capsys.readouterr().out
+
+    def test_antigravity_setting_enables_it_and_json_tags_the_provider(
+        self, temp_home, capsys
+    ):
+        from ccswap.paths import get_backup_root
+
+        backup = get_backup_root()
+        backup.mkdir(parents=True, exist_ok=True)
+        (backup / "settings.json").write_text(json.dumps({
+            "schemaVersion": 1, "autoswitch": {"antigravity": True},
+        }))
+        _, agy_engines = self._run_with_agy(["--once", "--json"], temp_home)
+        assert len(agy_engines) == 1
+        payload = json.loads(capsys.readouterr().out.strip().splitlines()[-1])
+        assert payload["provider"] == "agy"
+        assert payload["event"] == "no-switch"
+        _, agy_engines = self._run_with_agy(["--once", "--no-antigravity"], temp_home)
+        assert agy_engines == []
+
     def test_unknown_flag_errors(self, temp_home, capsys):
         with patch.object(sys, "argv", ["claude-swap", "auto", "--bogus"]):
             with pytest.raises(SystemExit) as excinfo:

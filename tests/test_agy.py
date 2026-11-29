@@ -1208,3 +1208,60 @@ def test_menu_bar_row_names_the_recovery_step(provider, monkeypatch):
     account = induce_recovery(provider, monkeypatch)
     row = menubar_controller._account_row(account, time.time(), "Antigravity")
     assert row["note"] == "Recovery required: run ccswap agy add"
+
+
+def _quota_by_account(provider, remaining):
+    """Usage child answering per identity: the active child reads the native login."""
+    def run(argv, **kwargs):
+        home = Path(kwargs["env"]["HOME"])
+        if home == Path.home():
+            email = read_native()["id_token_email"]
+        else:
+            email = json.loads((home / agy._RELATIVE_AUTH).read_text())["id_token_email"]
+        document = quota()
+        for group in document["command"]["data"]["groups"]:
+            for bucket in group["buckets"]:
+                if group["name"] == "Gemini Models":
+                    bucket["remaining_fraction"] = remaining[email]
+                else:  # never used: full quota with the 1970 placeholder reset
+                    bucket.update(remaining_fraction=1, reset_time="1970-01-01T00:00:00Z")
+        return SimpleNamespace(returncode=0, stdout=json.dumps(document), stderr="")
+    return run
+
+
+def test_autoswitch_moves_the_shared_login_through_custody(provider, monkeypatch):
+    from ccswap.agy_autoswitch import AgyAutoSwitchEngine
+    from ccswap.autoswitch import TickOutcome
+    from ccswap.settings import AutoSwitchSettings
+
+    two_accounts(provider)  # account 2 is the native login
+    monkeypatch.setattr(agy.spawn, "run", _quota_by_account(
+        provider, {"one@example.com": 0.8, "two@example.com": 0.05}))
+    events = []
+    engine = AgyAutoSwitchEngine(provider, AutoSwitchSettings(strategy="consume-first"), events.append)
+
+    assert engine.tick() is TickOutcome.SWITCHED
+    assert read_native()["id_token_email"] == "one@example.com"
+    assert provider.status(json_output=True)["activeAccountNumber"] == 1
+    assert events[-1].from_ref["number"] == 2
+    assert events[-1].warnings == [agy.SWITCH_NOTE]
+    rendered = json.dumps([event.to_json() for event in events])
+    assert "synthetic-access" not in rendered and "synthetic-refresh" not in rendered
+
+
+def test_autoswitch_never_targets_an_account_with_pending_recovery(provider, monkeypatch):
+    from ccswap.agy_autoswitch import AgyAutoSwitchEngine
+    from ccswap.autoswitch import TickOutcome
+    from ccswap.settings import AutoSwitchSettings
+
+    induce_recovery(provider, monkeypatch)  # account 1 now needs recovery; 2 is active
+    cache_path = provider.backup_dir / "usage-2.json"
+    provider._write(cache_path, dict(json.loads(cache_path.read_text()), attemptedAt=0))
+    monkeypatch.setattr(agy.spawn, "run", _quota_by_account(
+        provider, {"one@example.com": 0.8, "two@example.com": 0}))
+    events = []
+    engine = AgyAutoSwitchEngine(provider, AutoSwitchSettings(), events.append)
+
+    assert engine.tick() is TickOutcome.BLOCKED
+    assert events[-1].reason == "no-candidates"
+    assert read_native()["id_token_email"] == "two@example.com"

@@ -1,0 +1,103 @@
+"""Quota-based switching for the shared Antigravity login.
+
+Antigravity reports quota per model group (Gemini Models, Claude and GPT
+models) and per window (weekly, 5h). Switching follows the Gemini group only:
+it is the quota every personal account spends, and a group the account never
+used reports 100% remaining with a 1970 reset. The binding reading is the
+worse of the Gemini weekly and 5h windows. A window whose reset time has
+passed (including that 1970 placeholder) counts as unused.
+
+The decision rules are the Codex engine's: switch at the threshold to a
+saved account with room, rank by soonest weekly reset under consume-first,
+and once every account is past the threshold keep the active one until it
+is exhausted. Every switch goes through ``AgyAccountSwitcher.switch_to``, so
+the custody lock, recovery journal and outgoing-login capture all apply.
+"""
+
+from __future__ import annotations
+
+from ccswap.agy import SWITCH_NOTE
+from ccswap.codex_autoswitch import CodexAutoSwitchEngine
+from ccswap.poll_policy import parse_reset_ts
+
+STATE_FILENAME = "agy_autoswitch_state.json"
+GEMINI_GROUP_PREFIX = "gemini"
+_LABELS = {"weekly": "Weekly", "5h": "5h"}
+
+
+def gemini_windows(
+    usage: dict | None, now: float
+) -> list[tuple[str, float, str | None]]:
+    """``(label, pct, resets_at)`` for each Gemini window, labels ``Weekly``/``5h``.
+
+    A window whose reset is missing or already past reads as 0% used: either
+    the group was never used (Antigravity sends a 1970 reset) or the cached
+    reading predates the reset.
+    """
+    if not isinstance(usage, dict) or not isinstance(usage.get("scoped"), list):
+        return []
+    windows = []
+    for window in usage["scoped"]:
+        if not isinstance(window, dict):
+            continue
+        group = window.get("group")
+        label = _LABELS.get(window.get("window"))
+        pct = window.get("pct")
+        if (
+            not isinstance(group, str)
+            or not group.lower().startswith(GEMINI_GROUP_PREFIX)
+            or label is None
+            or isinstance(pct, bool)
+            or not isinstance(pct, (int, float))
+        ):
+            continue
+        resets_at = window.get("resets_at")
+        reset = parse_reset_ts(resets_at)
+        used = float(pct) if reset is not None and reset > now else 0.0
+        windows.append((label, used, resets_at))
+    return windows
+
+
+class AgyAutoSwitchEngine(CodexAutoSwitchEngine):
+    """Switch the shared Antigravity login once its Gemini quota nears a limit.
+
+    ``autoswitch.threshold`` is the default gate; ``threshold5h`` and
+    ``threshold7d`` gate the Gemini 5h and weekly windows as they do Codex's.
+    """
+
+    STATE_FILENAME = STATE_FILENAME
+    NO_ACCOUNT_DETAIL = "sign in with agy and run 'ccswap agy add' first"
+
+    def _binding_pct(
+        self, usage: dict | None, now: float, gates: dict[str, float] | None = None
+    ) -> float | None:
+        windows = gemini_windows(usage, now)
+        if not windows:
+            return None
+        if not gates:
+            return max(pct for _, pct, _ in windows)
+        default = self.settings.threshold
+
+        def margin(window: tuple[str, float, str | None]) -> float:
+            return gates.get(window[0].lower(), default) - window[1]
+
+        label, pct, _ = min(windows, key=lambda w: (margin(w), -w[1]))
+        return pct + (default - gates.get(label.lower(), default))
+
+    def _weekly_reset(self, usage: dict | None, now: float) -> float | None:
+        for label, _, resets_at in gemini_windows(usage, now):
+            if label == "Weekly":
+                reset = parse_reset_ts(resets_at)
+                return reset if reset is not None and reset > now else None
+        return None
+
+    def _gate_windows(
+        self, usage: dict | None, now: float
+    ) -> list[tuple[str, float, str | None]]:
+        return gemini_windows(usage, now)
+
+    def _restart_hint(self) -> str:
+        return SWITCH_NOTE
+
+    def _poll_windows(self, usage: dict | None, now: float) -> dict[str, float]:
+        return {label: pct for label, pct, _ in gemini_windows(usage, now)}

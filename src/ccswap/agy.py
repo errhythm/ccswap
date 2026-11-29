@@ -34,6 +34,7 @@ _CLI_MISSING = (
     "Antigravity CLI is not installed. Install it from "
     "https://antigravity.google/docs/getting-started/"
 )
+SWITCH_NOTE = "Shared Antigravity login changed. Restart existing CLI, App, or IDE sessions to use it."
 _USAGE_ERRORS = (
     _CLI_MISSING,
     "Antigravity CLI is not installed",
@@ -375,7 +376,7 @@ class AgyAccountSwitcher:
                    "from": {"number": int(previous) if previous else None,
                             "email": original.credential.email if original.credential else None},
                    "to": {"number": int(number), "email": target.email}, "reason": "requested",
-                   "note": "Shared Antigravity login changed. Restart existing CLI, App, or IDE sessions to use it."}
+                   "note": SWITCH_NOTE}
         if not json_output:
             print(f"Switched Antigravity to account {number}: {target.email}")
             print(payload["note"])
