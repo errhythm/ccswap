@@ -41,7 +41,6 @@ It uses the Claude settings: `autoswitch.threshold` (default 90% used), `thresho
 
 Each switch goes through `ccswap agy switch`, so the custody lock, outgoing-login capture and recovery checks all apply. An account with pending recovery is never a target. The Antigravity check runs in its own thread, so a slow `/usage` read never delays Claude switching. Log lines start with `Antigravity:`, and `--json` events carry `"provider": "agy"`. Restart existing Antigravity CLI, App or IDE sessions after a switch.
 
-
 Switching changes the shared native Antigravity login. Restart existing CLI, App or IDE sessions to use it. Removing a saved account removes only its ccswap backup and quota cache. It leaves the native login signed in.
 
 Usage runs only the native `/usage` command. Each Gemini, Claude/GPT or Argon quota bucket keeps its own group, window and reset time. No account-wide quota is inferred. Reads are cached for 60 seconds. A failed request keeps the last successful measurements.

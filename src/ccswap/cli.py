@@ -9,6 +9,7 @@ import logging
 import math
 import os
 import sys
+import threading
 
 from ccswap import __version__, paths, printer
 from ccswap.codex import CodexAccountSwitcher
@@ -1098,6 +1099,37 @@ def _gate_banner(settings) -> str:
     return ", gates " + " / ".join(parts)
 
 
+_EMIT_LOCK = threading.Lock()
+
+
+def _emit_line(line: str) -> None:
+    """Write one whole output line for `auto`.
+
+    With Antigravity on, the Claude loop and the Antigravity thread both emit.
+    print() writes the text and the newline separately, so two lines could
+    interleave and break the one-object-per-line `--json` contract. One locked
+    write per line keeps each line intact.
+    """
+    with _EMIT_LOCK:
+        sys.stdout.write(line + "\n")
+        sys.stdout.flush()
+
+
+def _stop_agy_thread(agy_engine, agy_thread) -> None:
+    """Stop the Antigravity loop and wait for its in-flight tick.
+
+    A tick can be mid-way through `switch_to` moving the native login, or
+    holding the Antigravity lock for a `/usage` read. Exiting under it would
+    kill that work at an arbitrary point, so shutdown waits for the tick to
+    return. run_loop checks the stop flag before every tick, so the join ends
+    as soon as the current tick does.
+    """
+    if agy_thread is None:
+        return
+    agy_engine.stop()
+    agy_thread.join()
+
+
 def _auto_command(argv: list[str]) -> None:
     """Handle `cswap auto [--once] [--json] [...]`.
 
@@ -1291,7 +1323,7 @@ Defaults live in settings.json in the backup root; flags override them.
         payload = event.to_json()
         if provider is not None:
             payload["provider"] = provider
-        print(json.dumps(payload), flush=True)
+        _emit_line(json.dumps(payload))
 
     def human_emit(event: AutoSwitchEvent, prefix: str = "") -> None:
         stamp = _time.strftime("%H:%M:%S")
@@ -1302,7 +1334,7 @@ Defaults live in settings.json in the backup root; flags override them.
             line = yellowed(line)
         elif event.kind in ("poll", "no-switch", "sleep"):
             line = dimmed(line)
-        print(f"{stamp}  {line}", flush=True)
+        _emit_line(f"{stamp}  {line}")
 
     try:
         switcher = ClaudeAccountSwitcher(debug=args.debug)
@@ -1361,18 +1393,16 @@ Defaults live in settings.json in the backup root; flags override them.
             )
         agy_thread = None
         if agy_engine is not None:
-            import threading
-
             # Its own thread: an Antigravity usage read can hold the
             # Antigravity lock for up to a minute and must not delay Claude.
             agy_thread = threading.Thread(
                 target=agy_engine.run_loop, name="ccswap-agy-auto", daemon=True
             )
             agy_thread.start()
-        code = engine.run_loop()
-        if agy_thread is not None:
-            agy_engine.stop()
-            agy_thread.join(timeout=5)
+        try:
+            code = engine.run_loop()
+        finally:
+            _stop_agy_thread(agy_engine, agy_thread)
         sys.exit(code)
     except ClaudeSwitchError as e:
         if args.json:

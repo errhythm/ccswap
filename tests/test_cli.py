@@ -1548,6 +1548,116 @@ class TestAutoCommand:
         _, agy_engines = self._run_with_agy(["--once", "--no-antigravity"], temp_home)
         assert agy_engines == []
 
+    def test_json_lines_stay_whole_with_both_engines_emitting(
+        self, temp_home, monkeypatch
+    ):
+        """The Claude loop and the Antigravity thread emit at the same time;
+        every `--json` line must still be exactly one object."""
+        import threading
+        import time
+
+        from ccswap.autoswitch import NoSwitchEvent
+
+        class SlowStdout:
+            """Yields between writes, so a split print() would interleave."""
+
+            def __init__(self):
+                self.chunks: list[str] = []
+
+            def write(self, text):
+                time.sleep(0.0005)
+                self.chunks.append(text)
+                return len(text)
+
+            def flush(self):
+                pass
+
+        out = SlowStdout()
+        monkeypatch.setattr(sys, "stdout", out)
+        go = threading.Barrier(2)
+
+        def burst(engine, reason):
+            go.wait(timeout=5)
+            for _ in range(40):
+                engine.on_event(NoSwitchEvent(reason=reason))
+            return 0
+
+        class ClaudeEngine(self.FakeEngine):
+            def run_loop(self):
+                code = burst(self, "below-threshold")
+                time.sleep(0.05)  # let the agy burst finish too
+                return code
+
+        class AgyEngine(self.FakeEngine):
+            instances: list = []
+
+            def run_loop(self):
+                return burst(self, "cooldown")
+
+        with patch("ccswap.autoswitch.AutoSwitchEngine", ClaudeEngine), \
+             patch("ccswap.agy_autoswitch.AgyAutoSwitchEngine", AgyEngine), \
+             patch("os.geteuid", return_value=1000, create=True), \
+             patch.object(sys, "argv",
+                          ["claude-swap", "auto", "--json", "--antigravity"]):
+            with pytest.raises(SystemExit) as excinfo:
+                cli.main()
+        assert excinfo.value.code == 0
+        lines = "".join(out.chunks).splitlines()
+        assert len(lines) == 80
+        payloads = [json.loads(line) for line in lines]
+        assert sum(p.get("provider") == "agy" for p in payloads) == 40
+
+    def _run_with_slow_agy_tick(self, temp_home, claude_run_loop):
+        """Antigravity's loop is mid-tick when Claude's loop ends."""
+        import threading
+        import time
+
+        state = {"tick_done": False}
+        in_tick = threading.Event()
+
+        class AgyEngine(self.FakeEngine):
+            instances: list = []
+
+            def __init__(self, *a, **kw):
+                super().__init__(*a, **kw)
+                self.stopped = threading.Event()
+
+            def stop(self):
+                self.stopped.set()
+
+            def run_loop(self):
+                in_tick.set()
+                self.stopped.wait(timeout=5)
+                time.sleep(0.2)  # the tick finishes after stop() is asked
+                state["tick_done"] = True
+                return 0
+
+        class ClaudeEngine(self.FakeEngine):
+            def run_loop(self):
+                assert in_tick.wait(timeout=5)
+                return claude_run_loop()
+
+        with patch("ccswap.autoswitch.AutoSwitchEngine", ClaudeEngine), \
+             patch("ccswap.agy_autoswitch.AgyAutoSwitchEngine", AgyEngine), \
+             patch("os.geteuid", return_value=1000, create=True), \
+             patch.object(sys, "argv", ["claude-swap", "auto", "--antigravity"]):
+            with pytest.raises(SystemExit) as excinfo:
+                cli.main()
+        return excinfo.value.code, state["tick_done"]
+
+    def test_shutdown_waits_for_the_in_flight_antigravity_tick(self, temp_home):
+        code, tick_done = self._run_with_slow_agy_tick(temp_home, lambda: 0)
+        assert code == 0
+        assert tick_done
+
+    def test_ctrl_c_waits_for_the_in_flight_antigravity_tick(self, temp_home):
+        def interrupted():
+            raise KeyboardInterrupt
+
+        code, tick_done = self._run_with_slow_agy_tick(temp_home, interrupted)
+        assert code == 130
+        assert tick_done
+
     def test_unknown_flag_errors(self, temp_home, capsys):
         with patch.object(sys, "argv", ["claude-swap", "auto", "--bogus"]):
             with pytest.raises(SystemExit) as excinfo:
