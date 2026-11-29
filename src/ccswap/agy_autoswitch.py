@@ -26,7 +26,9 @@ STATE_FILENAME = "agy_autoswitch_state.json"
 # an older one means the reader is failing (for example agy missing from a
 # service PATH) and the numbers are frozen.
 MAX_USAGE_AGE_S = 600.0
-GEMINI_GROUP_PREFIX = "gemini"
+# Matched exactly: other Gemini groups (for example "Gemini 4 Argon") are
+# separate quotas and must not drive switching or overwrite these windows.
+GEMINI_GROUP = "gemini models"
 _LABELS = {"weekly": "Weekly", "5h": "5h"}
 
 
@@ -50,7 +52,7 @@ def gemini_windows(
         pct = window.get("pct")
         if (
             not isinstance(group, str)
-            or not group.lower().startswith(GEMINI_GROUP_PREFIX)
+            or group.strip().lower() != GEMINI_GROUP
             or label is None
             or isinstance(pct, bool)
             or not isinstance(pct, (int, float))

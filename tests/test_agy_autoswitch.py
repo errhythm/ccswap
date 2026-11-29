@@ -84,6 +84,15 @@ def test_gemini_windows_ignore_other_groups_and_unused_resets():
     assert gemini_windows({"scoped": "bad"}, NOW) == []
 
 
+def test_gemini_windows_ignore_other_gemini_groups():
+    usage = _usage(10, 5)
+    usage["scoped"].append(_window("Gemini 4 Argon", "weekly", 100, _iso(NOW + 3_600)))
+    assert gemini_windows(usage, NOW) == [
+        ("Weekly", 10, _iso(NOW + 86_400)),
+        ("5h", 5, _iso(NOW + 3_600)),
+    ]
+
+
 def test_switches_off_an_exhausted_weekly_window_and_records_state(tmp_path):
     switcher = FakeAgySwitcher(tmp_path, (
         _account("1", _usage(99.8, 12), active=True), _account("2", _usage(1, 1)),
