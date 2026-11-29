@@ -39,11 +39,12 @@ def _usage(weekly: float, five_hour: float = 0.0, *, weekly_reset: float = NOW +
 
 
 def _account(number: str, usage: dict | None, *, active: bool = False,
-             switchable: bool = True) -> AccountSnapshot:
+             switchable: bool = True, age_s: float | None = 5.0,
+             last_error: str | None = None) -> AccountSnapshot:
     return AccountSnapshot(
         number=number, email=f"{number}@example.com", org_name="Antigravity", org_uuid="",
         is_active=active, kind="oauth", switchable=switchable,
-        usage=UsageEntry(last_good=usage),
+        usage=UsageEntry(last_good=usage, age_s=age_s, last_error=last_error),
     )
 
 
@@ -139,6 +140,22 @@ def test_missing_gemini_group_is_unknown_usage(tmp_path):
     assert _engine(switcher, events).tick() is TickOutcome.NO_ACTION
     assert events[-1].reason == "active-usage-unknown"
     assert not switcher.switched_to
+
+
+def test_frozen_readings_are_not_acted_on(tmp_path):
+    error = "Antigravity CLI is not installed"
+    for active_age, candidate_age, reason in ((None, 5, "active-usage-unknown"),
+                                              (601, 5, "active-usage-unknown"),
+                                              (5, 601, "no-qualifying-candidate")):
+        switcher = FakeAgySwitcher(tmp_path, (
+            _account("1", _usage(100), active=True, age_s=active_age, last_error=error),
+            _account("2", _usage(0), age_s=candidate_age, last_error=error),
+        ))
+        events = []
+        _engine(switcher, events).tick()
+        assert not switcher.switched_to
+        assert events[-1].reason == reason
+    assert events[0].fetch_errors == {"2": error}
 
 
 def test_consume_first_moves_to_the_sooner_weekly_reset_below_threshold(tmp_path):

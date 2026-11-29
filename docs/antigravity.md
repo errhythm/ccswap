@@ -31,7 +31,7 @@ ccswap auto --antigravity                       # this run only; --no-antigravit
 ccswap auto --once --dry-run --antigravity      # show the decision without switching
 ```
 
-The decision reads only the Gemini Models group. Its binding usage is the worse of the Gemini weekly and 5h windows. The Claude and GPT group is ignored. A window whose reset time has passed counts as unused, which covers the `1970-01-01` reset Antigravity reports for a group the account never used. An account with no Gemini reading is never switched off or onto.
+The decision reads only the Gemini Models group. Its binding usage is the worse of the Gemini weekly and 5h windows. The Claude and GPT group is ignored. A window whose reset time has passed counts as unused, which covers the `1970-01-01` reset Antigravity reports for a group the account never used. An account with no Gemini reading, or a reading more than ten minutes old, is never switched off or onto. Usage reads need `agy` on the PATH: `ccswap auto --install-service` writes a PATH with `~/.local/bin`, `/opt/homebrew/bin` and `/usr/local/bin`, but a hand-written LaunchAgent must set one itself.
 
 It uses the Claude settings: `autoswitch.threshold` (default 90% used), `threshold5h` for the Gemini 5h window, `threshold7d` for the Gemini weekly window, `cooldownSeconds`, `hysteresisPct`, `intervalSeconds` and `strategy`. The rules match Codex auto-switching:
 

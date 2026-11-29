@@ -10,7 +10,8 @@ passed (including that 1970 placeholder) counts as unused.
 The decision rules are the Codex engine's: switch at the threshold to a
 saved account with room, rank by soonest weekly reset under consume-first,
 and once every account is past the threshold keep the active one until it
-is exhausted. Every switch goes through ``AgyAccountSwitcher.switch_to``, so
+is exhausted. A reading more than ten minutes old is treated as unknown.
+Every switch goes through ``AgyAccountSwitcher.switch_to``, so
 the custody lock, recovery journal and outgoing-login capture all apply.
 """
 
@@ -21,6 +22,10 @@ from ccswap.codex_autoswitch import CodexAutoSwitchEngine
 from ccswap.poll_policy import parse_reset_ts
 
 STATE_FILENAME = "agy_autoswitch_state.json"
+# A reading older than this is not acted on. Reads refresh every minute, so
+# an older one means the reader is failing (for example agy missing from a
+# service PATH) and the numbers are frozen.
+MAX_USAGE_AGE_S = 600.0
 GEMINI_GROUP_PREFIX = "gemini"
 _LABELS = {"weekly": "Weekly", "5h": "5h"}
 
@@ -67,6 +72,12 @@ class AgyAutoSwitchEngine(CodexAutoSwitchEngine):
 
     STATE_FILENAME = STATE_FILENAME
     NO_ACCOUNT_DETAIL = "sign in with agy and run 'ccswap agy add' first"
+
+    def _decision_usage(self, account) -> dict | None:
+        entry = account.usage
+        if entry.sentinel is not None or entry.age_s is None or entry.age_s > MAX_USAGE_AGE_S:
+            return None
+        return entry.last_good
 
     def _binding_pct(
         self, usage: dict | None, now: float, gates: dict[str, float] | None = None

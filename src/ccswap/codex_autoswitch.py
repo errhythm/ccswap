@@ -108,6 +108,9 @@ class CodexAutoSwitchEngine:
     def _emit(self, event: AutoSwitchEvent) -> None:
         self.on_event(event)
 
+    def _decision_usage(self, account) -> dict | None:
+        return account.usage.last_good if account.usage.sentinel is None else None
+
     def _binding_pct(
         self, usage: dict | None, now: float, gates: dict[str, float] | None = None
     ) -> float | None:
@@ -158,9 +161,7 @@ class CodexAutoSwitchEngine:
             return TickOutcome.NO_ACTION
 
         usage = {
-            number: account.usage.last_good
-            if account.usage.sentinel is None
-            else None
+            number: self._decision_usage(account)
             for number, account in accounts.items()
         }
         headroom = {
