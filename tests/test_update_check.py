@@ -790,7 +790,7 @@ class TestRunSelfUpgradeRestartsServices:
         with patch(
             "ccswap.update_check._installed_version_on_disk", return_value="0.28.0"
         ), patch(
-            "ccswap.launch_agent.restart_loaded", return_value=["com.ccswap.menubar"]
+            "ccswap.launch_agent.restart_running", return_value=["com.ccswap.menubar"]
         ) as restart:
             assert run_self_upgrade("0.27.2") == 0
         restart.assert_called_once()
@@ -802,7 +802,7 @@ class TestRunSelfUpgradeRestartsServices:
         mock_run.return_value = MagicMock(returncode=0)
         with patch(
             "ccswap.update_check._installed_version_on_disk", return_value="0.27.2"
-        ), patch("ccswap.launch_agent.restart_loaded") as restart:
+        ), patch("ccswap.launch_agent.restart_running") as restart:
             assert run_self_upgrade("0.27.2") == 0
         restart.assert_not_called()
 

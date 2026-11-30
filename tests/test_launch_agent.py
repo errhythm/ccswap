@@ -542,16 +542,22 @@ def test_build_plist_forwards_codex_home_only_to_the_hub(tmp_path, label, home, 
     assert ("CODEX_HOME" in parsed["EnvironmentVariables"]) is forwarded
 
 
-# --- restart_loaded --------------------------------------------------------
+# --- restart_running -------------------------------------------------------
 
 
-def test_restart_loaded_kickstarts_only_the_loaded_services():
+def test_restart_running_kickstarts_only_services_with_a_process():
+    # The menu bar runs; `auto` is loaded but exited (a deliberate Quit
+    # keeps it registered); the hub isn't loaded.
     def run(argv, **kwargs):
         if argv[1] == "print":
-            return _completed(0 if argv[2].endswith(launch_agent.LABEL) else 1)
+            if argv[2].endswith(launch_agent.LABEL):
+                return _completed(0, stdout="\tstate = running\n\tpid = 42\n")
+            if argv[2].endswith(launch_agent.AUTO_LABEL):
+                return _completed(0, stdout="\tstate = not running\n")
+            return _completed(1)
         return _completed(0)
 
     with patch.object(launch_agent.subprocess, "run", side_effect=run) as mock:
-        assert launch_agent.restart_loaded(uid=UID) == [launch_agent.LABEL]
+        assert launch_agent.restart_running(uid=UID) == [launch_agent.LABEL]
     kicks = [c.args[0] for c in mock.call_args_list if c.args[0][1] == "kickstart"]
     assert kicks == [["launchctl", "kickstart", "-k", f"gui/{UID}/{launch_agent.LABEL}"]]

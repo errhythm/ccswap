@@ -436,7 +436,7 @@ def _restart_services() -> None:
     from ccswap.exceptions import ClaudeSwitchError
 
     try:
-        restarted = launch_agent.restart_loaded()
+        restarted = launch_agent.restart_running()
     except ClaudeSwitchError:
         return
     for label in restarted:

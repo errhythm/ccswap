@@ -237,17 +237,18 @@ def is_loaded(label: str = LABEL, uid: int | None = None) -> bool:
     return _launchctl("print", service_target(label, uid)).returncode == 0
 
 
-def restart_loaded(uid: int | None = None) -> list[str]:
-    """``kickstart -k`` every loaded ccswap service; returns the labels restarted.
+def restart_running(uid: int | None = None) -> list[str]:
+    """``kickstart -k`` every running ccswap service; returns the labels restarted.
 
     The plist pins the console script, which keeps its path across upgrades,
     so an upgrade only needs the running process replaced, not a reinstall.
+    A loaded service with no process (a menu bar the user quit) stays stopped.
     """
     _require_macos()
     return [
         label
         for label in _SERVICES
-        if is_loaded(label, uid)
+        if status(label, uid)["pid"] is not None
         and _launchctl("kickstart", "-k", service_target(label, uid)).returncode == 0
     ]
 
