@@ -217,26 +217,20 @@ class TestRealShell:
         assert "timed out" in caplog.text
 
     def test_timeout_kills_the_commands_children(self, tmp_path: Path, monkeypatch):
-        import os
         import time
 
-        monkeypatch.setattr(notify, "COMMAND_TIMEOUT_S", 0.5)
-        pid_file = tmp_path / "pid"
+        monkeypatch.setattr(notify, "COMMAND_TIMEOUT_S", 0.3)
+        survived = tmp_path / "survived"
+        # A child that outlives the timeout writes the file; a killed one can't.
+        # This checks behavior, not the pid, so an unreaped zombie can't fool it.
         n = EventNotifier(
-            NotifySettings(command=f'sleep 30 & echo $! > "{pid_file}"; wait'),
+            NotifySettings(command=f'(sleep 1; touch "{survived}") & wait'),
             "claude",
             background=False,
         )
         n.handle(_switch())
-        pid = int(pid_file.read_text())
-        deadline = time.monotonic() + 5
-        while time.monotonic() < deadline:
-            try:
-                os.kill(pid, 0)
-            except ProcessLookupError:
-                return
-            time.sleep(0.05)
-        pytest.fail("the command's child outlived the timeout")
+        time.sleep(1.5)
+        assert not survived.exists(), "the command's child outlived the timeout"
 
     def test_failing_command_is_logged(self, caplog):
         n = EventNotifier(
