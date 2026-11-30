@@ -564,6 +564,7 @@ def _kicks(mock):
     return [c.args[0] for c in mock.call_args_list if c.args[0][1] == "kickstart"]
 
 
+@pytest.mark.skipif(sys.platform == "win32", reason="no SIGUSR1 on Windows")
 def test_restart_running_restarts_only_services_with_a_process(tmp_path):
     # The menu bar and the hub run; `auto` is loaded but exited (a deliberate
     # Quit keeps it registered).

@@ -294,7 +294,8 @@ class MenuBarController:
             thread.join()
         # The execv that follows keeps the pid, so the restart marker still
         # names it; ignored, SIGUSR1 can't kill the new image before its handler.
-        signal.signal(signal.SIGUSR1, signal.SIG_IGN)
+        if hasattr(signal, "SIGUSR1"):  # not on Windows
+            signal.signal(signal.SIGUSR1, signal.SIG_IGN)
         return True
 
     # ---- refresh plumbing -----------------------------------------------------

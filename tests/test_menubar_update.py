@@ -92,6 +92,7 @@ def test_a_restart_request_waits_for_the_classic_menus_install(env, execs, monke
     assert [e for e in execs if isinstance(e, str)] == ["installed", "exec"]
 
 
+@pytest.mark.skipif(sys.platform == "win32", reason="no SIGUSR1 on Windows")
 def test_quiesce_ignores_restart_requests_before_the_execv(env, execs):  # noqa: F811
     # execv keeps the pid the restart marker names; a handler would not survive it.
     assert env.ctl.quiesce()

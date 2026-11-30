@@ -864,7 +864,9 @@ def run(switcher, classic: bool = False) -> int:
     """
     # Until the restart handler is in, SIGUSR1 (from `ccswap upgrade`) would
     # kill the process. Ignored, it stays ignored across the app-bundle execv.
-    signal.signal(signal.SIGUSR1, signal.SIG_IGN)
+    # Windows has no SIGUSR1, and no `ccswap upgrade` restart to take.
+    if hasattr(signal, "SIGUSR1"):
+        signal.signal(signal.SIGUSR1, signal.SIG_IGN)
     # This module is import-safe without the extra, so the CLI's guard around
     # ``from ccswap.menubar import run`` never sees a missing dependency; the
     # failure lands here and becomes the error type the CLI renders cleanly.
@@ -928,7 +930,8 @@ def run(switcher, classic: bool = False) -> int:
     )
     # `ccswap upgrade` asks for a restart this way instead of killing a switch,
     # and signals only the pid in the marker.
-    signal.signal(signal.SIGUSR1, lambda *_: controller.request_restart())
+    if hasattr(signal, "SIGUSR1"):
+        signal.signal(signal.SIGUSR1, lambda *_: controller.request_restart())
     marker = switcher.backup_dir / RESTART_MARKER
     try:
         atomic_write_bytes(marker, str(os.getpid()).encode())

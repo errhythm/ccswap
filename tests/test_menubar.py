@@ -828,6 +828,7 @@ def test_run_without_the_extra_raises_clean_error(monkeypatch):
         menubar.run(switcher=None)
 
 
+@pytest.mark.skipif(sys.platform == "win32", reason="no SIGUSR1 on Windows")
 def test_run_takes_restart_requests_before_the_engines_start(monkeypatch, tmp_path):
     """SIGUSR1 (from `ccswap upgrade`) is ignored from the first line, then
     becomes a restart request before any engine can be mid-switch. The marker
