@@ -1115,7 +1115,11 @@ def _emit_line(line: str) -> None:
         sys.stdout.flush()
 
 
-def _stop_agy_thread(agy_engine, agy_thread) -> None:
+# How long shutdown waits quietly before saying it is waiting on Antigravity.
+_AGY_STOP_GRACE_S = 0.5
+
+
+def _stop_agy_thread(agy_engine, agy_thread, json_output: bool = False) -> None:
     """Stop the Antigravity loop and wait for its in-flight tick.
 
     A tick can be mid-way through `switch_to` moving the native login, or
@@ -1127,7 +1131,15 @@ def _stop_agy_thread(agy_engine, agy_thread) -> None:
     if agy_thread is None:
         return
     agy_engine.stop()
-    agy_thread.join()
+    agy_thread.join(timeout=_AGY_STOP_GRACE_S)
+    if agy_thread.is_alive():
+        # A /usage read can take up to a minute; say so instead of looking hung.
+        note = dimmed("Waiting for the Antigravity check to finish. Ctrl-C again quits now.")
+        if json_output:
+            print(note, file=sys.stderr, flush=True)
+        else:
+            _emit_line(note)
+        agy_thread.join()
 
 
 def _auto_command(argv: list[str]) -> None:
@@ -1402,7 +1414,7 @@ Defaults live in settings.json in the backup root; flags override them.
         try:
             code = engine.run_loop()
         finally:
-            _stop_agy_thread(agy_engine, agy_thread)
+            _stop_agy_thread(agy_engine, agy_thread, args.json)
         sys.exit(code)
     except ClaudeSwitchError as e:
         if args.json:

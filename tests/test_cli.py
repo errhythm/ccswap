@@ -1650,6 +1650,15 @@ class TestAutoCommand:
         assert code == 0
         assert tick_done
 
+    def test_shutdown_says_it_is_waiting_on_a_slow_antigravity_tick(
+        self, temp_home, capsys, monkeypatch
+    ):
+        monkeypatch.setattr(cli, "_AGY_STOP_GRACE_S", 0.0)
+        code, tick_done = self._run_with_slow_agy_tick(temp_home, lambda: 0)
+        assert code == 0
+        assert tick_done
+        assert "Waiting for the Antigravity check to finish" in capsys.readouterr().out
+
     def test_ctrl_c_waits_for_the_in_flight_antigravity_tick(self, temp_home):
         def interrupted():
             raise KeyboardInterrupt
