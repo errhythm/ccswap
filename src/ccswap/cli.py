@@ -752,7 +752,7 @@ def _hub_service(args) -> int:
             print(f"  logs:  {result['stderr_log']}")
             print(dimmed(
                 f"It starts at login from now on. Paste `{_prog_name()} hub key` into T3 Code. "
-                "Re-run this after a ccswap upgrade."
+                "`ccswap upgrade` restarts it on the new build."
             ))
             return 0
         if args.action == "uninstall":
@@ -1713,13 +1713,12 @@ def _menubar_service(args) -> int:
         print(f"  logs:  {result['stderr_log']}")
         print(
             dimmed(
-                "It starts at login from now on. Re-run this after a ccswap "
-                "upgrade to point launchd at the new build."
+                "It starts at login from now on. `ccswap upgrade` restarts it "
+                "on the new build."
             )
         )
         if unsupported:
-            # The hint printed above is about upgrades. A reinstall does not
-            # restart the service that is already running, so say that here.
+            # The interpreter warning needs a reinstall after the fix, so say so.
             warning(
                 unsupported + "\n  Then run: ccswap menubar --install-service",
                 file=sys.stderr,
@@ -1749,8 +1748,8 @@ def _auto_service(args) -> int:
         print(f"  logs:  {result['stdout_log']}")
         print(
             dimmed(
-                "It starts at login from now on. Re-run this after a ccswap "
-                "upgrade to point launchd at the new build."
+                "It starts at login from now on. `ccswap upgrade` restarts it "
+                "on the new build."
             )
         )
         if launch_agent.is_loaded():

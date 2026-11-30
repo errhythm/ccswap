@@ -191,6 +191,9 @@ class ThreadedCtl(Fake):
         self._lock, self._calls, self.threads = threading.Lock(), [], []
         self.gate = gate  # held by the test to keep an action running
 
+    def _track(self, thread):  # tested on the real controller in test_menubar_update
+        pass
+
     def _spawn(self, fn, *args):
         t = threading.Thread(target=fn, args=args)
         self.threads.append(t)

@@ -36,6 +36,7 @@ from __future__ import annotations
 
 import logging
 import os
+import signal
 import subprocess
 import sys
 import threading
@@ -220,6 +221,7 @@ class MenuBarController:
         self.updating = False
         self._update_checked: float | None = None  # monotonic
         self._update_dirty = False
+        self._restart_asked = False  # set from a signal handler; see request_restart()
         for pid, spec in providers.items():
             self.states[pid] = self._build_state(pid, spec, claude_switcher)
 
@@ -290,6 +292,10 @@ class MenuBarController:
         self.stop()
         for thread in threads:
             thread.join()
+        # The execv that follows keeps the pid, so the restart marker still
+        # names it; ignored, SIGUSR1 can't kill the new image before its handler.
+        if hasattr(signal, "SIGUSR1"):  # not on Windows
+            signal.signal(signal.SIGUSR1, signal.SIG_IGN)
         return True
 
     # ---- refresh plumbing -----------------------------------------------------
@@ -349,6 +355,9 @@ class MenuBarController:
                 fn(*args)
             except Exception:
                 self._logger.exception("menubar main-thread call failed")
+        if self._restart_asked:
+            self._restart_asked = False
+            self._restart_after_update("the new version")
         changed = self._apply_results() or bool(calls)
         note, self._claude_note = self._claude_note, None
         if note is not None:
@@ -637,8 +646,16 @@ class MenuBarController:
         if self.updating:
             return False
         self.updating, self._update_dirty = True, True
-        threading.Thread(target=self.upgrade, name="ccswap-upgrade", daemon=True).start()
+        thread = threading.Thread(target=self.upgrade, name="ccswap-upgrade", daemon=True)
+        thread.start()
+        self._track(thread)  # a restart's quiesce() waits for the install
         return True
+
+    def request_restart(self) -> None:
+        """``ccswap upgrade``'s SIGUSR1: restart on the new build at the next
+        tick(), through the same quiesce as an update from the menu. Only a
+        flag: the handler can run while the main thread holds ``_lock``."""
+        self._restart_asked = True
 
     def _restart_after_update(self, version: str) -> None:  # main thread
         from ccswap.update_check import install_python

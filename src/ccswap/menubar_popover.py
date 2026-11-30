@@ -247,7 +247,8 @@ class ActionRunner:
                 return
         self.running = action
         try:
-            self.controller._spawn(self._work, body)
+            # Tracked, so a restart's quiesce() waits for a switch to finish writing.
+            self.controller._track(self.controller._spawn(self._work, body))
         except Exception as exc:
             self._finish({"ok": False, "action": action, "error": type(exc).__name__})
 

@@ -428,6 +428,35 @@ def _installed_version_on_disk() -> str | None:
     return version or None
 
 
+def _restart_services() -> None:
+    """Restart launchd services so they run the build just installed."""
+    if sys.platform != "darwin":
+        return
+    from ccswap import launch_agent
+    from ccswap.exceptions import ClaudeSwitchError
+
+    try:
+        if launch_agent.status(launch_agent.AUTO_LABEL)["pid"] is not None:
+            print("Waiting for auto-switch to finish its current check (up to a minute)...")
+        restarted = launch_agent.restart_running()
+    except ClaudeSwitchError:
+        return
+    except KeyboardInterrupt:
+        # auto may have stopped on our SIGTERM, and launchd won't restart a clean exit.
+        print("\nIf auto-switch stopped, start it again: ccswap auto --install-service")
+        raise
+    for label, ok in restarted.items():
+        if ok:
+            print(f"Restarting {label}.")
+        elif label == launch_agent.LABEL:
+            print("Quit and reopen the menu bar to use the new version.")
+        elif label == launch_agent.AUTO_LABEL:
+            print("Auto-switch is still finishing a check. Once it stops, start it "
+                  "again on the new version: ccswap auto --install-service")
+        else:
+            print(f"Couldn't restart {label}; it still runs the old version.")
+
+
 def run_self_upgrade(current_version: str | None = None) -> int:
     """Run the appropriate upgrade command for the current install method.
 
@@ -498,6 +527,7 @@ def run_self_upgrade(current_version: str | None = None) -> int:
     after = _installed_version_on_disk()
     if before and after and after != before:
         print(accent(f"ccswap upgraded: {before} -> {after}"))
+        _restart_services()
     elif before and after:
         print(f"ccswap is still at {after}.")
 

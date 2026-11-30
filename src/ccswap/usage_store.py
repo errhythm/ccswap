@@ -326,6 +326,9 @@ class UsageEntry:
 
     sentinel: str | None = None
     last_good: dict | None = None
+    # ``last_good`` as the last fetch returned it, before a newer status-line
+    # reading's 5h/7d (:meth:`UsageStore.observe`) is laid over it.
+    fetched_last_good: dict | None = None
     fetched_at: float | None = None
     age_s: float | None = None
     last_attempt_at: float | None = None
@@ -938,6 +941,25 @@ def _failure_backoff_s(
     return max(asked, computed)
 
 
+LIVE_WINDOWS = ("five_hour", "seven_day")
+
+
+def _overlay_live(last_good: object, live: object, fetched_at: float | None) -> dict | None:
+    """``last_good`` with the 5h/7d windows of a status-line reading
+    (:meth:`UsageStore.observe`) taken after the last fetch. Scoped and spend
+    windows always come from the fetch: Claude Code doesn't report them."""
+    if not isinstance(last_good, dict):
+        return None
+    if (
+        not isinstance(live, dict)
+        or fetched_at is None
+        or (_num_or_none(live.get("at")) or 0.0) <= fetched_at
+    ):
+        return last_good
+    windows = {k: live[k] for k in LIVE_WINDOWS if isinstance(live.get(k), dict)}
+    return {**last_good, **windows} if windows else last_good
+
+
 class UsageStore:
     """The ``cache/usage.json`` table. All writes go read-modify-write under
     ``cache/.usage.lock``; reads are lock-free (writes are atomic replaces).
@@ -1059,7 +1081,10 @@ class UsageStore:
                 )
             )
             out[num] = UsageEntry(
-                last_good=last_good if isinstance(last_good, dict) else None,
+                # Trust above is judged on the fetched reading alone; a newer
+                # status-line reading only supplies the 5h/7d figures.
+                last_good=_overlay_live(last_good, row.get("live"), fetched_at),
+                fetched_last_good=last_good if isinstance(last_good, dict) else None,
                 fetched_at=fetched_at,
                 age_s=age_s,
                 last_attempt_at=last_attempt_at,
@@ -1349,6 +1374,52 @@ class UsageStore:
 
         self._mutate(identities, readings.keys(), apply)
         return adopted
+
+    def observe(
+        self, num: str, identity: Identity, windows: dict, *, at: float,
+        timeout: float = 0.5,
+    ) -> bool:
+        """Store 5h/7d windows Claude Code reported to its status line for
+        ``num`` (shaped like :func:`oauth.build_usage_result`'s), received at
+        ``at``.
+
+        Kept beside ``lastGood``, never in it: :meth:`entries` lays them over
+        the fetched reading only while they are newer than it, and fetch
+        state, trust and the poll plan stay the collector's. A missing or
+        reassigned row is left alone, and so is a reading no newer than the
+        row's fetch or live reading. A busy lock gives up after ``timeout``
+        (the caller is a status line). Returns whether it stored.
+        """
+        windows = {k: windows[k] for k in LIVE_WINDOWS if isinstance(windows.get(k), dict)}
+        if not windows:
+            return False
+        lock = FileLock(self._lock_path, timeout=timeout)
+        if not lock.acquire():
+            return False
+        try:
+            rows = self._read_rows()
+            row = rows.get(num)
+            if not self._matches(row, identity):
+                return False
+            assert isinstance(row, dict)
+            old = row.get("live")
+            old_at = (_num_or_none(old.get("at")) if isinstance(old, dict) else None) or 0.0
+            fetched = _num_or_none(row.get("fetchedAt")) or 0.0
+            # A fetch or reading can land after this one arrived, even while
+            # we waited for the lock; dated ``at``, older figures would cover it.
+            if at <= fetched or at <= old_at:
+                return False
+            # Keep the other window of a reading that still beats the fetch.
+            kept = (
+                {k: old[k] for k in LIVE_WINDOWS if isinstance(old.get(k), dict)}
+                if isinstance(old, dict) and old_at > fetched
+                else {}
+            )
+            row["live"] = {**kept, **windows, "at": at}
+            self._write_rows(rows)
+            return True
+        finally:
+            lock.release()
 
     def set_poll_plan(
         self,
