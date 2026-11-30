@@ -174,3 +174,136 @@ def test_cached_window_past_its_reset_has_no_figure(backup):
     assert re.search(r"5h \? reset ", text) and re.search(r"7d .*  60%", text)
     # Claude Code's own live numbers are taken as given.
     assert "24%" in plain(statusline.render(SAMPLE, statusline.DARK, backup))
+
+
+# -- ingest: status-line readings into the usage cache (upstream #575) --------
+
+from ccswap.usage_store import UsageStore  # noqa: E402
+
+IDENT = {"1": ("a@x.io", "o"), "2": ("b@x.io", "o")}
+
+
+def _login(backup, email):
+    cfg = backup / "claude"
+    cfg.mkdir(exist_ok=True)
+    (cfg / ".claude.json").write_text(json.dumps(
+        {"oauthAccount": {"emailAddress": email, "organizationUuid": "o"}}
+    ))
+
+
+# The fixture's fetched resets, so a reading matches the slot it claims.
+FIVE_RESET, SEVEN_RESET = 1893456000, 1893542400  # 2030-01-01, 2030-01-02 UTC
+
+
+def _snap(five, seven=95, session="s1", five_reset=FIVE_RESET):
+    return {**SAMPLE, "session_id": session, "rate_limits": {
+        "five_hour": {"used_percentage": five, "resets_at": five_reset},
+        "seven_day": {"used_percentage": seven, "resets_at": SEVEN_RESET},
+    }}
+
+
+def _set_row(backup, num, **windows):
+    path = backup / "cache" / "usage.json"
+    table = json.loads(path.read_text())
+    for key, reset in windows.items():
+        table["accounts"][num]["lastGood"][key]["resets_at"] = reset
+    path.write_text(json.dumps(table))
+
+
+def _five(backup, num):
+    return UsageStore(backup / "cache").entries(IDENT)[num].last_good["five_hour"]["pct"]
+
+
+def test_ingest_credits_a_new_reply_to_the_sessions_login(backup):
+    _login(backup, "b@x.io")
+    assert not statusline.ingest(_snap(50), backup)  # first render: baseline only
+    assert _five(backup, "2") == 40
+    assert statusline.ingest(_snap(55), backup)
+    assert _five(backup, "2") == 55.0
+    row = json.loads((backup / "cache" / "usage.json").read_text())["accounts"]["2"]
+    assert "seven_day" not in row["live"]  # unchanged 7d is no news
+    assert row["lastGood"]["five_hour"]["pct"] == 40  # the fetch itself is untouched
+    assert not statusline.ingest(_snap(55), backup)  # same figures: no write
+
+
+def test_ingest_skips_a_render_across_a_switch(backup):
+    _login(backup, "b@x.io")
+    statusline.ingest(_snap(50), backup)
+    _login(backup, "a@x.io")  # switched between the reply and this render
+    assert not statusline.ingest(_snap(91), backup)
+    assert _five(backup, "1") == 12 and _five(backup, "2") == 40
+    assert not statusline.ingest(_snap(91), backup)  # stale figures stay uncredited
+    assert statusline.ingest(_snap(3), backup)  # the first reply as a@x.io
+    assert _five(backup, "1") == 3.0
+
+
+def test_ingest_follows_a_run_profile_login_not_the_active_slot(backup):
+    _login(backup, "a@x.io")  # this session's config dir is slot 1's, #2 is active
+    statusline.ingest(_snap(20), backup)
+    assert statusline.ingest(_snap(21), backup)
+    assert _five(backup, "1") == 21.0 and _five(backup, "2") == 40
+
+
+def test_ingest_ignores_an_unsaved_login(backup):
+    _login(backup, "stranger@x.io")
+    statusline.ingest(_snap(20), backup)
+    assert not statusline.ingest(_snap(21), backup)
+
+
+def test_a_later_fetch_wins_over_a_status_line_reading(backup):
+    _login(backup, "b@x.io")
+    statusline.ingest(_snap(50), backup)
+    statusline.ingest(_snap(55), backup)
+    path = backup / "cache" / "usage.json"
+    table = json.loads(path.read_text())
+    table["accounts"]["2"]["fetchedAt"] = table["accounts"]["2"]["live"]["at"] + 1
+    path.write_text(json.dumps(table))
+    assert _five(backup, "2") == 40
+
+
+def test_main_never_fails_on_ingest(backup):
+    with (
+        patch("sys.stdin", io.StringIO(json.dumps(_snap(50)))),
+        patch("ccswap.paths.get_backup_root", return_value=backup),
+        patch.object(statusline, "ingest", side_effect=RuntimeError),
+    ):
+        assert statusline.main() == 0
+
+
+def test_ingest_rejects_figures_from_a_token_the_session_still_holds(backup):
+    # Config says b@x.io, but the replies still come from a@x.io's cached
+    # token: their 7d reset is a@x.io's, not b@x.io's.
+    _set_row(backup, "2", seven_day="2030-01-05T00:00:00+00:00")
+    _login(backup, "b@x.io")
+    statusline.ingest(_snap(50), backup)
+    assert not statusline.ingest(_snap(92), backup)
+    assert _five(backup, "2") == 40
+
+
+def test_ingest_needs_one_open_window_to_compare(backup):
+    _set_row(backup, "2", five_hour="2020-01-01T00:00:00+00:00",
+             seven_day="2020-01-01T00:00:00+00:00")
+    _login(backup, "b@x.io")
+    statusline.ingest(_snap(50), backup)
+    assert not statusline.ingest(_snap(55), backup)
+
+
+def test_ingest_waits_out_a_fresh_switch(backup):
+    seq_path = backup / "sequence.json"
+    seq = json.loads(seq_path.read_text())
+    seq["lastSwitchAt"] = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
+    seq_path.write_text(json.dumps(seq))
+    _login(backup, "b@x.io")
+    statusline.ingest(_snap(50), backup)
+    assert not statusline.ingest(_snap(55), backup)
+
+
+def test_a_new_reading_keeps_the_other_live_window(backup):
+    _login(backup, "b@x.io")
+    statusline.ingest(_snap(50, seven=95), backup)
+    assert statusline.ingest(_snap(50, seven=96), backup)
+    assert statusline.ingest(_snap(55, seven=96), backup)
+    entry = UsageStore(backup / "cache").entries(IDENT)["2"]
+    assert entry.last_good["five_hour"]["pct"] == 55.0
+    assert entry.last_good["seven_day"]["pct"] == 96.0
+    assert entry.fetched_last_good["seven_day"]["pct"] == 60  # what the planner sees

@@ -2879,7 +2879,8 @@ class AutoSwitchEngine:
             and active_pre.age_s >= poll_policy.ACTIVE_MAX_INTERVAL_S
             and (active_pre.poll_interval_s or 0.0)
             > poll_policy.ACTIVE_MAX_INTERVAL_S
-            and (binding_pct(active_pre.last_good, self._models, self._windows) or 0.0) < 100.0
+            and (binding_pct(active_pre.fetched_last_good, self._models, self._windows) or 0.0)
+            < 100.0  # the fetched reading: this decides cadence, not a switch
         )
         overslept_plan = (
             active_pre is not None

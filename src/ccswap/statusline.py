@@ -18,14 +18,16 @@ import json
 import os
 import subprocess
 import sys
+import time
 from dataclasses import dataclass
-from datetime import datetime
+from datetime import UTC, datetime
 from pathlib import Path
 
 from ccswap import oauth, paths
-from ccswap.settings import load_ui_settings
+from ccswap.locking import FileLock
+from ccswap.settings import atomic_write_json, load_ui_settings
 from ccswap.tui.data import present_alias, present_email
-from ccswap.usage_store import UsageStore
+from ccswap.usage_store import LIVE_WINDOWS, UsageStore
 
 # Palette: tui/theme.py (hex constants copied; that module imports textual,
 # which a statusline must never pay for). Keep in sync with it.
@@ -304,6 +306,108 @@ def render(
     return "\n".join(lines)
 
 
+SEEN_FILE = "statusline.json"
+SEEN_MAX = 32  # sessions remembered; a forgotten one just starts a new baseline
+SWITCH_SETTLE_S = 120.0  # past Claude Code's ~30 s Keychain cache after a switch
+# Fetched resets jitter by under a second; two accounts' 5h resets were seen
+# 10 minutes apart, so this must stay well under that.
+RESET_MATCH_S = 120.0
+
+
+def ingest(data: dict, backup_root: Path) -> bool:
+    """Pass the 5h/7d numbers Claude Code gave this status line to the usage
+    cache, so ``auto``, ``list`` and the menu bar see them without a request.
+
+    The JSON names no account, so a reading counts only when both hold:
+    - the session's own login (``oauthAccount`` in the config it runs on,
+      a ``ccswap run`` profile included) is a saved slot, the same one as at
+      this session's previous render;
+    - a window's figures changed since that render, i.e. a reply came in.
+    A switch between a reply and its render changes the login, and figures
+    that a switch leaves on screen don't change, so neither is credited to
+    the new account. A session's first render is only a baseline.
+    """
+    rates = data.get("rate_limits")
+    session = data.get("session_id")
+    if not isinstance(rates, dict) or not isinstance(session, str) or not session:
+        return False
+    raw: dict = {}
+    for key in LIVE_WINDOWS:
+        win = rates.get(key)
+        pct = _num(win.get("used_percentage")) if isinstance(win, dict) else None
+        if pct is None:
+            continue
+        raw[key] = {"utilization": pct}
+        if reset := _epoch(win.get("resets_at")):
+            raw[key]["resets_at"] = datetime.fromtimestamp(reset, tz=UTC).isoformat()
+    if not raw:
+        return False
+
+    cache = backup_root / "cache"
+    lock = FileLock(cache / ".statusline.lock", timeout=0.2)
+    if not cache.is_dir() or not lock.acquire():
+        return False
+    try:
+        seen = _read_json(cache / SEEN_FILE)
+        prev = seen.pop(session, None)
+        if isinstance(prev, dict) and prev.get("v") == raw:
+            seen[session] = prev
+            return False  # nothing new; and don't rewrite the file on every render
+        account = _read_json(paths.get_global_config_path()).get("oauthAccount")
+        account = account if isinstance(account, dict) else {}
+        who = [account.get("emailAddress") or "", account.get("organizationUuid") or ""]
+        seen[session] = {"v": raw, "who": who}
+        for old in list(seen)[:-SEEN_MAX]:
+            del seen[old]
+        atomic_write_json(cache / SEEN_FILE, seen)
+    finally:
+        lock.release()
+
+    if not isinstance(prev, dict) or prev.get("who") != who or not who[0]:
+        return False
+    changed = {k: v for k, v in raw.items() if (prev.get("v") or {}).get(k) != v}
+    seq = _read_json(backup_root / "sequence.json")
+    recs = seq.get("accounts") if isinstance(seq.get("accounts"), dict) else {}
+    slots = [
+        str(n) for n, rec in recs.items()
+        if isinstance(rec, dict)
+        and [rec.get("email") or "", rec.get("organizationUuid") or ""] == who
+    ]
+    if len(slots) != 1 or not changed:
+        return False
+    # Claude Code can keep the old token for a while after a switch, so the
+    # config's login alone doesn't prove whose figures these are.
+    switched = _epoch(seq.get("lastSwitchAt"))
+    if switched is not None and time.time() - switched < SWITCH_SETTLE_S:
+        return False
+    store = UsageStore(cache)
+    identity = (who[0], who[1])
+    if not _same_windows(raw, store.entries({slots[0]: identity})[slots[0]].fetched_last_good):
+        return False
+    usage = oauth.build_usage_result(changed) or {}
+    return store.observe(slots[0], identity, usage)
+
+
+def _same_windows(raw: dict, fetched: dict | None) -> bool:
+    """Whether the reading's windows reset when the slot's fetched ones do.
+
+    Accounts' windows reset at their own times, so a match on at least one
+    window still open, and no mismatch, ties the reading to that account.
+    """
+    matched = False
+    for key, win in raw.items():
+        known = (fetched or {}).get(key)
+        if not isinstance(known, dict) or oauth.window_reset_passed(known):
+            continue  # nothing to compare, or a new window began since the fetch
+        a, b = _epoch(win.get("resets_at")), _epoch(known.get("resets_at"))
+        if a is None or b is None:
+            continue
+        if abs(a - b) > RESET_MATCH_S:
+            return False
+        matched = True
+    return matched
+
+
 def main() -> int:
     """Entry point for ``ccswap statusline``. Never raises, always exits 0."""
     raw = ""
@@ -327,5 +431,9 @@ def main() -> int:
         sys.stdout.reconfigure(encoding="utf-8", errors="replace")
     except Exception:
         pass
-    print(text, end="")
+    print(text, end="", flush=True)
+    try:
+        ingest(data, paths.get_backup_root())
+    except Exception:
+        pass  # the cache is a bonus; the status line is already printed
     return 0

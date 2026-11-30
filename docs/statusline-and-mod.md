@@ -20,6 +20,8 @@ Opus 5.5 │ ✍️ 12% │ my-repo (main*) │ ⏱ 14m │ ◑ medium
 
 Line 1 is the model, context used, folder and git branch, session time and effort. Line 2 is the active ccswap account and the account with the most headroom. The bars use the usage Claude Code reports, falling back to ccswap's cache; the statusline itself never calls the network. Your previous `statusLine` is saved in ccswap's settings (per Claude config folder) and restored when you turn it off. ccswap refuses to touch a `settings.json` that isn't valid JSON.
 
+The statusline also passes Claude Code's 5h and 7d numbers back to ccswap's usage cache, so `ccswap auto`, `ccswap list` and the menu bar see the active account's usage seconds after each reply, with no extra request to the usage endpoint. A reading counts for the account the session is logged in as (a `ccswap run` profile included), and only when a reply changed it under the same login as the previous render, so numbers left on screen across a switch never count for the new account. A later fetch replaces them, and per-model and extra-usage windows still come from the fetch.
+
 **Mod.** Installs the `ccswap` plugin from this repo's marketplace (`claude plugin marketplace add errhythm/ccswap`, then `claude plugin install ccswap@ccswap`). Needs Claude Code 2.1.287 or later with `claude` on your PATH. It adds:
 
 - `/ccswap`: lists accounts. `/ccswap best`, `/ccswap next` and `/ccswap 2` (or an email) switch. These answer at once, even while Claude is working.

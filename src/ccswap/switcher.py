@@ -6373,7 +6373,9 @@ class ClaudeAccountSwitcher:
             recent_429 = before is not None and before.recent_429(now)
             plans[num] = poll_policy.plan_after_fetch(
                 prev_interval_s=before.poll_interval_s if before else None,
-                prev_usage=before.last_good if before else None,
+                # The fetched reading: a status-line overlay is seconds old and
+                # would hide the movement that sets the cadence.
+                prev_usage=before.fetched_last_good if before else None,
                 new_usage=rec.usage,
                 is_active=bool(info_by_num[num][4]),
                 threshold=threshold,
