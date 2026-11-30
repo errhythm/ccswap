@@ -26,6 +26,7 @@ from ccswap.settings import (
     UnrecognizedKey,
     TelemetrySettings,
     UpdateSettings,
+    NotifySettings,
     UsageSettings,
     _read_raw,
     effective_settings,
@@ -403,6 +404,9 @@ class TestSettingSpecs:
         assert by_section["usage"] == {
             f.name for f in UsageSettings.__dataclass_fields__.values()
         }
+        assert by_section["notify"] == {
+            f.name for f in NotifySettings.__dataclass_fields__.values()
+        }
 
     def test_defaults_match_dataclass(self):
         sources = {
@@ -415,6 +419,7 @@ class TestSettingSpecs:
             "usage": UsageSettings(),
             "menubar": MenuBarConfig(),
             "telemetry": TelemetrySettings(),
+            "notify": NotifySettings(),
         }
         for spec in SETTING_SPECS.values():
             assert spec.default == getattr(sources[spec.section], spec.field)

@@ -17,6 +17,8 @@ the custody lock, recovery journal and outgoing-login capture all apply.
 
 from __future__ import annotations
 
+from pathlib import Path
+
 from ccswap.agy import SWITCH_NOTE
 from ccswap.codex_autoswitch import CodexAutoSwitchEngine
 from ccswap.poll_policy import parse_reset_ts
@@ -73,7 +75,11 @@ class AgyAutoSwitchEngine(CodexAutoSwitchEngine):
     """
 
     STATE_FILENAME = STATE_FILENAME
+    PROVIDER = "agy"
     NO_ACCOUNT_DETAIL = "sign in with agy and run 'ccswap agy add' first"
+
+    def _settings_root(self) -> Path:
+        return self.switcher.backup_dir.parent  # backup_dir is <root>/agy
 
     def _decision_usage(self, account) -> dict | None:
         entry = account.usage

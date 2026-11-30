@@ -53,6 +53,7 @@ from ccswap import oauth, poll_policy
 from ccswap.exceptions import ClaudeSwitchError
 from ccswap.json_output import SCHEMA_VERSION, USAGE_TOKEN_EXPIRED
 from ccswap.locking import FileLock
+from ccswap.notify import EventNotifier
 from ccswap.poll_policy import (
     ESCALATION_MARGIN_PCT,
     RESET_SLACK_S,
@@ -862,6 +863,7 @@ class AutoSwitchEngine:
         self._pin_poll_inputs()
         self.on_event = on_event
         self.dry_run = dry_run
+        self._notifier = EventNotifier.for_engine(switcher.backup_dir, "claude", dry_run)
         self.state_path = state_path or (switcher.backup_dir / STATE_FILENAME)
         self.clock = clock
         self._warmup = None
@@ -3178,6 +3180,8 @@ class AutoSwitchEngine:
 
     def _emit(self, event: AutoSwitchEvent) -> None:
         self.on_event(event)
+        if self._notifier is not None:
+            self._notifier.handle(event)
 
     # -- loop -------------------------------------------------------------------
 
