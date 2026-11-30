@@ -7,7 +7,10 @@ from dataclasses import replace
 from datetime import datetime, timezone
 from pathlib import Path
 
-from ccswap.autoswitch import TickOutcome
+import pytest
+
+from ccswap.agy_autoswitch import AgyAutoSwitchEngine
+from ccswap.autoswitch import ErrorEvent, TickOutcome
 from ccswap.codex_autoswitch import CodexAutoSwitchEngine
 from ccswap.models import AccountSnapshot, AccountsSnapshot
 from ccswap.settings import AutoSwitchSettings
@@ -419,3 +422,23 @@ def test_stop_before_run_loop_is_not_lost(tmp_path):
     engine.stop()
     assert engine.run_loop() == 0  # returns at once instead of ticking forever
     assert switcher.fetches == []
+
+
+@pytest.mark.parametrize("engine_cls, provider", [
+    (CodexAutoSwitchEngine, "codex"),
+    (AgyAutoSwitchEngine, "agy"),
+])
+def test_engine_notifies_with_its_provider(tmp_path, engine_cls, provider):
+    from ccswap.settings import set_setting
+
+    set_setting(tmp_path, "notify.command", "true")
+    switcher = FakeCodexSwitcher(tmp_path, (_account("1", 95, active=True),))
+    engine = engine_cls(switcher, AutoSwitchSettings(), lambda _e: None)
+    sent: list = []
+    engine._notifier._runner = lambda cmd, payload, env: sent.append(
+        (env["CCSWAP_PROVIDER"], json.loads(payload)["provider"])
+    ) or 0
+    engine._notifier._background = False
+    engine._emit(ErrorEvent(message="boom"))
+    assert sent == [(provider, provider)]
+    assert engine_cls(switcher, AutoSwitchSettings(), lambda _e: None, dry_run=True)._notifier is None

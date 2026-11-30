@@ -73,6 +73,34 @@ ccswap config set usage.wasteWarningPct 40    # default: only if 40% or more is 
 
 While `ccswap auto` runs, or the menu bar with auto-switch enabled, each saved Claude account whose weekly window resets within that many hours with at least that much unused produces one `waste-warning` event, for example `Account 2 (x@y) resets in 3h with 58% unused`. The menu bar shows it as a notification. Each account is warned once per weekly reset, and the record is kept in `autoswitch_state.json`, so a restart does not repeat it. The check reads usage the loop already polled and never adds requests. It does not change which account is active.
 
+## Notifications
+
+`ccswap config set notify.command '<shell command>'` runs that command when auto-switch reports something you would want to hear about away from the terminal. It works for Claude Code, Codex and Antigravity, from `ccswap auto`, `ccswap codex auto` and the menu bar alike. ccswap has no delivery service of its own: the command is the transport, so it can reach a phone, a chat channel or the desktop.
+
+The command runs through `/bin/sh -c` (`cmd.exe` on Windows) with:
+
+- the event's [`--json` payload](json.md), plus a `provider` field, on stdin;
+- `CCSWAP_EVENT` (the kind, such as `switch`), `CCSWAP_PROVIDER` (`claude`, `codex` or `agy`), `CCSWAP_TITLE` (such as `Codex: Auto-switched account`) and `CCSWAP_MESSAGE` (the line `ccswap auto` prints) in the environment.
+
+`notify.events` picks the kinds, comma-separated. The default is `switch,account-quarantined,all-exhausted,error`; you can add `account-unquarantined`, `config-warning` and `waste-warning`. Leave out `poll`, `sleep` and `no-switch`, which fire on every check. A switch is always sent. Any other event that repeats the same message (digits ignored, so a moving reset time still counts as the same) is sent at most once an hour. A dry run sends nothing. The command runs in the background with a 30-second limit, and a failure is logged and never stops switching. The setting is read when auto-switch starts, so restart it after changing one. Don't end the command with `&`: a background child that keeps the output open makes ccswap wait the full 30 seconds. Each process that runs auto-switch (`ccswap auto` and the menu bar, say) sends its own copy of a repeated event, and a restart forgets which messages it already sent.
+
+Some commands:
+
+```bash
+# Phone push via ntfy (install the ntfy app and subscribe to a hard-to-guess topic)
+ccswap config set notify.command 'curl -s -H "Title: $CCSWAP_TITLE" -d "$CCSWAP_MESSAGE" https://ntfy.sh/<your-topic>'
+
+# Pushover
+ccswap config set notify.command 'curl -s -F token=<app> -F user=<user> -F "title=$CCSWAP_TITLE" -F "message=$CCSWAP_MESSAGE" https://api.pushover.net/1/messages.json'
+
+# Desktop only: macOS / Linux
+ccswap config set notify.command 'osascript -e "on run {t, m}" -e "display notification m with title t" -e "end run" "$CCSWAP_TITLE" "$CCSWAP_MESSAGE"'
+ccswap config set notify.command 'notify-send "$CCSWAP_TITLE" "$CCSWAP_MESSAGE"'
+
+# Everything, as JSON, to a webhook
+ccswap config set notify.command 'curl -s -H "Content-Type: application/json" --data-binary @- https://example.com/hook'
+```
+
 ## How it behaves & advanced usage
 
 - Runs safely alongside Claude Code: switches take the same credential locks Claude Code uses, so a swap never collides with a token refresh.

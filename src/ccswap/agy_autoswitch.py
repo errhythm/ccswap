@@ -73,6 +73,7 @@ class AgyAutoSwitchEngine(CodexAutoSwitchEngine):
     """
 
     STATE_FILENAME = STATE_FILENAME
+    PROVIDER = "agy"
     NO_ACCOUNT_DETAIL = "sign in with agy and run 'ccswap agy add' first"
 
     def _decision_usage(self, account) -> dict | None:

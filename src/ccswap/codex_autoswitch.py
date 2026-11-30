@@ -29,6 +29,7 @@ from ccswap.autoswitch import (
 )
 from ccswap.codex import CodexAccountSwitcher, _codex_restart_hint
 from ccswap.locking import FileLock
+from ccswap.notify import EventNotifier
 from ccswap.poll_policy import parse_reset_ts
 from ccswap.settings import AutoSwitchSettings, atomic_write_json, gate_thresholds
 
@@ -66,6 +67,7 @@ class CodexAutoSwitchEngine:
     """
 
     STATE_FILENAME = STATE_FILENAME
+    PROVIDER = "codex"  # names the provider in notify.command's message
     NO_ACCOUNT_DETAIL = "log in and run 'ccswap codex add' first"
 
     def __init__(
@@ -82,6 +84,7 @@ class CodexAutoSwitchEngine:
         self.settings = settings
         self.on_event = on_event
         self.dry_run = dry_run
+        self._notifier = EventNotifier.for_engine(switcher.backup_dir, self.PROVIDER, dry_run)
         self.state_path = state_path or (switcher.backup_dir / self.STATE_FILENAME)
         self.clock = clock
         self._stop = threading.Event()
@@ -107,6 +110,8 @@ class CodexAutoSwitchEngine:
 
     def _emit(self, event: AutoSwitchEvent) -> None:
         self.on_event(event)
+        if self._notifier is not None:
+            self._notifier.handle(event)
 
     def _decision_usage(self, account) -> dict | None:
         return account.usage.last_good if account.usage.sentinel is None else None

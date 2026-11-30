@@ -203,6 +203,25 @@ class UsageSettings:
     request_log: bool = False
 
 
+# Event kinds ``notify.events`` selects by default: the ones a person away
+# from the terminal would act on. ``poll``, ``sleep`` and ``no-switch`` fire
+# every tick and are never sent unless named.
+NOTIFY_DEFAULT_EVENTS = "switch,account-quarantined,all-exhausted,error"
+
+
+@dataclass(frozen=True)
+class NotifySettings:
+    """Auto-switch event notifications (``notify`` section); see ``notify.py``.
+
+    ``command``: a shell command run for each selected event, with the event
+    as JSON on stdin and a title and message in the environment. None (the
+    default) sends nothing. ``events``: comma-separated event kinds to send.
+    """
+
+    command: str | None = None
+    events: str = NOTIFY_DEFAULT_EVENTS
+
+
 TITLE_PCT_CHOICES: tuple[str, ...] = ("off", "5h", "7d", "both")
 
 
@@ -235,6 +254,7 @@ _SECTION_DEFAULT_SOURCES = {
     "run": RunSettings,
     "updates": UpdateSettings,
     "usage": UsageSettings,
+    "notify": NotifySettings,
     "menubar": MenuBarConfig,
     "telemetry": TelemetrySettings,
 }
@@ -410,6 +430,14 @@ SETTING_SPECS: dict[str, SettingSpec] = {
         SettingSpec(
             "run", "autoPick", "auto_pick", "bool",
             help="A bare ccswap run in an unmapped directory picks the account with the fewest live sessions and room left",
+        ),
+        SettingSpec(
+            "notify", "command", "command", "string",
+            help="Shell command run on auto-switch events (event JSON on stdin; CCSWAP_TITLE, CCSWAP_MESSAGE in env)",
+        ),
+        SettingSpec(
+            "notify", "events", "events", "string",
+            help="Comma-separated auto-switch event kinds that run notify.command",
         ),
         SettingSpec(
             "updates", "check", "check", "bool",
@@ -1193,6 +1221,28 @@ def load_usage_settings(backup_root: Path) -> UsageSettings:
     return UsageSettings(**values)
 
 
+def load_notify_settings(backup_root: Path) -> NotifySettings:
+    """Load the notify section; a missing, empty or non-string value → default."""
+    raw = _read_raw(settings_path(backup_root))
+    section = raw.get("notify")
+    default = NotifySettings()
+    if not isinstance(section, dict):
+        return default
+    values = {}
+    for key, field_name in (("command", "command"), ("events", "events")):
+        value = section.get(key)
+        if value is None:
+            continue
+        if isinstance(value, str) and value.strip():
+            values[field_name] = value.strip()
+        else:
+            _logger.warning(
+                "settings.json: notify.%s must be a non-empty string, got %r; using %r",
+                key, value, getattr(default, field_name),
+            )
+    return NotifySettings(**values)
+
+
 def save_settings(backup_root: Path, settings: AutoSwitchSettings) -> None:
     """Write the autoswitch section, preserving unknown keys and sections."""
     path = settings_write_path(backup_root)
@@ -1394,6 +1444,7 @@ def effective_settings(
         "usage": load_usage_settings(backup_root),
         "menubar": load_menubar_settings(backup_root),
         "telemetry": load_telemetry_settings(backup_root),
+        "notify": load_notify_settings(backup_root),
     }
     rows = []
     for spec in SETTING_SPECS.values():
