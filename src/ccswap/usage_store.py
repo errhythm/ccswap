@@ -1376,16 +1376,19 @@ class UsageStore:
         return adopted
 
     def observe(
-        self, num: str, identity: Identity, windows: dict, timeout: float = 0.5
+        self, num: str, identity: Identity, windows: dict, *, at: float,
+        timeout: float = 0.5,
     ) -> bool:
         """Store 5h/7d windows Claude Code reported to its status line for
-        ``num`` (shaped like :func:`oauth.build_usage_result`'s).
+        ``num`` (shaped like :func:`oauth.build_usage_result`'s), received at
+        ``at``.
 
         Kept beside ``lastGood``, never in it: :meth:`entries` lays them over
         the fetched reading only while they are newer than it, and fetch
         state, trust and the poll plan stay the collector's. A missing or
-        reassigned row is left alone, and a busy lock gives up after
-        ``timeout`` (the caller is a status line). Returns whether it stored.
+        reassigned row is left alone, and so is a reading no newer than the
+        row's fetch or live reading. A busy lock gives up after ``timeout``
+        (the caller is a status line). Returns whether it stored.
         """
         windows = {k: windows[k] for k in LIVE_WINDOWS if isinstance(windows.get(k), dict)}
         if not windows:
@@ -1399,16 +1402,20 @@ class UsageStore:
             if not self._matches(row, identity):
                 return False
             assert isinstance(row, dict)
-            # Keep the other window of a reading that still beats the fetch.
             old = row.get("live")
+            old_at = (_num_or_none(old.get("at")) if isinstance(old, dict) else None) or 0.0
+            fetched = _num_or_none(row.get("fetchedAt")) or 0.0
+            # A fetch or reading can land after this one arrived, even while
+            # we waited for the lock; dated ``at``, older figures would cover it.
+            if at <= fetched or at <= old_at:
+                return False
+            # Keep the other window of a reading that still beats the fetch.
             kept = (
                 {k: old[k] for k in LIVE_WINDOWS if isinstance(old.get(k), dict)}
-                if isinstance(old, dict)
-                and (_num_or_none(old.get("at")) or 0.0)
-                > (_num_or_none(row.get("fetchedAt")) or 0.0)
+                if isinstance(old, dict) and old_at > fetched
                 else {}
             )
-            row["live"] = {**kept, **windows, "at": self.clock()}
+            row["live"] = {**kept, **windows, "at": at}
             self._write_rows(rows)
             return True
         finally:

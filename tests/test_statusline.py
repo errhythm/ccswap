@@ -307,3 +307,31 @@ def test_a_new_reading_keeps_the_other_live_window(backup):
     assert entry.last_good["five_hour"]["pct"] == 55.0
     assert entry.last_good["seven_day"]["pct"] == 96.0
     assert entry.fetched_last_good["seven_day"]["pct"] == 60  # what the planner sees
+
+
+def test_a_reading_that_arrived_before_a_newer_fetch_is_dropped(backup):
+    # The collector saves a fetch after the render arrived but before
+    # observe() takes the lock: the older figures must not cover it.
+    _login(backup, "b@x.io")
+    statusline.ingest(_snap(50), backup)
+    path = backup / "cache" / "usage.json"
+    real_observe = UsageStore.observe
+
+    def fetch_lands_first(self, *args, **kwargs):
+        table = json.loads(path.read_text())
+        table["accounts"]["2"]["fetchedAt"] = time.time()
+        path.write_text(json.dumps(table))
+        return real_observe(self, *args, **kwargs)
+
+    with patch.object(UsageStore, "observe", fetch_lands_first):
+        assert not statusline.ingest(_snap(55), backup)
+    assert "live" not in json.loads(path.read_text())["accounts"]["2"]
+    assert _five(backup, "2") == 40
+
+
+def test_observe_drops_a_reading_older_than_the_live_one(backup):
+    store = UsageStore(backup / "cache")
+    five = {"five_hour": {"pct": 70.0}}
+    assert store.observe("2", IDENT["2"], five, at=NOW + 20)
+    assert not store.observe("2", IDENT["2"], {"five_hour": {"pct": 65.0}}, at=NOW + 10)
+    assert _five(backup, "2") == 70.0

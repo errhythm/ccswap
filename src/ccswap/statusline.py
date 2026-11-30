@@ -327,6 +327,7 @@ def ingest(data: dict, backup_root: Path) -> bool:
     that a switch leaves on screen don't change, so neither is credited to
     the new account. A session's first render is only a baseline.
     """
+    at = time.time()  # the reading's age; a fetch saved after this is newer
     rates = data.get("rate_limits")
     session = data.get("session_id")
     if not isinstance(rates, dict) or not isinstance(session, str) or not session:
@@ -385,7 +386,7 @@ def ingest(data: dict, backup_root: Path) -> bool:
     if not _same_windows(raw, store.entries({slots[0]: identity})[slots[0]].fetched_last_good):
         return False
     usage = oauth.build_usage_result(changed) or {}
-    return store.observe(slots[0], identity, usage)
+    return store.observe(slots[0], identity, usage, at=at)
 
 
 def _same_windows(raw: dict, fetched: dict | None) -> bool:
