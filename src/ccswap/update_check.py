@@ -436,9 +436,15 @@ def _restart_services() -> None:
     from ccswap.exceptions import ClaudeSwitchError
 
     try:
+        if launch_agent.status(launch_agent.AUTO_LABEL)["pid"] is not None:
+            print("Waiting for auto-switch to finish its current check (up to a minute)...")
         restarted = launch_agent.restart_running()
     except ClaudeSwitchError:
         return
+    except KeyboardInterrupt:
+        # auto may have stopped on our SIGTERM, and launchd won't restart a clean exit.
+        print("\nIf auto-switch stopped, start it again: ccswap auto --install-service")
+        raise
     for label, ok in restarted.items():
         if ok:
             print(f"Restarting {label}.")

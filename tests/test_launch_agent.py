@@ -616,3 +616,14 @@ def test_restart_running_does_not_restart_auto_still_in_its_tick(tmp_path):
         restarted = launch_agent.restart_running(uid=UID, backup_dir=tmp_path)
     assert restarted == {launch_agent.AUTO_LABEL: False}
     assert _kicks(mock) == []
+
+
+def test_restart_running_starts_auto_that_already_exited(tmp_path):
+    with (
+        _launchd({launch_agent.AUTO_LABEL: [7, None]}) as mock,
+        patch.object(launch_agent.os, "kill", side_effect=ProcessLookupError),
+        patch.object(launch_agent.time, "sleep"),
+    ):
+        restarted = launch_agent.restart_running(uid=UID, backup_dir=tmp_path)
+    assert restarted == {launch_agent.AUTO_LABEL: True}
+    assert _kicks(mock) == [["launchctl", "kickstart", f"gui/{UID}/{launch_agent.AUTO_LABEL}"]]

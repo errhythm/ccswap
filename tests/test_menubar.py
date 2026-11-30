@@ -876,7 +876,7 @@ def test_run_takes_restart_requests_before_the_engines_start(monkeypatch, tmp_pa
     assert events[3] == ("start", str(os.getpid()))
     handler[1](signal.SIGUSR1, None)
     assert events[-1] == "restart"
-    assert not marker.exists()  # a clean exit drops it
+    assert not marker.exists()  # dropped when run() returns; Quit paths may skip this
 
 
 @pytest.mark.parametrize(

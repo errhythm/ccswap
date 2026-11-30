@@ -290,6 +290,8 @@ def _restart_auto(pid: int, uid: int | None) -> bool:
     # after its current tick; start it again once that process is gone.
     try:
         os.kill(pid, signal.SIGTERM)
+    except ProcessLookupError:
+        pass  # it already exited; just start it again
     except OSError:
         return False
     deadline = time.monotonic() + _AUTO_STOP_TIMEOUT_SECONDS

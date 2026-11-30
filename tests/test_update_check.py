@@ -779,6 +779,7 @@ class TestRunSelfUpgradeReport:
 
 
 @patch("ccswap.update_check.sys.platform", "darwin")
+@patch("ccswap.launch_agent.status", lambda *a, **k: {"pid": None})  # never the real launchctl
 class TestRunSelfUpgradeRestartsServices:
     """A service keeps running the old build until restarted, so a real
     upgrade kickstarts it; a no-op upgrade leaves it alone."""
@@ -810,6 +811,21 @@ class TestRunSelfUpgradeRestartsServices:
         out = capsys.readouterr().out
         assert "Quit and reopen the menu bar" in out and "ccswap auto --install-service" in out
         assert "Restarting" not in out
+
+    @patch("ccswap.update_check.subprocess.run")
+    @patch("ccswap.update_check._detect_install_method", return_value="uv")
+    def test_interrupted_restart_says_how_to_start_auto(self, mock_detect, mock_run, capsys):
+        mock_run.return_value = MagicMock(returncode=0)
+        with patch(
+            "ccswap.update_check._installed_version_on_disk", return_value="0.28.0"
+        ), patch(
+            "ccswap.launch_agent.status", return_value={"pid": 7}
+        ), patch(
+            "ccswap.launch_agent.restart_running", side_effect=KeyboardInterrupt
+        ), pytest.raises(KeyboardInterrupt):
+            run_self_upgrade("0.27.2")
+        out = capsys.readouterr().out
+        assert "Waiting for auto-switch" in out and "ccswap auto --install-service" in out
 
     @patch("ccswap.update_check.subprocess.run")
     @patch("ccswap.update_check._detect_install_method", return_value="uv")
