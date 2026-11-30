@@ -58,7 +58,15 @@ def _weekly_reset(usage: dict | None, now: float) -> float | None:
 
 
 class CodexAutoSwitchEngine:
-    """Switch saved Codex accounts once their binding quota reaches a limit."""
+    """Switch saved Codex accounts once their binding quota reaches a limit.
+
+    The quota reading goes through ``_binding_pct``, ``_weekly_reset`` and
+    ``_gate_windows`` so another file-backed provider (Antigravity) can reuse
+    the same decision rules with its own windows.
+    """
+
+    STATE_FILENAME = STATE_FILENAME
+    NO_ACCOUNT_DETAIL = "log in and run 'ccswap codex add' first"
 
     def __init__(
         self,
@@ -74,13 +82,15 @@ class CodexAutoSwitchEngine:
         self.settings = settings
         self.on_event = on_event
         self.dry_run = dry_run
-        self.state_path = state_path or (switcher.backup_dir / STATE_FILENAME)
+        self.state_path = state_path or (switcher.backup_dir / self.STATE_FILENAME)
         self.clock = clock
         self._stop = threading.Event()
         self._wake = threading.Event()
 
     def _state_lock(self) -> FileLock:
-        return FileLock(self.state_path.parent / ".codex_autoswitch_state.lock")
+        return FileLock(
+            self.state_path.parent / f".{Path(self.STATE_FILENAME).stem}.lock"
+        )
 
     def _read_state(self) -> dict:
         try:
@@ -98,6 +108,35 @@ class CodexAutoSwitchEngine:
     def _emit(self, event: AutoSwitchEvent) -> None:
         self.on_event(event)
 
+    def _decision_usage(self, account) -> dict | None:
+        return account.usage.last_good if account.usage.sentinel is None else None
+
+    def _binding_pct(
+        self, usage: dict | None, now: float, gates: dict[str, float] | None = None
+    ) -> float | None:
+        del now
+        if gates is None:
+            return binding_pct(usage)
+        return binding_pct(
+            usage, gate_thresholds=gates, default_threshold=self.settings.threshold
+        )
+
+    def _weekly_reset(self, usage: dict | None, now: float) -> float | None:
+        return _weekly_reset(usage, now)
+
+    def _gate_windows(
+        self, usage: dict | None, now: float
+    ) -> list[tuple[str, float, str | None]]:
+        del now
+        return oauth.relevant_windows(usage)
+
+    def _restart_hint(self) -> str:
+        return _codex_restart_hint()
+
+    def _poll_windows(self, usage: dict | None, now: float) -> dict[str, float]:
+        del usage, now
+        return {}
+
     def tick(self) -> TickOutcome:
         """Fetch usage, choose the best eligible account, and switch if needed."""
         try:
@@ -110,24 +149,25 @@ class CodexAutoSwitchEngine:
         snapshot = self.switcher.accounts_snapshot(fetch=None)
         accounts = {account.number: account for account in snapshot.accounts}
         current = snapshot.active_number
+        now = self.clock()
         if current is None or current not in accounts:
             self._emit(PollEvent(active=None, headroom={}, threshold=self.settings.threshold))
             self._emit(
                 NoSwitchEvent(
                     reason="no-active-account",
-                    detail="log in and run 'ccswap codex add' first",
+                    detail=self.NO_ACCOUNT_DETAIL,
                 )
             )
             return TickOutcome.NO_ACTION
 
         usage = {
-            number: account.usage.last_good
-            if account.usage.sentinel is None
-            else None
+            number: self._decision_usage(account)
             for number, account in accounts.items()
         }
         headroom = {
-            number: (100.0 - pct) if (pct := binding_pct(value)) is not None else None
+            number: (100.0 - pct)
+            if (pct := self._binding_pct(value, now)) is not None
+            else None
             for number, value in usage.items()
         }
         active = accounts[current]
@@ -140,6 +180,11 @@ class CodexAutoSwitchEngine:
                     number: account.usage.last_error
                     for number, account in accounts.items()
                     if usage[number] is None and account.usage.last_error
+                },
+                windows={
+                    number: windows
+                    for number, value in usage.items()
+                    if (windows := self._poll_windows(value, now))
                 },
             )
         )
@@ -164,22 +209,19 @@ class CodexAutoSwitchEngine:
             return TickOutcome.NO_ACTION
         overrides = _codex_gates(self.settings)
         policy = {
-            number: binding_pct(
-                value,
-                gate_thresholds=overrides,
-                default_threshold=self.settings.threshold,
-            )
+            number: self._binding_pct(value, now, overrides)
             for number, value in usage.items()
         }
         active_pct = policy[current]
         below_threshold = active_pct < self.settings.threshold
-        now = self.clock()
-        resets = {number: _weekly_reset(value, now) for number, value in usage.items()}
+        resets = {
+            number: self._weekly_reset(value, now) for number, value in usage.items()
+        }
         active_reset = resets[current]
 
         if below_threshold:
             if self.settings.strategy != "consume-first" or active_reset is None:
-                return self._below_threshold(usage[current], active_headroom, overrides)
+                return self._below_threshold(usage[current], active_headroom, overrides, now)
             # Burn the soonest-expiring weekly quota first. Only a strictly sooner
             # reset moves, so consume-first cannot ping-pong between accounts.
             trigger = "consume-first"
@@ -201,7 +243,7 @@ class CodexAutoSwitchEngine:
         ]
         if not candidates:
             if below_threshold:
-                return self._below_threshold(usage[current], active_headroom, overrides)
+                return self._below_threshold(usage[current], active_headroom, overrides, now)
             self._emit(NoSwitchEvent(reason="no-candidates"))
             return TickOutcome.BLOCKED
 
@@ -234,7 +276,7 @@ class CodexAutoSwitchEngine:
 
         if not qualifying:
             if below_threshold:
-                return self._below_threshold(usage[current], active_headroom, overrides)
+                return self._below_threshold(usage[current], active_headroom, overrides, now)
             if all(
                 candidate_headroom is not None and candidate_headroom <= 0
                 for candidate_headroom in (headroom[account.number] for account in candidates)
@@ -248,12 +290,16 @@ class CodexAutoSwitchEngine:
         return self._perform(current, active.email, target.number, target.email, trigger)
 
     def _below_threshold(
-        self, usage: dict, active_headroom: float, overrides: dict[str, float]
+        self,
+        usage: dict,
+        active_headroom: float,
+        overrides: dict[str, float],
+        now: float,
     ) -> TickOutcome:
         detail = f"{100.0 - active_headroom:.0f}% < {self.settings.threshold:.0f}%"
         if overrides:
             label, pct, _ = min(
-                oauth.relevant_windows(usage),
+                self._gate_windows(usage, now),
                 key=lambda w: (
                     overrides.get(w[0].lower(), self.settings.threshold) - w[1], -w[1]
                 ),
@@ -277,7 +323,7 @@ class CodexAutoSwitchEngine:
                     trigger=trigger,
                     from_ref=_ref(current, current_email),
                     to_ref=_ref(target, target_email),
-                    warnings=[_codex_restart_hint()],
+                    warnings=[self._restart_hint()],
                     dry_run=True,
                 )
             )
@@ -302,7 +348,7 @@ class CodexAutoSwitchEngine:
                 trigger=trigger,
                 from_ref=result.get("from"),
                 to_ref=result.get("to"),
-                warnings=[_codex_restart_hint()],
+                warnings=[self._restart_hint()],
             )
         )
         return TickOutcome.SWITCHED

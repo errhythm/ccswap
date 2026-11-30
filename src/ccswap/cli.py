@@ -9,6 +9,7 @@ import logging
 import math
 import os
 import sys
+import threading
 
 from ccswap import __version__, paths, printer
 from ccswap.codex import CodexAccountSwitcher
@@ -1098,6 +1099,37 @@ def _gate_banner(settings) -> str:
     return ", gates " + " / ".join(parts)
 
 
+_EMIT_LOCK = threading.Lock()
+
+
+def _emit_line(line: str) -> None:
+    """Write one whole output line for `auto`.
+
+    With Antigravity on, the Claude loop and the Antigravity thread both emit.
+    print() writes the text and the newline separately, so two lines could
+    interleave and break the one-object-per-line `--json` contract. One locked
+    write per line keeps each line intact.
+    """
+    with _EMIT_LOCK:
+        sys.stdout.write(line + "\n")
+        sys.stdout.flush()
+
+
+def _stop_agy_thread(agy_engine, agy_thread) -> None:
+    """Stop the Antigravity loop and wait for its in-flight tick.
+
+    A tick can be mid-way through `switch_to` moving the native login, or
+    holding the Antigravity lock for a `/usage` read. Exiting under it would
+    kill that work at an arbitrary point, so shutdown waits for the tick to
+    return. run_loop checks the stop flag before every tick, so the join ends
+    as soon as the current tick does.
+    """
+    if agy_thread is None:
+        return
+    agy_engine.stop()
+    agy_thread.join()
+
+
 def _auto_command(argv: list[str]) -> None:
     """Handle `cswap auto [--once] [--json] [...]`.
 
@@ -1134,6 +1166,7 @@ Examples:
   ccswap auto --json                # one JSON event per line (for scripts)
   ccswap auto --once; echo $?       # single tick, outcome in exit code
   ccswap auto --dry-run             # log decisions, never actually switch
+  ccswap auto --antigravity         # also switch the shared Antigravity login
   ccswap auto --install-service     # run at every login via launchd (macOS)
 
 Defaults live in settings.json in the backup root; flags override them.
@@ -1233,6 +1266,16 @@ Defaults live in settings.json in the backup root; flags override them.
         ),
     )
     parser.add_argument(
+        "--antigravity",
+        action=argparse.BooleanOptionalAction,
+        default=None,
+        help=(
+            "Also switch the shared Antigravity login on its Gemini quota, "
+            "with the same threshold, gates, cooldown and strategy "
+            "(default: autoswitch.antigravity, off)"
+        ),
+    )
+    parser.add_argument(
         "--dry-run",
         action="store_true",
         help="Evaluate and report, but never switch or write state",
@@ -1276,19 +1319,22 @@ Defaults live in settings.json in the backup root; flags override them.
     from ccswap.printer import accent, yellowed
     from ccswap.settings import load_settings, merged_with_cli
 
-    def jsonl_emit(event: AutoSwitchEvent) -> None:
-        print(json.dumps(event.to_json()), flush=True)
+    def jsonl_emit(event: AutoSwitchEvent, provider: str | None = None) -> None:
+        payload = event.to_json()
+        if provider is not None:
+            payload["provider"] = provider
+        _emit_line(json.dumps(payload))
 
-    def human_emit(event: AutoSwitchEvent) -> None:
+    def human_emit(event: AutoSwitchEvent, prefix: str = "") -> None:
         stamp = _time.strftime("%H:%M:%S")
-        line = event.human()
+        line = prefix + event.human()
         if event.kind == "switch":
             line = accent(line)
         elif event.kind in ("error", "account-quarantined", "waste-warning"):
             line = yellowed(line)
         elif event.kind in ("poll", "no-switch", "sleep"):
             line = dimmed(line)
-        print(f"{stamp}  {line}", flush=True)
+        _emit_line(f"{stamp}  {line}")
 
     try:
         switcher = ClaudeAccountSwitcher(debug=args.debug)
@@ -1308,21 +1354,56 @@ Defaults live in settings.json in the backup root; flags override them.
             dry_run=args.dry_run,
         )
 
+        agy_engine = None
+        if settings.antigravity:
+            from ccswap.agy import AgyAccountSwitcher
+            from ccswap.agy_autoswitch import AgyAutoSwitchEngine
+
+            agy_engine = AgyAutoSwitchEngine(
+                AgyAccountSwitcher(debug=args.debug),
+                settings,
+                (lambda event: jsonl_emit(event, "agy"))
+                if args.json
+                else (lambda event: human_emit(event, "Antigravity: ")),
+                dry_run=args.dry_run,
+            )
+
         if args.once:
-            sys.exit(engine.tick().value)
+            outcome = engine.tick()
+            if agy_engine is not None:
+                agy_engine.tick()  # the exit code stays Claude's outcome
+            sys.exit(outcome.value)
 
         # Loop mode: SIGTERM (systemd stop) exits the loop cleanly.
-        signal.signal(signal.SIGTERM, lambda *_: engine.stop())
+        def stop(*_) -> None:
+            engine.stop()
+            if agy_engine is not None:
+                agy_engine.stop()
+
+        signal.signal(signal.SIGTERM, stop)
         if not args.json:
             print(
                 dimmed(
                     f"Auto-switch running: threshold {settings.threshold:.0f}%, "
                     f"every {settings.interval_seconds:.0f}s"
                     f"{_gate_banner(settings)}"
+                    f"{', Antigravity on' if agy_engine is not None else ''}"
                     f"{' (dry-run)' if args.dry_run else ''} — Ctrl-C to stop"
                 )
             )
-        sys.exit(engine.run_loop())
+        agy_thread = None
+        if agy_engine is not None:
+            # Its own thread: an Antigravity usage read can hold the
+            # Antigravity lock for up to a minute and must not delay Claude.
+            agy_thread = threading.Thread(
+                target=agy_engine.run_loop, name="ccswap-agy-auto", daemon=True
+            )
+            agy_thread.start()
+        try:
+            code = engine.run_loop()
+        finally:
+            _stop_agy_thread(agy_engine, agy_thread)
+        sys.exit(code)
     except ClaudeSwitchError as e:
         if args.json:
             print(json.dumps(error_envelope(e)))

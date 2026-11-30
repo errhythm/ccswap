@@ -99,6 +99,10 @@ class AutoSwitchSettings:
     # below every gate by ``hysteresis_pct`` and never proactively leaves it
     # while it is below its gates. None = no preferred account.
     home_account: str | None = None
+    # Also switch the shared Antigravity login from ``ccswap auto``, using the
+    # same threshold, gates, cooldown and strategy on its Gemini quota.
+    # Opt-in like Codex auto-switching.
+    antigravity: bool = False
 
 
 @dataclass(frozen=True)
@@ -353,6 +357,10 @@ SETTING_SPECS: dict[str, SettingSpec] = {
         SettingSpec(
             "autoswitch", "modelThresholds", "model_thresholds", "model_thresholds",
             help="Per-model gates, e.g. Fable=40 or Fable=40,Opus=70 (each 1-99.9)",
+        ),
+        SettingSpec(
+            "autoswitch", "antigravity", "antigravity", "bool",
+            help="Also switch the shared Antigravity login from ccswap auto (Gemini quota)",
         ),
         SettingSpec(
             "autoswitch", "homeAccount", "home_account", "string",
@@ -817,7 +825,9 @@ def _clamped(settings: AutoSwitchSettings) -> AutoSwitchSettings:
                 kwargs[spec.field] = parsed
             else:
                 kwargs[spec.field] = (
-                    value is True if spec.field == "warmup_five_hour" else bool(value)
+                    value is True
+                    if spec.field in ("warmup_five_hour", "antigravity")
+                    else bool(value)
                 )
         elif spec.kind == "string":
             # A non-empty string keeps as-is; anything else reverts to default
@@ -1413,6 +1423,7 @@ def merged_with_cli(settings: AutoSwitchSettings, args) -> AutoSwitchSettings:
         ("threshold_5h", "threshold_5h"),
         ("threshold_7d", "threshold_7d"),
         ("model_thresholds", "model_thresholds"),
+        ("antigravity", "antigravity"),
     ):
         value = getattr(args, attr, None)
         if value is not None:

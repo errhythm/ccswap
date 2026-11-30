@@ -1,5 +1,5 @@
 ---
-summary: Save personal Antigravity accounts, inspect scoped quotas, and switch the shared login.
+summary: Save personal Antigravity accounts, inspect scoped quotas, and switch the shared login by hand or automatically.
 read_when:
   - Managing Antigravity accounts through ccswap or its terminal dashboard
   - Checking Antigravity storage support and shared-login limitations
@@ -19,7 +19,27 @@ ccswap agy remove 2 --yes
 ccswap list --provider agy --json
 ```
 
-`ccswap list --json` includes an `agy` section alongside `claude` and `codex`. The terminal dashboard supports Antigravity views, adding the current login, manual switching and removal. Antigravity has no automatic switching, best-account strategy, disable control or isolated `run` command.
+`ccswap list --json` includes an `agy` section alongside `claude` and `codex`. The terminal dashboard supports Antigravity views, adding the current login, manual switching and removal. Antigravity has no best-account strategy for manual `switch`, disable control or isolated `run` command, and the dashboard and menu bar do not run Antigravity auto-switching.
+
+## Automatic switching
+
+`ccswap auto` can also switch the shared Antigravity login. It is off by default, like Codex auto-switching:
+
+```sh
+ccswap config set autoswitch.antigravity true   # every ccswap auto run, including the launchd service
+ccswap auto --antigravity                       # this run only; --no-antigravity turns it off
+ccswap auto --once --dry-run --antigravity      # show the decision without switching
+```
+
+The decision reads only the Gemini Models group. Its binding usage is the worse of the Gemini weekly and 5h windows. The Claude and GPT group is ignored. A window whose reset time has passed counts as unused, which covers the `1970-01-01` reset Antigravity reports for a group the account never used. An account with no Gemini reading, or a reading more than ten minutes old, is never switched off or onto. Usage reads need `agy` on the PATH: `ccswap auto --install-service` writes a PATH with `~/.local/bin`, `/opt/homebrew/bin` and `/usr/local/bin`, but a hand-written LaunchAgent must set one itself.
+
+It uses the Claude settings: `autoswitch.threshold` (default 90% used), `threshold5h` for the Gemini 5h window, `threshold7d` for the Gemini weekly window, `cooldownSeconds`, `hysteresisPct`, `intervalSeconds` and `strategy`. The rules match Codex auto-switching:
+
+- At the threshold it moves to a saved account below the threshold by the hysteresis margin. With `consume-first` the candidate whose Gemini weekly window resets soonest wins; with `best` the one with the most room.
+- With `consume-first`, it also moves below the threshold to an account whose Gemini weekly window resets strictly sooner and that is itself below the threshold.
+- When every account is past the threshold it stays on the active account until that account's Gemini quota is exhausted, then moves to any account that still has room.
+
+Each switch goes through `ccswap agy switch`, so the custody lock, outgoing-login capture and recovery checks all apply. An account with pending recovery is never a target. The Antigravity check runs in its own thread, so a slow `/usage` read never delays Claude switching. Log lines start with `Antigravity:`, and `--json` events carry `"provider": "agy"`. Restart existing Antigravity CLI, App or IDE sessions after a switch.
 
 Switching changes the shared native Antigravity login. Restart existing CLI, App or IDE sessions to use it. Removing a saved account removes only its ccswap backup and quota cache. It leaves the native login signed in.
 
@@ -35,7 +55,7 @@ ccswap keeps full credential wrappers in private files under its Antigravity acc
 
 Before a usage child starts, ccswap journals its private recovery file in the quota cache. It refuses to start if that journal cannot be saved. If a usage refresh conflicts with a changed saved credential, ccswap preserves the refreshed wrapper in a private `refresh-conflict-*.json` file in its Antigravity account directory. If that directory cannot accept the refreshed wrapper or update the journal, ccswap retains the private temporary usage directory instead. The quota cache keeps the recovery kind and absolute file path, including after an interrupted process. Successful refreshes save the credentials and clear the journal before deleting temporary state. The CLI and full and compact cards show the recovery instruction even with cached quota. Pending recovery blocks further quota refreshes, native-to-saved synchronization and switching to that account, including when its saved file is missing or malformed. Keep the recovery file private and stop other Antigravity sessions before recovery. Do not overwrite a newer saved login with it. Sign in again and run `ccswap agy add` to clear recovery for that identity after a successful capture. Incidental outgoing captures do not clear it. Retain the recovery file until the account works again.
 
-Source and verification note, 2026-11-05. This integration targets Antigravity CLI 1.5.0 and the [official CLI installation and authentication documentation](https://antigravity.google/docs/install?tab=cli). Native `/usage` output was verified. Capture, switching, refresh persistence, CLI JSON and terminal interaction are covered with synthetic accounts. Live switching between two Google accounts remains unverified because this host blocks live credential reads.
+Source and verification note, 2026-11-05. This integration targets Antigravity CLI 1.5.0 and the [official CLI installation and authentication documentation](https://antigravity.google/docs/install?tab=cli). Native `/usage` output was verified. Capture, switching, refresh persistence, CLI JSON and terminal interaction are covered with synthetic accounts. Live switching between two Google accounts remains unverified because this host blocks live credential reads. Live switching between two personal Google accounts was later verified with Antigravity CLI 1.5.18 on macOS Keychain, both with `ccswap agy switch` and with `ccswap auto --antigravity`.
 
 To reproduce the synthetic checks and terminal screenshot from a repository checkout, run:
 
