@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import datetime as _dt
 import json
+import os
 import plistlib
 import sys
 from pathlib import Path
@@ -825,6 +826,57 @@ def test_run_without_the_extra_raises_clean_error(monkeypatch):
     monkeypatch.setitem(sys.modules, "AppKit", None)
     with pytest.raises(ClaudeSwitchError, match=r"ccswap\[menubar\]"):
         menubar.run(switcher=None)
+
+
+def test_run_takes_restart_requests_before_the_engines_start(monkeypatch, tmp_path):
+    """SIGUSR1 (from `ccswap upgrade`) is ignored from the first line, then
+    becomes a restart request before any engine can be mid-switch. The marker
+    tells the CLI this pid has the handler."""
+    import signal
+    from types import SimpleNamespace
+
+    from ccswap import app_bundle, menubar_controller, menubar_popover
+    from ccswap.launch_agent import RESTART_MARKER
+
+    events = []
+    marker = tmp_path / RESTART_MARKER
+    app = SimpleNamespace(setActivationPolicy_=lambda policy: None)
+    monkeypatch.setitem(sys.modules, "AppKit", SimpleNamespace(
+        NSApplication=SimpleNamespace(sharedApplication=lambda: app),
+        NSApplicationActivationPolicyAccessory=1,
+    ))
+    monkeypatch.setattr(menubar, "_importable", lambda module: True)
+    monkeypatch.setattr(menubar, "pick_shell", lambda *a: "popover")
+    monkeypatch.setattr(app_bundle, "maybe_reexec", lambda backup: events.append("reexec"))
+    monkeypatch.setattr(app_bundle, "in_bundle", lambda: True)
+    monkeypatch.setattr(menubar, "framework_build_warning", lambda: None)
+    monkeypatch.setattr(menubar, "acquire_single_instance", lambda backup: None)
+    monkeypatch.setattr(menubar.signal, "signal", lambda sig, handler: events.append((sig, handler)))
+
+    class Controller:
+        def __init__(self, *a, **k):
+            pass
+
+        def start(self):
+            events.append(("start", marker.read_text()))
+
+        def stop(self):
+            pass
+
+        def request_restart(self):
+            events.append("restart")
+
+    monkeypatch.setattr(menubar_controller, "MenuBarController", Controller)
+    monkeypatch.setattr(menubar_popover, "run", lambda controller: 0)
+
+    assert menubar.run(SimpleNamespace(backup_dir=tmp_path)) == 0
+    assert events[:2] == [(signal.SIGUSR1, signal.SIG_IGN), "reexec"]
+    handler = events[2]
+    assert handler[0] == signal.SIGUSR1 and callable(handler[1])
+    assert events[3] == ("start", str(os.getpid()))
+    handler[1](signal.SIGUSR1, None)
+    assert events[-1] == "restart"
+    assert not marker.exists()  # a clean exit drops it
 
 
 @pytest.mark.parametrize(

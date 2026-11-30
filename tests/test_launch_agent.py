@@ -545,23 +545,74 @@ def test_build_plist_forwards_codex_home_only_to_the_hub(tmp_path, label, home, 
 # --- restart_running -------------------------------------------------------
 
 
-def test_restart_running_restarts_only_services_with_a_process():
-    # The menu bar and the hub run; `auto` is loaded but exited (a deliberate
-    # Quit keeps it registered).
+def _launchd(pids):
+    """launchctl stub: `print` shows each label's next pid from ``pids`` (none
+    when missing or used up); every other command succeeds."""
+    pids = {label: iter(seq) for label, seq in pids.items()}
+
     def run(argv, **kwargs):
         if argv[1] == "print":
-            if argv[2].endswith(launch_agent.AUTO_LABEL):
-                return _completed(0, stdout="\tstate = not running\n")
-            return _completed(0, stdout="\tstate = running\n\tpid = 42\n")
+            pid = next(pids.get(argv[2].rsplit("/", 1)[1], iter(())), None)
+            return _completed(0, stdout=f"\tstate = running\n\tpid = {pid}\n" if pid
+                              else "\tstate = not running\n")
         return _completed(0)
 
+    return patch.object(launch_agent.subprocess, "run", side_effect=run)
+
+
+def _kicks(mock):
+    return [c.args[0] for c in mock.call_args_list if c.args[0][1] == "kickstart"]
+
+
+def test_restart_running_restarts_only_services_with_a_process(tmp_path):
+    # The menu bar and the hub run; `auto` is loaded but exited (a deliberate
+    # Quit keeps it registered).
+    (tmp_path / launch_agent.RESTART_MARKER).write_text("42")
     with (
-        patch.object(launch_agent.subprocess, "run", side_effect=run) as mock,
+        _launchd({launch_agent.LABEL: [42], launch_agent.HUB_LABEL: [43]}) as mock,
         patch.object(launch_agent.os, "kill") as kill,
     ):
-        restarted = launch_agent.restart_running(uid=UID)
-    assert restarted == [launch_agent.LABEL, launch_agent.HUB_LABEL]
-    kicks = [c.args[0] for c in mock.call_args_list if c.args[0][1] == "kickstart"]
-    assert kicks == [["launchctl", "kickstart", "-k", f"gui/{UID}/{launch_agent.HUB_LABEL}"]]
+        restarted = launch_agent.restart_running(uid=UID, backup_dir=tmp_path)
+    assert restarted == {launch_agent.LABEL: True, launch_agent.HUB_LABEL: True}
+    assert _kicks(mock) == [["launchctl", "kickstart", "-k", f"gui/{UID}/{launch_agent.HUB_LABEL}"]]
     # The menu bar restarts itself once no credential write is in flight.
     kill.assert_called_once_with(42, launch_agent.signal.SIGUSR1)
+
+
+@pytest.mark.parametrize("marker", [None, "41", "junk"])
+def test_restart_running_leaves_a_menubar_without_the_handler_alone(tmp_path, marker):
+    # No marker, or another process's: an older build, which SIGUSR1 would kill.
+    if marker is not None:
+        (tmp_path / launch_agent.RESTART_MARKER).write_text(marker)
+    with (
+        _launchd({launch_agent.LABEL: [42]}) as mock,
+        patch.object(launch_agent.os, "kill") as kill,
+    ):
+        restarted = launch_agent.restart_running(uid=UID, backup_dir=tmp_path)
+    assert restarted == {launch_agent.LABEL: False}
+    kill.assert_not_called()
+    assert _kicks(mock) == []
+
+
+def test_restart_running_lets_auto_finish_its_tick(tmp_path):
+    # kickstart -k would SIGKILL `auto` 5s after SIGTERM, maybe mid-switch.
+    with (
+        _launchd({launch_agent.AUTO_LABEL: [7, 7, 7]}) as mock,  # running, then mid-tick twice
+        patch.object(launch_agent.os, "kill") as kill,
+        patch.object(launch_agent.time, "sleep"),
+    ):
+        restarted = launch_agent.restart_running(uid=UID, backup_dir=tmp_path)
+    assert restarted == {launch_agent.AUTO_LABEL: True}
+    kill.assert_called_once_with(7, launch_agent.signal.SIGTERM)
+    assert _kicks(mock) == [["launchctl", "kickstart", f"gui/{UID}/{launch_agent.AUTO_LABEL}"]]
+
+
+def test_restart_running_does_not_restart_auto_still_in_its_tick(tmp_path):
+    with (
+        _launchd({launch_agent.AUTO_LABEL: [7] * 10}) as mock,
+        patch.object(launch_agent.os, "kill"),
+        patch.object(launch_agent, "_AUTO_STOP_TIMEOUT_SECONDS", 0),
+    ):
+        restarted = launch_agent.restart_running(uid=UID, backup_dir=tmp_path)
+    assert restarted == {launch_agent.AUTO_LABEL: False}
+    assert _kicks(mock) == []

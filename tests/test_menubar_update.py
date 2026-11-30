@@ -2,8 +2,10 @@
 
 from __future__ import annotations
 
+import signal
 import subprocess
 import sys
+import threading
 
 import pytest
 
@@ -55,6 +57,45 @@ def test_a_restart_request_goes_through_the_update_restart(checked, monkeypatch)
     checked.ctl.tick()
     checked.ctl.tick()
     assert restarts == ["the new version"]
+
+
+@pytest.fixture
+def execs(env, monkeypatch):  # noqa: F811
+    """What the restart would exec, in order with the work it must wait for."""
+    order = []
+    env.ctl._spawn = mc._spawn  # real threads, as in the app
+    monkeypatch.setattr(update_check, "install_python", lambda: "python")
+    monkeypatch.setattr(mc.os, "execv", lambda *a: order.append("exec"))
+    monkeypatch.setattr(mc.signal, "signal", lambda *a: order.append(a))
+    return order
+
+
+def test_a_restart_request_waits_for_a_popover_switch(env, execs):  # noqa: F811
+    gate = threading.Event()
+    env.sw["claude"].switch_to = lambda number: (gate.wait(5), execs.append("switched"))
+    runner = menubar_popover.ActionRunner(env.ctl, lambda reply: None)
+    runner.handle({"action": "switch", "provider": "claude", "number": 2})
+    env.ctl.request_restart()
+    threading.Timer(0.2, gate.set).start()
+    env.ctl.tick()
+    assert [e for e in execs if isinstance(e, str)] == ["switched", "exec"]
+
+
+def test_a_restart_request_waits_for_the_classic_menus_install(env, execs, monkeypatch):  # noqa: F811
+    gate = threading.Event()
+    monkeypatch.setattr(update_check, "upgrade_quietly",
+                        lambda current: (gate.wait(5), execs.append("installed"), (None, "x"))[-1])
+    assert env.ctl.start_upgrade()
+    env.ctl.request_restart()
+    threading.Timer(0.2, gate.set).start()
+    env.ctl.tick()
+    assert [e for e in execs if isinstance(e, str)] == ["installed", "exec"]
+
+
+def test_quiesce_ignores_restart_requests_before_the_execv(env, execs):  # noqa: F811
+    # execv keeps the pid the restart marker names; a handler would not survive it.
+    assert env.ctl.quiesce()
+    assert execs == [(signal.SIGUSR1, signal.SIG_IGN)]
 
 
 def test_failed_upgrade_alerts_and_keeps_the_banner(checked, monkeypatch):

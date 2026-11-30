@@ -82,6 +82,11 @@ _AUTO_FORWARDED_ENV_KEYS = ("CLAUDE_CONFIG_DIR", "CLAUDE_SECURESTORAGE_CONFIG_DI
 # assuming bootout was synchronous (Homebrew's services code does the same).
 _UNLOAD_TIMEOUT_SECONDS = 5.0
 _UNLOAD_POLL_SECONDS = 0.1
+_AUTO_STOP_TIMEOUT_SECONDS = 60.0
+
+# The menu bar writes its pid here, in the backup dir, once it handles
+# SIGUSR1 as a restart request. Builds from before that never write it.
+RESTART_MARKER = "menubar-restart.pid"
 
 
 def _require_macos() -> None:
@@ -238,31 +243,61 @@ def is_loaded(label: str = LABEL, uid: int | None = None) -> bool:
     return _launchctl("print", service_target(label, uid)).returncode == 0
 
 
-def restart_running(uid: int | None = None) -> list[str]:
-    """Restart every running ccswap service on the installed build; returns
-    the labels restarted.
+def restart_running(uid: int | None = None, backup_dir: Path | None = None) -> dict[str, bool]:
+    """Restart every running ccswap service on the installed build.
 
-    The plist pins the console script, which keeps its path across upgrades,
-    so an upgrade only needs the running process replaced, not a reinstall.
-    A loaded service with no process (a menu bar the user quit) stays stopped.
+    Returns label -> restarted for each service that had a process; False
+    means it still runs the old build. The plist pins the console script,
+    which keeps its path across upgrades, so an upgrade only needs the running
+    process replaced, not a reinstall. A loaded service with no process (a
+    menu bar the user quit) stays stopped.
     """
     _require_macos()
-    restarted = []
+    restarted = {}
     for label in _SERVICES:
         pid = status(label, uid)["pid"]
         if pid is None:
             continue
         if label == LABEL:
-            # kickstart -k could kill the menu bar mid-switch. SIGUSR1 has it
-            # wait for credential writes and re-exec, as after an in-menu update.
-            try:
-                os.kill(pid, signal.SIGUSR1)
-            except OSError:
-                continue
-        elif _launchctl("kickstart", "-k", service_target(label, uid)).returncode != 0:
-            continue
-        restarted.append(label)
+            restarted[label] = _ask_menubar_restart(pid, backup_dir)
+        elif label == AUTO_LABEL:
+            restarted[label] = _restart_auto(pid, uid)
+        else:
+            restarted[label] = _launchctl("kickstart", "-k", service_target(label, uid)).returncode == 0
     return restarted
+
+
+def _ask_menubar_restart(pid: int, backup_dir: Path | None) -> bool:
+    # kickstart -k could kill the menu bar mid-switch. SIGUSR1 has it wait for
+    # credential writes and re-exec, as after an in-menu update. SIGUSR1 kills
+    # a build without the handler, so only the pid in the marker gets one.
+    if backup_dir is None:
+        from ccswap.paths import get_backup_root
+
+        backup_dir = get_backup_root()
+    try:
+        if int((backup_dir / RESTART_MARKER).read_text()) != pid:
+            return False
+        os.kill(pid, signal.SIGUSR1)
+    except (OSError, ValueError):
+        return False
+    return True
+
+
+def _restart_auto(pid: int, uid: int | None) -> bool:
+    # kickstart -k sends SIGTERM, then SIGKILL once launchd's exit timeout
+    # (5s) runs out, which can cut a switch short. On SIGTERM `auto` exits
+    # after its current tick; start it again once that process is gone.
+    try:
+        os.kill(pid, signal.SIGTERM)
+    except OSError:
+        return False
+    deadline = time.monotonic() + _AUTO_STOP_TIMEOUT_SECONDS
+    while status(AUTO_LABEL, uid)["pid"] == pid:
+        if time.monotonic() >= deadline:
+            return False
+        time.sleep(_UNLOAD_POLL_SECONDS)
+    return _launchctl("kickstart", service_target(AUTO_LABEL, uid)).returncode == 0
 
 
 def status(label: str = LABEL, uid: int | None = None, home: Path | None = None) -> dict:

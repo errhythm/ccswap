@@ -439,8 +439,16 @@ def _restart_services() -> None:
         restarted = launch_agent.restart_running()
     except ClaudeSwitchError:
         return
-    for label in restarted:
-        print(f"Restarting {label}.")
+    for label, ok in restarted.items():
+        if ok:
+            print(f"Restarting {label}.")
+        elif label == launch_agent.LABEL:
+            print("Quit and reopen the menu bar to use the new version.")
+        elif label == launch_agent.AUTO_LABEL:
+            print("Auto-switch is still finishing a check. Once it stops, start it "
+                  "again on the new version: ccswap auto --install-service")
+        else:
+            print(f"Couldn't restart {label}; it still runs the old version.")
 
 
 def run_self_upgrade(current_version: str | None = None) -> int:

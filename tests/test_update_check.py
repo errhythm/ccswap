@@ -790,11 +790,26 @@ class TestRunSelfUpgradeRestartsServices:
         with patch(
             "ccswap.update_check._installed_version_on_disk", return_value="0.28.0"
         ), patch(
-            "ccswap.launch_agent.restart_running", return_value=["com.ccswap.menubar"]
+            "ccswap.launch_agent.restart_running", return_value={"com.ccswap.menubar": True}
         ) as restart:
             assert run_self_upgrade("0.27.2") == 0
         restart.assert_called_once()
         assert "Restarting com.ccswap.menubar." in capsys.readouterr().out
+
+    @patch("ccswap.update_check.subprocess.run")
+    @patch("ccswap.update_check._detect_install_method", return_value="uv")
+    def test_says_what_is_left_on_the_old_version(self, mock_detect, mock_run, capsys):
+        mock_run.return_value = MagicMock(returncode=0)
+        with patch(
+            "ccswap.update_check._installed_version_on_disk", return_value="0.28.0"
+        ), patch(
+            "ccswap.launch_agent.restart_running",
+            return_value={"com.ccswap.menubar": False, "com.ccswap.auto": False},
+        ):
+            assert run_self_upgrade("0.27.2") == 0
+        out = capsys.readouterr().out
+        assert "Quit and reopen the menu bar" in out and "ccswap auto --install-service" in out
+        assert "Restarting" not in out
 
     @patch("ccswap.update_check.subprocess.run")
     @patch("ccswap.update_check._detect_install_method", return_value="uv")

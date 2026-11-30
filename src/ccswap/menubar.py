@@ -30,6 +30,8 @@ from typing import ClassVar
 
 from ccswap import oauth, pace
 from ccswap.exceptions import ClaudeSwitchError
+from ccswap.fsutil import atomic_write_bytes
+from ccswap.launch_agent import RESTART_MARKER
 from ccswap.printer import warning
 from ccswap.settings import (
     MenuBarConfig,
@@ -860,6 +862,9 @@ def run(switcher, classic: bool = False) -> int:
     Opens the shell ``menubar.style`` names (the popover by default);
     ``classic`` forces the rumps text menu for this run.
     """
+    # Until the restart handler is in, SIGUSR1 (from `ccswap upgrade`) would
+    # kill the process. Ignored, it stays ignored across the app-bundle execv.
+    signal.signal(signal.SIGUSR1, signal.SIG_IGN)
     # This module is import-safe without the extra, so the CLI's guard around
     # ``from ccswap.menubar import run`` never sees a missing dependency; the
     # failure lands here and becomes the error type the CLI renders cleanly.
@@ -921,10 +926,20 @@ def run(switcher, classic: bool = False) -> int:
         notify=shell.notify,
         alert=shell.alert,
     )
-    controller.start()
-    # `ccswap upgrade` asks for a restart this way instead of killing a switch.
+    # `ccswap upgrade` asks for a restart this way instead of killing a switch,
+    # and signals only the pid in the marker.
     signal.signal(signal.SIGUSR1, lambda *_: controller.request_restart())
+    marker = switcher.backup_dir / RESTART_MARKER
+    try:
+        atomic_write_bytes(marker, str(os.getpid()).encode())
+    except OSError:
+        pass  # without it the upgrade asks the user to reopen the menu bar
+    controller.start()
     try:
         return shell.run(controller)
     finally:
         controller.stop()
+        try:  # ours, or a crashed one's: the instance lock keeps any other menu bar out
+            marker.unlink(missing_ok=True)
+        except OSError:
+            pass

@@ -36,6 +36,7 @@ from __future__ import annotations
 
 import logging
 import os
+import signal
 import subprocess
 import sys
 import threading
@@ -291,6 +292,9 @@ class MenuBarController:
         self.stop()
         for thread in threads:
             thread.join()
+        # The execv that follows keeps the pid, so the restart marker still
+        # names it; ignored, SIGUSR1 can't kill the new image before its handler.
+        signal.signal(signal.SIGUSR1, signal.SIG_IGN)
         return True
 
     # ---- refresh plumbing -----------------------------------------------------
@@ -641,7 +645,9 @@ class MenuBarController:
         if self.updating:
             return False
         self.updating, self._update_dirty = True, True
-        threading.Thread(target=self.upgrade, name="ccswap-upgrade", daemon=True).start()
+        thread = threading.Thread(target=self.upgrade, name="ccswap-upgrade", daemon=True)
+        thread.start()
+        self._track(thread)  # a restart's quiesce() waits for the install
         return True
 
     def request_restart(self) -> None:
