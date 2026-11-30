@@ -428,6 +428,21 @@ def _installed_version_on_disk() -> str | None:
     return version or None
 
 
+def _restart_services() -> None:
+    """Restart launchd services so they run the build just installed."""
+    if sys.platform != "darwin":
+        return
+    from ccswap import launch_agent
+    from ccswap.exceptions import ClaudeSwitchError
+
+    try:
+        restarted = launch_agent.restart_loaded()
+    except ClaudeSwitchError:
+        return
+    for label in restarted:
+        print(f"Restarted {label}.")
+
+
 def run_self_upgrade(current_version: str | None = None) -> int:
     """Run the appropriate upgrade command for the current install method.
 
@@ -498,6 +513,7 @@ def run_self_upgrade(current_version: str | None = None) -> int:
     after = _installed_version_on_disk()
     if before and after and after != before:
         print(accent(f"ccswap upgraded: {before} -> {after}"))
+        _restart_services()
     elif before and after:
         print(f"ccswap is still at {after}.")
 

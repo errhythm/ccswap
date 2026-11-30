@@ -778,6 +778,35 @@ class TestRunSelfUpgradeReport:
         assert "is still at" not in out
 
 
+@patch("ccswap.update_check.sys.platform", "darwin")
+class TestRunSelfUpgradeRestartsServices:
+    """A service keeps running the old build until restarted, so a real
+    upgrade kickstarts it; a no-op upgrade leaves it alone."""
+
+    @patch("ccswap.update_check.subprocess.run")
+    @patch("ccswap.update_check._detect_install_method", return_value="uv")
+    def test_restarts_after_version_change(self, mock_detect, mock_run, capsys):
+        mock_run.return_value = MagicMock(returncode=0)
+        with patch(
+            "ccswap.update_check._installed_version_on_disk", return_value="0.28.0"
+        ), patch(
+            "ccswap.launch_agent.restart_loaded", return_value=["com.ccswap.menubar"]
+        ) as restart:
+            assert run_self_upgrade("0.27.2") == 0
+        restart.assert_called_once()
+        assert "Restarted com.ccswap.menubar." in capsys.readouterr().out
+
+    @patch("ccswap.update_check.subprocess.run")
+    @patch("ccswap.update_check._detect_install_method", return_value="uv")
+    def test_no_restart_when_unchanged(self, mock_detect, mock_run):
+        mock_run.return_value = MagicMock(returncode=0)
+        with patch(
+            "ccswap.update_check._installed_version_on_disk", return_value="0.27.2"
+        ), patch("ccswap.launch_agent.restart_loaded") as restart:
+            assert run_self_upgrade("0.27.2") == 0
+        restart.assert_not_called()
+
+
 @patch("ccswap.update_check.sys.platform", "win32")
 class TestRunSelfUpgradeWindows:
     """On Windows the running .exe is locked, so we never upgrade in place --
