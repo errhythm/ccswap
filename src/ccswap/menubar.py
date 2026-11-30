@@ -20,6 +20,7 @@ import os
 import platform
 import plistlib
 import re
+import signal
 import sys
 import time
 from dataclasses import asdict, dataclass
@@ -921,6 +922,8 @@ def run(switcher, classic: bool = False) -> int:
         alert=shell.alert,
     )
     controller.start()
+    # `ccswap upgrade` asks for a restart this way instead of killing a switch.
+    signal.signal(signal.SIGUSR1, lambda *_: controller.request_restart())
     try:
         return shell.run(controller)
     finally:

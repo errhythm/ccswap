@@ -45,6 +45,18 @@ def test_successful_upgrade_restarts_into_the_new_version(checked, monkeypatch):
     assert checked.ctl.payload()["update"] is None and checked.notes
 
 
+def test_a_restart_request_goes_through_the_update_restart(checked, monkeypatch):
+    # `ccswap upgrade` sends SIGUSR1; the handler only sets a flag, and the
+    # next tick restarts through _restart_after_update, which quiesces first.
+    restarts = []
+    monkeypatch.setattr(mc.MenuBarController, "_restart_after_update", lambda self, v: restarts.append(v))
+    checked.ctl.request_restart()
+    assert restarts == []
+    checked.ctl.tick()
+    checked.ctl.tick()
+    assert restarts == ["the new version"]
+
+
 def test_failed_upgrade_alerts_and_keeps_the_banner(checked, monkeypatch):
     monkeypatch.setattr(update_check, "upgrade_quietly", lambda current: (None, "uv tool upgrade ccswap failed: boom"))
     checked.ctl.tick()

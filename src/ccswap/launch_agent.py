@@ -31,6 +31,7 @@ from __future__ import annotations
 import os
 import plistlib
 import shutil
+import signal
 import subprocess
 import sys
 import time
@@ -238,19 +239,30 @@ def is_loaded(label: str = LABEL, uid: int | None = None) -> bool:
 
 
 def restart_running(uid: int | None = None) -> list[str]:
-    """``kickstart -k`` every running ccswap service; returns the labels restarted.
+    """Restart every running ccswap service on the installed build; returns
+    the labels restarted.
 
     The plist pins the console script, which keeps its path across upgrades,
     so an upgrade only needs the running process replaced, not a reinstall.
     A loaded service with no process (a menu bar the user quit) stays stopped.
     """
     _require_macos()
-    return [
-        label
-        for label in _SERVICES
-        if status(label, uid)["pid"] is not None
-        and _launchctl("kickstart", "-k", service_target(label, uid)).returncode == 0
-    ]
+    restarted = []
+    for label in _SERVICES:
+        pid = status(label, uid)["pid"]
+        if pid is None:
+            continue
+        if label == LABEL:
+            # kickstart -k could kill the menu bar mid-switch. SIGUSR1 has it
+            # wait for credential writes and re-exec, as after an in-menu update.
+            try:
+                os.kill(pid, signal.SIGUSR1)
+            except OSError:
+                continue
+        elif _launchctl("kickstart", "-k", service_target(label, uid)).returncode != 0:
+            continue
+        restarted.append(label)
+    return restarted
 
 
 def status(label: str = LABEL, uid: int | None = None, home: Path | None = None) -> dict:

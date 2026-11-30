@@ -545,19 +545,23 @@ def test_build_plist_forwards_codex_home_only_to_the_hub(tmp_path, label, home, 
 # --- restart_running -------------------------------------------------------
 
 
-def test_restart_running_kickstarts_only_services_with_a_process():
-    # The menu bar runs; `auto` is loaded but exited (a deliberate Quit
-    # keeps it registered); the hub isn't loaded.
+def test_restart_running_restarts_only_services_with_a_process():
+    # The menu bar and the hub run; `auto` is loaded but exited (a deliberate
+    # Quit keeps it registered).
     def run(argv, **kwargs):
         if argv[1] == "print":
-            if argv[2].endswith(launch_agent.LABEL):
-                return _completed(0, stdout="\tstate = running\n\tpid = 42\n")
             if argv[2].endswith(launch_agent.AUTO_LABEL):
                 return _completed(0, stdout="\tstate = not running\n")
-            return _completed(1)
+            return _completed(0, stdout="\tstate = running\n\tpid = 42\n")
         return _completed(0)
 
-    with patch.object(launch_agent.subprocess, "run", side_effect=run) as mock:
-        assert launch_agent.restart_running(uid=UID) == [launch_agent.LABEL]
+    with (
+        patch.object(launch_agent.subprocess, "run", side_effect=run) as mock,
+        patch.object(launch_agent.os, "kill") as kill,
+    ):
+        restarted = launch_agent.restart_running(uid=UID)
+    assert restarted == [launch_agent.LABEL, launch_agent.HUB_LABEL]
     kicks = [c.args[0] for c in mock.call_args_list if c.args[0][1] == "kickstart"]
-    assert kicks == [["launchctl", "kickstart", "-k", f"gui/{UID}/{launch_agent.LABEL}"]]
+    assert kicks == [["launchctl", "kickstart", "-k", f"gui/{UID}/{launch_agent.HUB_LABEL}"]]
+    # The menu bar restarts itself once no credential write is in flight.
+    kill.assert_called_once_with(42, launch_agent.signal.SIGUSR1)

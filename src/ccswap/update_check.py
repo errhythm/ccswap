@@ -440,7 +440,7 @@ def _restart_services() -> None:
     except ClaudeSwitchError:
         return
     for label in restarted:
-        print(f"Restarted {label}.")
+        print(f"Restarting {label}.")
 
 
 def run_self_upgrade(current_version: str | None = None) -> int:

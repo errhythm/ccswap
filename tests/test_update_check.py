@@ -794,7 +794,7 @@ class TestRunSelfUpgradeRestartsServices:
         ) as restart:
             assert run_self_upgrade("0.27.2") == 0
         restart.assert_called_once()
-        assert "Restarted com.ccswap.menubar." in capsys.readouterr().out
+        assert "Restarting com.ccswap.menubar." in capsys.readouterr().out
 
     @patch("ccswap.update_check.subprocess.run")
     @patch("ccswap.update_check._detect_install_method", return_value="uv")
