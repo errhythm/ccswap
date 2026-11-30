@@ -432,7 +432,10 @@ def test_engine_notifies_with_its_provider(tmp_path, engine_cls, provider):
     from ccswap.settings import set_setting
 
     set_setting(tmp_path, "notify.command", "true")
-    switcher = FakeCodexSwitcher(tmp_path, (_account("1", 95, active=True),))
+    # Antigravity keeps its accounts in <root>/agy; settings.json is in <root>.
+    backup_dir = tmp_path / "agy" if provider == "agy" else tmp_path
+    backup_dir.mkdir(exist_ok=True)
+    switcher = FakeCodexSwitcher(backup_dir, (_account("1", 95, active=True),))
     engine = engine_cls(switcher, AutoSwitchSettings(), lambda _e: None)
     sent: list = []
     engine._notifier._runner = lambda cmd, payload, env: sent.append(

@@ -84,11 +84,15 @@ class CodexAutoSwitchEngine:
         self.settings = settings
         self.on_event = on_event
         self.dry_run = dry_run
-        self._notifier = EventNotifier.for_engine(switcher.backup_dir, self.PROVIDER, dry_run)
+        self._notifier = EventNotifier.for_engine(self._settings_root(), self.PROVIDER, dry_run)
         self.state_path = state_path or (switcher.backup_dir / self.STATE_FILENAME)
         self.clock = clock
         self._stop = threading.Event()
         self._wake = threading.Event()
+
+    def _settings_root(self) -> Path:
+        """The folder that holds settings.json."""
+        return self.switcher.backup_dir
 
     def _state_lock(self) -> FileLock:
         return FileLock(

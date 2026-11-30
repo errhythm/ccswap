@@ -17,15 +17,16 @@ The Claude, Codex and Antigravity engines all call the notifier, so every
 frontend that hosts one gets it. A dry-run engine never notifies.
 
 The command runs on its own thread, so a slow command never delays a tick,
-and is killed after ``COMMAND_TIMEOUT_S``. The thread is not a daemon:
+and after ``COMMAND_TIMEOUT_S`` it is killed with everything it started. The thread is not a daemon:
 ``ccswap auto --once`` exits right after its tick, and the notification it
 just triggered must still go out, so exit waits at most the timeout.
 
 Failures are logged, never raised: a broken notifier must not stop
-switching. Events that recur while a condition lasts (``all-exhausted`` on
-every blocked tick, a repeated ``error``) are sent once per distinct message
-per ``REPEAT_S``, with digits ignored so a moving reset time or count still
-counts as the same message. A switch is always sent.
+switching. The two kinds that recur while a condition lasts (``all-exhausted``
+on every blocked tick, a repeated ``error``) are sent once per distinct
+message per ``REPEAT_S``, with digits ignored so a moving reset time or count
+still counts as the same message. The engine already reports every other kind
+once per change, account or reset, so those are always sent.
 
 Adapted from realiti4/claude-swap PR #577 (MIT).
 """
@@ -36,6 +37,7 @@ import json
 import logging
 import os
 import re
+import signal
 import subprocess
 import sys
 import threading
@@ -43,7 +45,6 @@ import time
 from collections.abc import Callable
 from pathlib import Path
 
-from ccswap import spawn
 from ccswap.settings import NotifySettings, load_notify_settings
 
 _logger = logging.getLogger("ccswap")
@@ -51,8 +52,8 @@ _logger = logging.getLogger("ccswap")
 COMMAND_TIMEOUT_S = 30.0
 REPEAT_S = 3600.0
 
-# Kinds that report a distinct change each time and are never held back.
-_ALWAYS_SEND = frozenset({"switch", "account-unquarantined"})
+# Kinds the engine emits on every tick while the condition lasts.
+_REPEATING = frozenset({"all-exhausted", "error"})
 
 _TITLES = {
     "switch": "Auto-switched account",
@@ -81,30 +82,48 @@ def event_title(kind: str, provider: str) -> str:
 
 def _run_shell(command: str, payload: str, env: dict[str, str]) -> int:
     """Run ``command`` through the platform shell; return its exit code."""
-    kwargs = dict(
-        input=payload,
+    windows = sys.platform == "win32"
+    with subprocess.Popen(
+        command if windows else ["/bin/sh", "-c", command],
+        shell=windows,
+        stdin=subprocess.PIPE,
+        stdout=subprocess.DEVNULL,
+        # On Windows a grandchild holding stderr would block the pipe drain.
+        stderr=subprocess.DEVNULL if windows else subprocess.PIPE,
         text=True,
         env=env,
-        stdout=subprocess.DEVNULL,
-        stderr=subprocess.PIPE,
-        timeout=COMMAND_TIMEOUT_S,
-    )
-    if sys.platform == "win32":
-        # After a timeout, Windows' run() drains pipes with no limit, and a
-        # grandchild holding stderr would hang the thread and process exit.
-        kwargs["stderr"] = subprocess.DEVNULL
-        result = subprocess.run(command, shell=True, **kwargs)
-    else:
-        # An argv list, not shell=True, so spawn.run can avoid fork on macOS.
-        result = spawn.run(["/bin/sh", "-c", command], **kwargs)
-    if result.returncode != 0:
-        err = (result.stderr or "").strip().splitlines()
+        start_new_session=not windows,  # its own process group, killed as one
+    ) as proc:
+        try:
+            _, stderr = proc.communicate(payload, timeout=COMMAND_TIMEOUT_S)
+        except subprocess.TimeoutExpired:
+            _kill_tree(proc)
+            raise
+    if proc.returncode != 0:
+        err = (stderr or "").strip().splitlines()
         _logger.warning(
             "notify.command exited %d%s",
-            result.returncode,
+            proc.returncode,
             f": {err[-1][:200]}" if err else "",
         )
-    return result.returncode
+    return proc.returncode
+
+
+def _kill_tree(proc: subprocess.Popen) -> None:
+    """Kill the shell and every process it started, not just the shell."""
+    try:
+        if sys.platform == "win32":
+            subprocess.run(
+                ["taskkill", "/F", "/T", "/PID", str(proc.pid)],
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                timeout=10,
+            )
+        else:
+            os.killpg(proc.pid, signal.SIGKILL)
+    except (OSError, subprocess.SubprocessError):
+        pass
+    proc.kill()
 
 
 class EventNotifier:
@@ -146,7 +165,7 @@ class EventNotifier:
         return not getattr(event, "dry_run", False)
 
     def _first_in_window(self, event, message: str) -> bool:
-        if event.kind in _ALWAYS_SEND:
+        if event.kind not in _REPEATING:
             return True
         key = (event.kind, re.sub(r"\d+", "#", message))
         now = self._clock()

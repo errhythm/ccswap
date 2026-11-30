@@ -11,6 +11,7 @@ import pytest
 from ccswap import notify
 from ccswap.autoswitch import (
     AllExhaustedEvent,
+    QuarantineEvent,
     ErrorEvent,
     PollEvent,
     SwitchEvent,
@@ -144,6 +145,12 @@ class TestRepeats:
         n.handle(AllExhaustedEvent(earliest_reset_at="2026-11-11T12:00:00Z"))
         assert len(rec.calls) == 2
 
+    def test_each_account_quarantine_is_sent(self):
+        n, rec = _notifier()
+        n.handle(QuarantineEvent(number="1", email="user1@example.com", reason="dead"))
+        n.handle(QuarantineEvent(number="2", email="user2@example.com", reason="dead"))
+        assert len(rec.calls) == 2
+
     def test_distinct_errors_each_sent(self):
         n, rec = _notifier()
         n.handle(ErrorEvent(message="timeout"))
@@ -208,6 +215,28 @@ class TestRealShell:
         n = EventNotifier(NotifySettings(command="sleep 5"), "claude", background=False)
         n.handle(_switch())
         assert "timed out" in caplog.text
+
+    def test_timeout_kills_the_commands_children(self, tmp_path: Path, monkeypatch):
+        import os
+        import time
+
+        monkeypatch.setattr(notify, "COMMAND_TIMEOUT_S", 0.5)
+        pid_file = tmp_path / "pid"
+        n = EventNotifier(
+            NotifySettings(command=f'sleep 30 & echo $! > "{pid_file}"; wait'),
+            "claude",
+            background=False,
+        )
+        n.handle(_switch())
+        pid = int(pid_file.read_text())
+        deadline = time.monotonic() + 5
+        while time.monotonic() < deadline:
+            try:
+                os.kill(pid, 0)
+            except ProcessLookupError:
+                return
+            time.sleep(0.05)
+        pytest.fail("the command's child outlived the timeout")
 
     def test_failing_command_is_logged(self, caplog):
         n = EventNotifier(
