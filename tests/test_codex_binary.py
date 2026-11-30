@@ -421,10 +421,10 @@ time.sleep(60)
                 os.kill(pid, 0)
             except ProcessLookupError:
                 return False
-            stat = Path(f'/proc/{pid}/stat')
-            if stat.exists():
-                return stat.read_text().rsplit(')', 1)[1].split()[0] != 'Z'
-            return True
+            try:
+                return Path(f'/proc/{pid}/stat').read_text().rsplit(')', 1)[1].split()[0] != 'Z'
+            except FileNotFoundError:  # reaped since the kill check, or no /proc (macOS)
+                return sys.platform != 'linux'
         deadline = time.monotonic() + 2
         while running() and time.monotonic() < deadline:
             time.sleep(0.01)
