@@ -61,7 +61,7 @@ def test_claude_list_sorts_by_next_reset(temp_home, mock_claude_config, sample_s
          patch.object(switcher, "_collect_usage_entries", return_value=entries), \
          patch.object(switcher, "_plans_for_pass", return_value={}), \
          patch.object(switcher._usage_store, "clock", return_value=NOW):
-        payload = switcher.list_accounts(json_output=True, sort=sort)
+        payload = switcher.list_payload(sort)
     assert [a["number"] for a in payload["accounts"]] == order
 
 
