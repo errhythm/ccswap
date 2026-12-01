@@ -203,6 +203,19 @@ class UsageSettings:
     request_log: bool = False
 
 
+@dataclass(frozen=True)
+class HistorySettings:
+    """Usage history (``history`` section); see ``ccswap.usage_history``.
+
+    ``enabled``: append a row to ``history/usage-YYYY-MM.jsonl`` whenever a
+    usage store takes a new reading. Local only, no extra request.
+    ``retention_days``: whole monthly files older than this are deleted on write.
+    """
+
+    enabled: bool = True
+    retention_days: int = 400
+
+
 # Event kinds ``notify.events`` selects by default: the ones a person away
 # from the terminal would act on. ``poll``, ``sleep`` and ``no-switch`` fire
 # every tick and are never sent unless named.
@@ -257,6 +270,7 @@ _SECTION_DEFAULT_SOURCES = {
     "notify": NotifySettings,
     "menubar": MenuBarConfig,
     "telemetry": TelemetrySettings,
+    "history": HistorySettings,
 }
 
 
@@ -446,6 +460,14 @@ SETTING_SPECS: dict[str, SettingSpec] = {
         SettingSpec(
             "telemetry", "enabled", "enabled", "bool",
             help="Send anonymous usage stats (command name, version, OS); never emails, tokens or paths",
+        ),
+        SettingSpec(
+            "history", "enabled", "enabled", "bool",
+            help="Record each new usage reading to history/usage-YYYY-MM.jsonl for ccswap history",
+        ),
+        SettingSpec(
+            "history", "retentionDays", "retention_days", "int", 1, 3650,
+            help="Delete monthly usage history files older than this many days",
         ),
         SettingSpec(
             "usage", "headerProbe", "header_probe", "bool",
@@ -1221,6 +1243,21 @@ def load_usage_settings(backup_root: Path) -> UsageSettings:
     return UsageSettings(**values)
 
 
+def load_history_settings(backup_root: Path) -> HistorySettings:
+    """Load the history section; a missing or invalid value → that key's default."""
+    section = _read_raw(settings_path(backup_root)).get("history")
+    default = HistorySettings()
+    if not isinstance(section, dict):
+        return default
+    enabled = section.get("enabled")
+    days = section.get("retentionDays")
+    return HistorySettings(
+        enabled=enabled if isinstance(enabled, bool) else default.enabled,
+        retention_days=days if isinstance(days, int) and not isinstance(days, bool)
+        and 1 <= days <= 3650 else default.retention_days,
+    )
+
+
 def load_notify_settings(backup_root: Path) -> NotifySettings:
     """Load the notify section; a missing, empty or non-string value → default."""
     raw = _read_raw(settings_path(backup_root))
@@ -1445,6 +1482,7 @@ def effective_settings(
         "menubar": load_menubar_settings(backup_root),
         "telemetry": load_telemetry_settings(backup_root),
         "notify": load_notify_settings(backup_root),
+        "history": load_history_settings(backup_root),
     }
     rows = []
     for spec in SETTING_SPECS.values():

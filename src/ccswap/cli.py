@@ -505,6 +505,42 @@ def _unclaimed_command(argv: list[str]) -> None:
         sys.exit(130)
 
 
+def _history_command(argv: list[str]) -> None:
+    """Handle `ccswap history [--provider P] [--days N] [--json]`.
+
+    Reads the local usage history rows only (no network, no credentials).
+    """
+    import time
+
+    from ccswap import usage_history
+
+    parser = argparse.ArgumentParser(
+        prog=f"{_prog_name()} history",
+        description=(
+            "Show each account's weekly usage over time and when it would hit 100% "
+            "at its average burn rate of the last N days."
+        ),
+    )
+    parser.add_argument("--provider", choices=("claude", "codex", "agy", "all"), default="all")
+    parser.add_argument("--days", type=int, default=7, metavar="N",
+                        help="Look back this many days (default 7)")
+    parser.add_argument("--json", action="store_true", help="Emit rows and projections as JSON")
+    args = parser.parse_args(argv)
+    if args.days < 1:
+        parser.error("--days must be at least 1")
+
+    now = time.time()
+    rows = usage_history.read_rows(paths.get_backup_root(), args.provider, now - args.days * 86400)
+    projections = usage_history.project(rows, now)
+    if args.json:
+        for item in projections:
+            del item["points"]
+        print(json.dumps({"schemaVersion": 1, "days": args.days, "rows": rows,
+                          "projections": projections}, indent=2))
+    else:
+        print(usage_history.render(projections, args.days, now))
+
+
 def _swap_command(argv: list[str]) -> None:
     """Handle `cswap swap NUM|EMAIL|ALIAS NUM|EMAIL|ALIAS`.
 
@@ -1837,6 +1873,9 @@ def main() -> None:
     if argv and argv[0] == "config":
         _config_command(argv[1:])
         return
+    if argv and argv[0] == "history":
+        _history_command(argv[1:])
+        return
     if argv and argv[0] == "map":
         _map_command(argv[1:])
         return
@@ -1900,6 +1939,7 @@ Commands:
   %(prog)s auto                       auto-switch when nearing rate limits
   %(prog)s hub install | serve | key  serve usage to T3 Code as a CLIProxyAPI hub
   %(prog)s config [set KEY VALUE]     show or change settings (settings.json)
+  %(prog)s history [--days N]         weekly usage over time and when it runs out
   %(prog)s unclaimed [--purge ID]     list or drop stashed credential entries
   %(prog)s export <path>              export accounts
   %(prog)s import <path>              import accounts

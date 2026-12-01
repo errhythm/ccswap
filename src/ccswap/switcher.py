@@ -528,7 +528,7 @@ class ClaudeAccountSwitcher:
         self.credentials_dir = self.backup_dir / "credentials"
         self.lock_file = self.backup_dir / ".lock"
         self._logger = setup_logging(self.backup_dir, debug=debug)
-        self._usage_store = UsageStore(self.backup_dir / "cache")
+        self._usage_store = UsageStore(self.backup_dir / "cache", history_root=self.backup_dir)
         # (settings mtime, (threshold, models, account_windows, gate overrides))
         # — see _load_poll_inputs. Gate overrides are lowercased label → pct
         # for windows that do NOT inherit autoswitch.threshold.

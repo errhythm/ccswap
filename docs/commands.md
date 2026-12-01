@@ -103,6 +103,8 @@ ccswap alias 2 dev               # Give an account a short alias (usable anywher
 ccswap alias 2 --unset           # Remove an account's alias
 ccswap alias                     # List all aliases
 ccswap move 2 1                  # Assign an account to a slot (relocates to an empty slot, swaps if taken)
+ccswap history                   # Weekly usage over time per account, and when each would hit 100%
+ccswap history --days 14 --provider codex --json  # Longer look-back, one provider, machine-readable
 ccswap unclaimed                 # List stashed credential entries (slot + why they were stashed)
 ccswap unclaimed --purge ID      # Drop one (deletes its bytes; recover with /login + `ccswap add`)
 ccswap tui                       # Interactive dashboard (also: bare `ccswap`)
@@ -113,6 +115,17 @@ ccswap purge                     # Remove all ccswap data
 
 `ccswap codex redeem-reset NUM|EMAIL [--yes] [--json]` explicitly redeems one
 banked reset for a saved ChatGPT account (see [Codex](codex.md)).
+
+### Usage history
+
+Every time a usage store keeps a new reading (Claude, Codex and Antigravity alike), ccswap appends one row to a monthly file, `history/usage-YYYY-MM.jsonl`, under that provider's backup directory (`history/` in the backup root for Claude, `codex/history/`, `agy/history/`). A row is written only when the windows changed, plus a heartbeat every 6 hours so "held steady" differs from "nobody checked". It holds the time, provider, slot number, a stable id that is not an email (a hash for Claude and Antigravity, ChatGPT's account id for Codex), the time of that account's previous check, and each 5h and weekly window's percent and reset time. No emails, no tokens, no extra requests. Files and the directory are owner-only. Turn recording off with `history.enabled`, and bound the disk use with `history.retentionDays` (see [configuration.md](configuration.md)).
+
+`ccswap history [--provider claude|codex|agy|all] [--days N] [--json]` reads those rows (no network, no credentials). Per account and weekly window it prints a sparkline of the last N days (default 7), the latest percent, the time to reset, and a projection. The projection takes the average burn rate over the current weekly cycle's readings inside the last N days and says when the window would hit 100%, and whether that is before or after its reset. It needs two readings at least an hour apart; before that it prints "no pace yet". A rate that is flat or falling prints "not climbing". `--json` returns `{"schemaVersion", "days", "rows", "projections"}`.
+
+```text
+Weekly usage, last 7 day(s)
+  claude #1      ▁▁▂▂▃▃▃▄▄▅▅▅▆▆▆▆▇▇▇▇  71.0%  resets in 1d 6h; 14.2%/day, full in 2d 0h after the reset
+```
 
 ### Provider commands
 
