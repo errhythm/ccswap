@@ -41,6 +41,26 @@ It uses the Claude settings: `autoswitch.threshold` (default 90% used), `thresho
 
 Each switch goes through `ccswap agy switch`, so the custody lock, outgoing-login capture and recovery checks all apply. An account with pending recovery is never a target. The Antigravity check runs in its own thread, so a slow `/usage` read never delays Claude switching. Log lines start with `Antigravity:`, and `--json` events carry `"provider": "agy"`. Restart existing Antigravity CLI, App or IDE sessions after a switch.
 
+### Five-hour warm-up
+
+A Gemini 5h window starts with a real request. To start idle windows on saved accounts before you need them, turn on warming. It is off by default and spends quota:
+
+```sh
+ccswap config set autoswitch.antigravityWarmup true
+ccswap auto --once --dry-run --antigravity   # logs "would warm five-hour window"; sends nothing
+```
+
+It runs inside the Antigravity auto-switch check, so `autoswitch.antigravity` (or `--antigravity`) must be on too. Restart a running `ccswap auto` after changing it. Each check warms at most one account, using cached readings only, and never forces a usage read. An account qualifies when:
+
+- it is not the active login. The active login is the one your Antigravity sessions use, and their next request starts its window anyway. Skipping it also keeps warming away from native Keychain writes;
+- its Gemini reading is at most ten minutes old, has no error and no pending recovery;
+- its Gemini weekly window is below 100%;
+- its Gemini 5h window reset before that reading was taken, including the `1970-01-01` placeholder for a window never used. A window that resets after the reading counts as running, even at 0%.
+
+The warm-up runs `agy -p "Reply OK." --output-format json` with the account's saved login, in the same private temporary `HOME` as `/usage`: `SSH_TTY` set, `stdin` closed, a 45-second limit, and the recovery journal written first. A rotated token goes back to the saved account exactly as a `/usage` rotation does, and a conflict or crash leaves the same recovery state. The quota cache keeps its last `/usage` reading; normal polling reads the new reset time.
+
+Before the child starts, ccswap records a guard keyed by a hash of the account email in `agy-warmup.json` in its Antigravity account directory, under the Antigravity lock. It expires five hours plus the 45-second limit later and is kept whatever the outcome, so an uncertain request is never retried early. A corrupt guard file stops warming until you fix or remove it. `warmup` events appear in the auto log and `--json` output. They are not in the default `notify.events`.
+
 Switching changes the shared native Antigravity login. Restart existing CLI, App or IDE sessions to use it. Removing a saved account removes only its ccswap backup and quota cache. It leaves the native login signed in.
 
 Usage runs only the native `/usage` command. Each Gemini, Claude/GPT or Argon quota bucket keeps its own group, window and reset time. No account-wide quota is inferred. Reads are cached for 60 seconds. A failed request keeps the last successful measurements. Every usage child, including the active account, runs in a private temporary `HOME` with `SSH_TTY` set and `stdin` closed so background polling never reads macOS Keychain inside `agy` or opens an interactive browser login on Keychain timeout.
