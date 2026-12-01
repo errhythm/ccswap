@@ -566,7 +566,9 @@ class AgyAccountSwitcher:
             result = None
             failure = None
             try:
-                result = spawn.run([binary, "-p", prompt, "--output-format", "json"],
+                # A warm-up turn needs no slash commands; /usage is one.
+                extra = [] if prompt == _USAGE_PROMPT else ["--sandbox", "--disable-slash-commands"]
+                result = spawn.run([binary, "-p", prompt, "--output-format", "json", *extra],
                                    cwd=home, env=env, capture_output=True, text=True,
                                    stdin=subprocess.DEVNULL, timeout=timeout)
             except (OSError, subprocess.SubprocessError):
@@ -598,13 +600,13 @@ class AgyAccountSwitcher:
                 raise AgyError(failure)
             if result is None or result.returncode != 0:
                 raise AgyError("Antigravity usage command failed")
-            if prompt != _USAGE_PROMPT and not (result.stdout or "").strip():
+            if prompt != _USAGE_PROMPT:
                 return {}
             try:
                 document = json.loads(result.stdout)
             except (ValueError, TypeError):
                 raise AgyError("Antigravity returned invalid quota JSON") from None
-            return parse_usage(document) if prompt == _USAGE_PROMPT else {}
+            return parse_usage(document)
         finally:
             if not retain_state:
                 try:
@@ -622,10 +624,11 @@ class AgyAccountSwitcher:
         start. A rotated token, a conflict or a crash takes the ``/usage`` route.
         """
         with self._lock():
+            deadline = time.monotonic() + _USAGE_TIMEOUT  # the roster and Keychain reads count too
             data = self._roster()
             if data["accounts"].get(number, {}).get("email") != email:
                 return False
-            # The active login is the user's live session; its next request starts the window anyway.
+            # A rotation here would write the live Keychain login while agy sessions may refresh it too.
             if self._matching(data, self._native().credential) == number:
                 return False
             cached = self._usage_cache(number)
@@ -634,7 +637,7 @@ class AgyAccountSwitcher:
             saved = self._saved(number, data)
             if not claim(cached):
                 return False
-            self._invoke_usage(number, saved, False, prompt=prompt)
+            self._invoke_usage(number, saved, False, deadline=deadline, prompt=prompt)
             return True
 
     def _usage_cache(self, number: str) -> dict:

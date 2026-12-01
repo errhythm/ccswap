@@ -52,7 +52,7 @@ ccswap auto --once --dry-run --antigravity   # logs "would warm five-hour window
 
 It runs inside the Antigravity auto-switch check, so `autoswitch.antigravity` (or `--antigravity`) must be on too. Restart a running `ccswap auto` after changing it. Each check warms at most one account, using cached readings only, and never forces a usage read. An account qualifies when:
 
-- it is not the active login. The active login is the one your Antigravity sessions use, and their next request starts its window anyway. Skipping it also keeps warming away from native Keychain writes;
+- it is not the active login. A token rotation during a warm-up of the active login would be written to the live Keychain login while your Antigravity sessions may be refreshing it too, so this first version stays off it;
 - its Gemini reading is at most ten minutes old, has no error and no pending recovery;
 - its Gemini weekly window is below 100%;
 - its Gemini 5h window reset before that reading was taken, including the `1970-01-01` placeholder for a window never used. A window that resets after the reading counts as running, even at 0%.

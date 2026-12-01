@@ -82,7 +82,8 @@ def test_warmup_runs_in_private_home_and_writes_back_rotation(provider, monkeypa
     def run(argv, **kwargs):
         env = kwargs["env"]
         calls.append(argv)
-        assert argv[1:] == ["-p", "Reply OK.", "--output-format", "json"]
+        assert argv[1:] == ["-p", "Reply OK.", "--output-format", "json",
+                            "--sandbox", "--disable-slash-commands"]
         assert env["HOME"] != str(Path.home()) and env["HOME"] == str(kwargs["cwd"])
         assert env["USERPROFILE"] == env["HOME"]
         assert env["SSH_TTY"] == "/dev/ccswap-usage"
