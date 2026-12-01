@@ -61,6 +61,38 @@ request a one-minute timeout, delaying the next auto-switch check. CLI wrappers
 may have child processes that outlive that timeout and delay cleanup further;
 the persistent guard still prevents retries.
 
+### Codex accounts
+
+Codex has its own switch, so turning on Claude warming never spends Codex
+quota:
+
+```bash
+ccswap config set autoswitch.codexWarmup true
+ccswap codex auto --once --dry-run   # logs "would warm five-hour window"; sends nothing
+ccswap codex auto                    # keep running for automatic warming
+```
+
+It is **off by default** and runs only inside `ccswap codex auto`, never in
+the Antigravity engine. Each check (at most once a minute) sends at most one
+small streamed request (`store: false`) to the same ChatGPT backend that
+`ccswap codex usage` reads, using the saved access token. Only ChatGPT logins
+qualify: API-key, disabled and session-held accounts are skipped. The cached
+usage must be at most two minutes old with no error, the weekly window must
+be under 100%, and the 5h window must be idle: read after its reset, or at 0%
+with a reset a full five hours away (how Codex reports a window nobody has
+started).
+
+Warming never refreshes a Codex token, because Codex rotates refresh tokens
+and a second refresh could lock the account out. An access token that has
+expired, or expires within a minute, is skipped until normal usage polling
+refreshes it. A 401 or 403 answer backs that account off for ten minutes.
+The guard is `codex/codex-warmup.json` in the ccswap data directory, keyed by
+a hash of the ChatGPT workspace, user and email, and written before the
+request. Timeouts and other failures keep it for five hours plus the
+one-minute timeout; only a 401 or 403, which spends nothing, releases it.
+A corrupt guard file stops warming rather than allowing a send. Response
+bodies are never logged.
+
 ## Warning before unused quota is lost
 
 Quota left in a weekly window is lost when it resets. To get a heads-up, turn on the opt-in warning:
@@ -82,7 +114,7 @@ The command runs through `/bin/sh -c` (`cmd.exe` on Windows) with:
 - the event's [`--json` payload](json.md), plus a `provider` field, on stdin;
 - `CCSWAP_EVENT` (the kind, such as `switch`), `CCSWAP_PROVIDER` (`claude`, `codex` or `agy`), `CCSWAP_TITLE` (such as `Codex: Auto-switched account`) and `CCSWAP_MESSAGE` (the line `ccswap auto` prints) in the environment.
 
-`notify.events` picks the kinds, comma-separated. The default is `switch,account-quarantined,all-exhausted,error`; you can add `account-unquarantined`, `config-warning` and `waste-warning`. Leave out `poll`, `sleep` and `no-switch`, which fire on every check. `all-exhausted` and `error` fire on every check while the problem lasts, so each distinct message (digits ignored, so a moving reset time still counts as the same) is sent at most once an hour. Every other event is sent each time. A dry run sends nothing. The command runs in the background with a 30-second limit, after which it is killed along with anything it started, and a failure is logged and never stops switching. The setting is read when auto-switch starts, so restart it after changing one. Don't end the command with `&`: a background child that keeps the output open makes ccswap wait the full 30 seconds. Each process that runs auto-switch (`ccswap auto` and the menu bar, say) sends its own copy of a repeated event, and a restart forgets which messages it already sent.
+`notify.events` picks the kinds, comma-separated. The default is `switch,account-quarantined,all-exhausted,error`; you can add `account-unquarantined`, `config-warning`, `waste-warning` and `warmup`. Leave out `poll`, `sleep` and `no-switch`, which fire on every check. `all-exhausted` and `error` fire on every check while the problem lasts, so each distinct message (digits ignored, so a moving reset time still counts as the same) is sent at most once an hour. Every other event is sent each time. A dry run sends nothing. The command runs in the background with a 30-second limit, after which it is killed along with anything it started, and a failure is logged and never stops switching. The setting is read when auto-switch starts, so restart it after changing one. Don't end the command with `&`: a background child that keeps the output open makes ccswap wait the full 30 seconds. Each process that runs auto-switch (`ccswap auto` and the menu bar, say) sends its own copy of a repeated event, and a restart forgets which messages it already sent.
 
 Some commands:
 

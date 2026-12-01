@@ -95,6 +95,9 @@ class AutoSwitchSettings:
     model_thresholds: str | None = None
     # Real, quota-consuming Haiku requests; deliberately opt-in.
     warmup_five_hour: bool = False
+    # Real, quota-consuming Codex requests; separate so Claude-only users
+    # never spend Codex quota.
+    codex_warmup: bool = False
     # Email of the preferred account. Auto-switch returns to it once it is
     # below every gate by ``hysteresis_pct`` and never proactively leaves it
     # while it is below its gates. None = no preferred account.
@@ -335,6 +338,10 @@ SETTING_SPECS: dict[str, SettingSpec] = {
         SettingSpec(
             "autoswitch", "warmupFiveHour", "warmup_five_hour", "bool",
             help="Start idle Claude 5h windows with a minimal Haiku request (uses quota)",
+        ),
+        SettingSpec(
+            "autoswitch", "codexWarmup", "codex_warmup", "bool",
+            help="Start idle Codex 5h windows with a minimal request (uses quota)",
         ),
         SettingSpec(
             "autoswitch", "cooldownSeconds", "cooldown_seconds", "float", 0.0, 86400.0,
@@ -854,7 +861,7 @@ def _clamped(settings: AutoSwitchSettings) -> AutoSwitchSettings:
             else:
                 kwargs[spec.field] = (
                     value is True
-                    if spec.field in ("warmup_five_hour", "antigravity")
+                    if spec.field in ("warmup_five_hour", "codex_warmup", "antigravity")
                     else bool(value)
                 )
         elif spec.kind == "string":

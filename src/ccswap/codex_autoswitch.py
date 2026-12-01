@@ -25,6 +25,7 @@ from ccswap.autoswitch import (
     PollEvent,
     SwitchEvent,
     TickOutcome,
+    WarmupEvent,
     binding_pct,
 )
 from ccswap.codex import CodexAccountSwitcher, _codex_restart_hint
@@ -89,6 +90,7 @@ class CodexAutoSwitchEngine:
         self.clock = clock
         self._stop = threading.Event()
         self._wake = threading.Event()
+        self._warmup = None
 
     def _settings_root(self) -> Path:
         """The folder that holds settings.json."""
@@ -149,10 +151,30 @@ class CodexAutoSwitchEngine:
     def tick(self) -> TickOutcome:
         """Fetch usage, choose the best eligible account, and switch if needed."""
         try:
-            return self._tick()
+            outcome = self._tick()
+            self._warm()
+            return outcome
         except Exception as exc:
             self._emit(ErrorEvent(message=f"{type(exc).__name__}: {exc}"))
             return TickOutcome.ERROR
+
+    def _warm(self) -> None:
+        # Codex only: subclasses such as Antigravity read other credentials.
+        if (self.PROVIDER != "codex" or not self.settings.codex_warmup
+                or self._stop.is_set()):
+            return
+        from ccswap.codex_warmup import CodexWarmupEngine
+
+        if self._warmup is None:
+            self._warmup = CodexWarmupEngine(
+                self.switcher, self.clock,
+                lambda message: self._emit(WarmupEvent(message=message)),
+                lambda: self.settings.codex_warmup and not self._stop.is_set(),
+            )
+        try:
+            self._warmup.tick(dry_run=self.dry_run)
+        except Exception:
+            self._emit(WarmupEvent(message="Warmup unavailable; switching continues"))
 
     def _tick(self) -> TickOutcome:
         snapshot = self.switcher.accounts_snapshot(fetch=None)

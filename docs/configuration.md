@@ -25,6 +25,7 @@ ccswap config set autoswitch.weeklyThreshold 97  # 7d/model gate when threshold7
 ccswap config set autoswitch.homeAccount you@work.com  # auto-switch returns here once it recovers (number or email)
 ccswap config set autoswitch.windows 5h    # switch on the session window only; 7d for weekly-only, both to reset
 ccswap config set autoswitch.warmupFiveHour true  # opt-in Claude warming; uses quota
+ccswap config set autoswitch.codexWarmup true  # opt-in Codex warming in ccswap codex auto; uses quota
 ccswap config set autoswitch.antigravity true  # opt-in: ccswap auto also switches the Antigravity login
 ccswap config set usage.wasteWarning true   # opt-in: warn before a weekly window resets with quota unused
 ccswap config set usage.wasteWarningHours 6 # warn within this many hours of the reset (1 to 168)
