@@ -224,8 +224,7 @@ def test_add_appends_without_duplicates(tmp_path: Path):
 
     store = MappingStore(tmp_path / "backup")
     store.set(tmp_path, "a@x.com", "")
-    store.add(tmp_path, "b@x.com", "")
-    store.add(tmp_path, "b@x.com", "")
+    store.set_accounts(tmp_path, [("a@x.com", ""), ("b@x.com", ""), ("b@x.com", "")])
     assert entry_accounts(store.get(tmp_path)) == [("a@x.com", ""), ("b@x.com", "")]
 
 
@@ -261,6 +260,16 @@ class TestPickMappedSlot:
 
         sw = self._sw(tmp_path, {"4": self._u(10), "1": self._u(5)})
         assert pick_mapped_slot(sw, ["4", "1"]) == ("4", None)
+        sw.usage_entries_by_account.assert_called_once_with(fetch=set())  # cached only
+
+    def test_skips_a_login_that_needs_reauth(self, tmp_path):
+        from ccswap.session import pick_mapped_slot
+        from ccswap.json_output import USAGE_TOKEN_EXPIRED
+
+        sw = self._sw(tmp_path, {"4": "relogin-required", "1": self._u(5)})
+        assert pick_mapped_slot(sw, ["4", "1"])[0] == "1"
+        sw = self._sw(tmp_path, {"4": USAGE_TOKEN_EXPIRED, "1": self._u(5)})
+        assert pick_mapped_slot(sw, ["4", "1"]) == ("4", None)  # expired still refreshes
 
     def test_falls_back_when_first_is_over(self, tmp_path):
         from ccswap.session import pick_mapped_slot
@@ -291,3 +300,19 @@ class TestPickMappedSlot:
 
         sw = self._sw(tmp_path, {"1": self._u(5)}, switchable=("1",))
         assert pick_mapped_slot(sw, ["4", "1"])[0] == "1"
+
+
+def test_run_launches_the_first_mapped_account_when_the_picker_fails(tmp_path, monkeypatch):
+    from unittest.mock import MagicMock
+
+    from ccswap import session
+    from ccswap.switcher import ClaudeAccountSwitcher
+
+    sw = MagicMock(spec=ClaudeAccountSwitcher)
+    sw.backup_dir = tmp_path / "backup"
+    sw._logger = MagicMock()
+    sw._get_sequence_data_migrated.return_value = {}
+    sw._find_account_slot.side_effect = lambda seq, email, org: {"a@x.com": "4", "b@x.com": "1"}[email]
+    MappingStore(sw.backup_dir).set_accounts(tmp_path, [("a@x.com", ""), ("b@x.com", "")])
+    monkeypatch.setattr(session, "pick_mapped_slot", MagicMock(side_effect=OSError("keychain")))
+    assert ClaudeAccountSwitcher.slot_for_directory(sw, tmp_path) == ("4", "a@x.com")

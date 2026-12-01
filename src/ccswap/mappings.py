@@ -103,12 +103,6 @@ class MappingStore:
         mappings[normalize_path(path)] = _entry(list(dict.fromkeys(accounts)))
         self._write(mappings)
 
-    def add(self, path: str | Path, email: str, org_uuid: str) -> None:
-        """Append an account to ``path``'s list (creates it; no duplicates)."""
-        existing = self.get(path)
-        current = entry_accounts(existing) if existing else []
-        self.set_accounts(path, current + [(email, org_uuid or "")])
-
     def remove(self, path: str | Path) -> bool:
         """Delete the mapping for ``path``; return whether one was removed."""
         mappings = self.load()

@@ -1282,7 +1282,7 @@ class ClaudeAccountSwitcher:
 
         pruned = MappingStore(self.backup_dir).prune_account(email, org_uuid or "")
         if pruned:
-            print(dimmed(f"Removed {pruned} directory mapping(s) for this account"))
+            print(dimmed(f"Updated {pruned} directory mapping(s) that used this account"))
 
     def _read_account_config(self, account_num: str, email: str) -> str:
         """Read account config from backup."""
@@ -2090,7 +2090,13 @@ class ClaudeAccountSwitcher:
         ]
         if not found:
             return None, accounts[0][0]
-        slot, why = pick_mapped_slot(self, [s for s, _ in found])
+        try:
+            slot, why = pick_mapped_slot(self, [s for s, _ in found])
+        except Exception:  # a launch must not fail on the picker, as with run.autoPick
+            self._logger.debug("mapped-account picker failed", exc_info=True)
+            slot, why = found[0][0], None
+        if why is None and dict(found)[slot] != accounts[0][0]:
+            why = f"first mapped account {accounts[0][0]} is no longer saved, using account {slot}"
         if why:
             print(dimmed(f"ccswap run: {why}"))
         return slot, dict(found)[slot]

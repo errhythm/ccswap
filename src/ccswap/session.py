@@ -692,6 +692,13 @@ def pick_mapped_slot(
         n: e.decision_value()
         for n, e in switcher.usage_entries_by_account(fetch=set()).items()
     }
+    # Same as auto_pick_slot: a login that needs re-auth would fail at launch.
+    cands = [
+        n for n in cands
+        if not (isinstance(usage.get(n), str) and usage[n] != USAGE_TOKEN_EXPIRED)
+    ]
+    if not cands:
+        return slots[0], None
     models = effective_model_names(settings)
     windows = parse_window_selection(settings.windows)
     gates = gate_thresholds(settings)
