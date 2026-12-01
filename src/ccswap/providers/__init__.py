@@ -17,7 +17,7 @@ class UsageProvider(Protocol):
 
     def accounts_snapshot(self, fetch: set[str] | None = None) -> AccountsSnapshot: ...
 
-    def list_payload(self) -> dict: ...  # schema-v1 section, never prints
+    def list_payload(self, sort: str | None = None) -> dict: ...  # schema-v1 section, never prints
 
     def add_account(self) -> None: ...  # capture the current native login
 

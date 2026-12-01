@@ -44,9 +44,9 @@ from ccswap.exceptions import (
 from ccswap.json_output import SCHEMA_VERSION, USAGE_API_KEY, usage_row_fields
 from ccswap.locking import FileLock
 from ccswap.models import AccountSnapshot, AccountsSnapshot
-from ccswap.oauth import account_headroom, format_reset
+from ccswap.oauth import account_headroom, format_reset, relevant_windows
 from ccswap.paths import get_backup_root
-from ccswap.poll_policy import parse_reset_ts
+from ccswap.poll_policy import parse_reset_ts, reset_sort_key
 from ccswap.reset_credit_display import reset_credit_display
 from ccswap.printer import accent, dimmed, warning
 from ccswap.process_detection import is_codex_running
@@ -1170,16 +1170,18 @@ class CodexAccountSwitcher:
                     print(f"Account {row['number']}: capture pending")
         return payload
 
-    def list_payload(self) -> dict[str, Any]:
+    def list_payload(self, sort: str | None = None) -> dict[str, Any]:
         """Build the Codex account listing without printing anything.
 
         Lets the top-level ``ccswap list`` merge Codex into a combined payload
-        while ``list_accounts`` keeps rendering the standalone view.
+        while ``list_accounts`` keeps rendering the standalone view. ``sort``
+        orders accounts by their next reset (see ``reset_sort_key``).
         """
         data = self._read_sequence()
         active = self.current_account_number()
         now = time.time()
         accounts = []
+        keys: dict[int, float] = {}
         for number, account in sorted(data["accounts"].items(), key=lambda item: int(item[0])):
             plan = self._account_plan(number, account, active)
             entry = (UsageEntry(sentinel=USAGE_API_KEY) if account.get("authMode") == "api_key"
@@ -1201,6 +1203,12 @@ class CodexAccountSwitcher:
                     ),
                 }
             )
+            if sort:
+                keys[int(number)] = reset_sort_key(
+                    relevant_windows(entry.last_good), sort, now
+                )
+        if sort:
+            accounts.sort(key=lambda row: keys[row["number"]])
         return {
             "schemaVersion": SCHEMA_VERSION,
             "provider": "codex",
@@ -1208,8 +1216,8 @@ class CodexAccountSwitcher:
             "accounts": accounts,
         }
 
-    def list_accounts(self, json_output: bool = False) -> dict[str, Any]:
-        payload = self.list_payload()
+    def list_accounts(self, json_output: bool = False, sort: str | None = None) -> dict[str, Any]:
+        payload = self.list_payload(sort)
         accounts = payload["accounts"]
         if json_output:
             print(json.dumps(payload, indent=2))
