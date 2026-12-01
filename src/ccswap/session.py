@@ -670,6 +670,49 @@ def auto_pick_slot(
     return num, emails[num], count, used
 
 
+def pick_mapped_slot(
+    switcher: ClaudeAccountSwitcher, slots: list[str]
+) -> tuple[str, str | None]:
+    """Choose among a directory's mapped accounts, from cached usage only.
+
+    First account in list order that has room (the ``pick_least_busy`` gate
+    that ``run.autoPick`` uses) and is switchable. When every one is over its
+    line, the most headroom (``oauth.account_headroom``, as ``best`` ranks).
+    Unknown usage counts as room. Returns ``(slot, why)``; ``why`` is None when
+    the first mapped account is the pick.
+    """
+    if len(slots) == 1:
+        return slots[0], None
+    switchable = set(switcher.switchable_account_numbers())
+    cands = [s for s in slots if s in switchable]
+    if not cands:  # an explicit mapping to a disabled account still runs
+        return slots[0], None
+    settings = load_settings(switcher.backup_dir)
+    usage = {
+        n: e.decision_value()
+        for n, e in switcher.usage_entries_by_account(fetch=set()).items()
+    }
+    models = effective_model_names(settings)
+    windows = parse_window_selection(settings.windows)
+    gates = gate_thresholds(settings)
+    pick = next(
+        (n for n in cands if pick_least_busy([n], usage, {}, gates, models, windows)),
+        None,
+    )
+    if pick is not None:
+        if pick == slots[0]:
+            return pick, None
+        return pick, f"mapped account {slots[0]} has no room, using account {pick}"
+    known = [
+        (h, n) for n in cands
+        if (h := oauth.account_headroom(usage.get(n), models, windows)) is not None
+    ]
+    pick = max(known, key=lambda t: t[0])[1] if known else cands[0]
+    if pick == slots[0]:
+        return pick, None
+    return pick, f"all mapped accounts are over their limits, using account {pick} (most headroom)"
+
+
 def profile_is_quiescent(session_dir: Path) -> bool:
     """Nothing is running against this profile, AND we could read every record.
 

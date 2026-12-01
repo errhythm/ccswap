@@ -202,3 +202,92 @@ def test_write_interrupted_mid_write_leaves_no_temp(tmp_path: Path, monkeypatch)
     assert not list(store.path.parent.glob("*.tmp"))
     # The previous content survived the interrupted write.
     assert '"seed"' in store.path.read_text(encoding="utf-8")
+
+
+# --- several accounts per path (fallback list) ---
+
+
+def test_set_accounts_and_old_single_entry_both_load(tmp_path: Path):
+    from ccswap.mappings import entry_accounts
+
+    store = MappingStore(tmp_path / "backup")
+    store.set_accounts(tmp_path, [("a@x.com", "o1"), ("b@x.com", ""), ("a@x.com", "o1")])
+    entry = store.get(tmp_path)
+    assert entry_accounts(entry) == [("a@x.com", "o1"), ("b@x.com", "")]
+    assert entry["email"] == "a@x.com"  # first choice mirrored for older readers
+    # A pre-feature file has no "accounts" key and must keep loading.
+    assert entry_accounts({"email": "old@x.com", "organizationUuid": None}) == [("old@x.com", "")]
+
+
+def test_add_appends_without_duplicates(tmp_path: Path):
+    from ccswap.mappings import entry_accounts
+
+    store = MappingStore(tmp_path / "backup")
+    store.set(tmp_path, "a@x.com", "")
+    store.add(tmp_path, "b@x.com", "")
+    store.add(tmp_path, "b@x.com", "")
+    assert entry_accounts(store.get(tmp_path)) == [("a@x.com", ""), ("b@x.com", "")]
+
+
+def test_prune_account_keeps_other_fallbacks(tmp_path: Path):
+    from ccswap.mappings import entry_accounts
+
+    store = MappingStore(tmp_path / "backup")
+    store.set_accounts(tmp_path, [("a@x.com", ""), ("b@x.com", "")])
+    assert store.prune_account("a@x.com", "") == 1
+    assert entry_accounts(store.get(tmp_path)) == [("b@x.com", "")]
+    store.prune_account("b@x.com", "")
+    assert store.get(tmp_path) is None
+
+
+class TestPickMappedSlot:
+    def _sw(self, tmp_path, usage, switchable=("1", "4")):
+        from unittest.mock import MagicMock
+
+        sw = MagicMock()
+        sw.backup_dir = tmp_path
+        sw.switchable_account_numbers.return_value = list(switchable)
+        sw.usage_entries_by_account.return_value = {
+            n: MagicMock(decision_value=lambda u=u: u) for n, u in usage.items()
+        }
+        return sw
+
+    @staticmethod
+    def _u(five):
+        return {"five_hour": {"pct": five, "resets_at": None}}
+
+    def test_first_under_the_line_wins(self, tmp_path):
+        from ccswap.session import pick_mapped_slot
+
+        sw = self._sw(tmp_path, {"4": self._u(10), "1": self._u(5)})
+        assert pick_mapped_slot(sw, ["4", "1"]) == ("4", None)
+
+    def test_falls_back_when_first_is_over(self, tmp_path):
+        from ccswap.session import pick_mapped_slot
+
+        sw = self._sw(tmp_path, {"4": self._u(99), "1": self._u(50)})
+        slot, why = pick_mapped_slot(sw, ["4", "1"])
+        assert slot == "1" and "4" in why
+
+    def test_most_headroom_when_all_over(self, tmp_path):
+        from ccswap.session import pick_mapped_slot
+
+        sw = self._sw(
+            tmp_path,
+            {"4": self._u(100), "1": self._u(95), "2": self._u(97)},
+            switchable=("1", "2", "4"),
+        )
+        slot, why = pick_mapped_slot(sw, ["4", "2", "1"])
+        assert slot == "1" and "most headroom" in why
+
+    def test_unknown_usage_keeps_first(self, tmp_path):
+        from ccswap.session import pick_mapped_slot
+
+        sw = self._sw(tmp_path, {"4": None, "1": None})
+        assert pick_mapped_slot(sw, ["4", "1"]) == ("4", None)
+
+    def test_disabled_first_is_skipped(self, tmp_path):
+        from ccswap.session import pick_mapped_slot
+
+        sw = self._sw(tmp_path, {"1": self._u(5)}, switchable=("1",))
+        assert pick_mapped_slot(sw, ["4", "1"])[0] == "1"

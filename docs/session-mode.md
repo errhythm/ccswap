@@ -38,12 +38,16 @@ Bind a directory to an account, and a bare `ccswap run` there launches that acco
 ```bash
 ccswap map 2 ~/work/client-app   # map a directory to account 2
 ccswap map user@example.com      # map the current directory
+ccswap map 4,1 ~/work/client-app # prefer 4, fall back to 1 (see below)
+ccswap map --add 1 ~/work/client-app   # append a fallback to an existing mapping
 ccswap map                       # list mappings
 ccswap unmap ~/work/client-app   # remove one (defaults to current directory)
 
 cd ~/work/client-app/src
 ccswap run                       # → account 2, session mode
 ```
+
+A mapping can hold several accounts in order. `ccswap run` picks the first one with room: under the autoswitch thresholds for the 5h and weekly windows (the same check `run.autoPick` uses), and not disabled. If all are over, it takes the one with the most headroom, as `switch --strategy best` ranks. Unknown usage counts as room, so with no usage data the first account wins. When the pick isn't the first, `ccswap run` prints which account it chose and why. `ccswap unmap` removes the whole path mapping. Mappings from older versions (one account) keep working. Mapping is Claude-only today; Codex and Antigravity have no per-directory mapping.
 
 Subfolders inherit the nearest mapped ancestor. In an unmapped directory, `ccswap run` just launches plain `claude` with your default login. Mappings are per-machine (not part of `ccswap export`) and are cleaned up when their account is removed.
 

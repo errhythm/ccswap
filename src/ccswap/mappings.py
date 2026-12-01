@@ -36,6 +36,36 @@ def normalize_path(p: str | Path) -> str:
     return os.path.normcase(str(resolved))
 
 
+def entry_accounts(entry: dict) -> list[tuple[str, str]]:
+    """Ordered (email, org) identities of an entry, old or new format.
+
+    Old files hold one ``email``/``organizationUuid`` pair; new ones add an
+    ordered ``accounts`` list (the first-choice pair stays in the top-level
+    fields so an older ccswap still reads the file).
+    """
+    accounts = entry.get("accounts")
+    if isinstance(accounts, list) and accounts:
+        return [
+            (a.get("email", ""), a.get("organizationUuid", "") or "")
+            for a in accounts
+            if isinstance(a, dict)
+        ]
+    return [(entry.get("email", ""), entry.get("organizationUuid", "") or "")]
+
+
+def _entry(accounts: list[tuple[str, str]], added: str | None = None) -> dict:
+    entry = {
+        "email": accounts[0][0],
+        "organizationUuid": accounts[0][1],
+        "added": added or get_timestamp(),
+    }
+    if len(accounts) > 1:
+        entry["accounts"] = [
+            {"email": e, "organizationUuid": o} for e, o in accounts
+        ]
+    return entry
+
+
 class MappingStore:
     """Reads and writes ``<backup_dir>/mappings.json``."""
 
@@ -64,14 +94,20 @@ class MappingStore:
         return self.load().get(normalize_path(path))
 
     def set(self, path: str | Path, email: str, org_uuid: str) -> None:
-        """Upsert a mapping for ``path`` and persist atomically."""
+        """Upsert a single-account mapping for ``path`` and persist atomically."""
+        self.set_accounts(path, [(email, org_uuid or "")])
+
+    def set_accounts(self, path: str | Path, accounts: list[tuple[str, str]]) -> None:
+        """Upsert an ordered fallback list (duplicates dropped, order kept)."""
         mappings = self.load()
-        mappings[normalize_path(path)] = {
-            "email": email,
-            "organizationUuid": org_uuid or "",
-            "added": get_timestamp(),
-        }
+        mappings[normalize_path(path)] = _entry(list(dict.fromkeys(accounts)))
         self._write(mappings)
+
+    def add(self, path: str | Path, email: str, org_uuid: str) -> None:
+        """Append an account to ``path``'s list (creates it; no duplicates)."""
+        existing = self.get(path)
+        current = entry_accounts(existing) if existing else []
+        self.set_accounts(path, current + [(email, org_uuid or "")])
 
     def remove(self, path: str | Path) -> bool:
         """Delete the mapping for ``path``; return whether one was removed."""
@@ -85,17 +121,20 @@ class MappingStore:
         """Drop every mapping pointing at (email, org_uuid). Return count removed."""
         mappings = self.load()
         org = org_uuid or ""
-        doomed = [
-            key
-            for key, entry in mappings.items()
-            if entry.get("email") == email
-            and (entry.get("organizationUuid", "") or "") == org
-        ]
-        for key in doomed:
-            del mappings[key]
-        if doomed:
+        touched = 0
+        for key, entry in list(mappings.items()):
+            accounts = entry_accounts(entry)
+            kept = [a for a in accounts if a != (email, org)]
+            if len(kept) == len(accounts):
+                continue
+            touched += 1
+            if kept:
+                mappings[key] = _entry(kept, entry.get("added"))
+            else:
+                del mappings[key]
+        if touched:
             self._write(mappings)
-        return len(doomed)
+        return touched
 
     def resolve(self, cwd: str | Path) -> tuple[str, dict] | None:
         """Return (key, entry) of the longest mapped ancestor of ``cwd``.
