@@ -15114,3 +15114,83 @@ class TestBackupPreservesNewerSlotLogin:
                 switcher._get_sequence_data(),
             )
         assert (kind, foreign) == ("own-superseded", None)
+
+
+class TestStandbyAccount:
+    """`standby` flag: list display, `switch --strategy`, flag persistence."""
+
+    _h = TestDisableEnableAccount()
+
+    @staticmethod
+    def _usage(pct: float) -> dict:
+        return {"five_hour": {"pct": pct}, "seven_day": {"pct": 0.0}}
+
+    def _three(self, temp_home: Path, standby: str = "3") -> ClaudeAccountSwitcher:
+        s = self._h._setup(temp_home)
+        for num, email in ((1, "a@example.com"), (2, "b@example.com"), (3, "c@example.com")):
+            self._h._seed(s, num, email)
+        self._h._make_live(temp_home, "a@example.com", 1)
+        s.set_account_standby(standby, True)
+        return s
+
+    def _switch(self, s, strategy: str, usage: dict) -> int:
+        with patch.object(s, "_usage_by_account", return_value=usage), \
+             patch.object(s, "list_accounts"):
+            s.switch(strategy=strategy)
+        return s._get_sequence_data()["activeAccountNumber"]
+
+    def test_set_and_unset_are_idempotent_and_stored_on_the_record(self, temp_home):
+        s = self._three(temp_home)
+        assert s._get_sequence_data()["accounts"]["3"]["standby"] is True
+        assert s.set_account_standby("3", True) == ("3", "c@example.com")
+        assert s.standby_accounts() == [("3", "c@example.com")]
+        s.set_account_standby("c@example.com", False)
+        s.set_account_standby("3", False)
+        assert "standby" not in s._get_sequence_data()["accounts"]["3"]
+        with pytest.raises(AccountNotFoundError):
+            s.set_account_standby("99", True)
+
+    def test_list_marks_standby_in_text_and_json(self, temp_home, capsys):
+        s = self._three(temp_home)
+        capsys.readouterr()
+        with patch.object(s, "_read_credentials", return_value=""), \
+             patch.object(s, "_read_account_credentials", return_value=""):
+            s.list_accounts()
+            out = capsys.readouterr().out
+            payload = s.list_accounts(json_output=True)
+        assert "(standby)" in next(ln for ln in out.splitlines() if ln.strip().startswith("3:"))
+        assert out.count("(standby)") == 1
+        assert {r["number"]: r["standby"] for r in payload["accounts"]} == {
+            1: False, 2: False, 3: True,
+        }
+
+    def test_best_prefers_regular_over_a_standby_with_more_headroom(self, temp_home):
+        s = self._three(temp_home)
+        usage = {"1": self._usage(50), "2": self._usage(30), "3": self._usage(0)}
+        assert self._switch(s, "best", usage) == 2
+
+    def test_best_stays_on_a_regular_account_with_room(self, temp_home, capsys):
+        s = self._three(temp_home)
+        usage = {"1": self._usage(50), "2": self._usage(60), "3": self._usage(0)}
+        assert self._switch(s, "best", usage) == 1
+        assert "Already on the account with the most remaining quota" in capsys.readouterr().out
+
+    @pytest.mark.parametrize("strategy", ["best", "consume-first", "next-available"])
+    def test_strategy_lands_on_standby_when_current_and_regulars_are_at_the_limit(
+        self, temp_home, strategy
+    ):
+        s = self._three(temp_home)
+        usage = {"1": self._usage(100), "2": self._usage(100), "3": self._usage(40)}
+        assert self._switch(s, strategy, usage) == 3
+
+    def test_next_available_takes_the_regular_slot_even_when_standby_comes_first(
+        self, temp_home
+    ):
+        s = self._three(temp_home, standby="2")
+        usage = {"1": self._usage(50), "2": self._usage(0), "3": self._usage(90)}
+        assert self._switch(s, "next-available", usage) == 3
+
+    def test_flag_survives_an_in_place_relogin_record(self, temp_home):
+        s = self._three(temp_home)
+        record = s._get_sequence_data()["accounts"]["3"]
+        assert ClaudeAccountSwitcher._carried_settings(record) == {"standby": True}

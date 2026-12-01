@@ -1716,3 +1716,38 @@ def test_switch_away_with_unchanged_login_does_not_block_active_auto_heal(provid
     assert json.loads(provider._credential_path("1").read_text()) == refreshed
     assert read_native()["id_token_email"] == "two@example.com"
     assert not child_files[0].exists()
+
+
+def test_standby_round_trips_through_cli_list_and_json(provider, capsys):
+    two_accounts(provider)
+    spec = providers.get("agy")
+    cli._provider_command(spec, ["standby", "2"])
+    assert "on standby" in capsys.readouterr().out
+    cli._provider_command(spec, ["standby"])
+    assert "two@example.com" in capsys.readouterr().out
+    assert provider.standby_accounts() == [("2", "two@example.com")]
+
+    cli._provider_command(spec, ["list", "--json"])
+    rows = json.loads(capsys.readouterr().out)["accounts"]
+    assert [row["standby"] for row in rows] == [False, True]
+    provider.list_accounts()
+    assert capsys.readouterr().out.count("(standby)") == 1
+
+    cli._provider_command(spec, ["standby", "2", "--unset"])
+    assert "regular account again" in capsys.readouterr().out
+    assert provider.standby_accounts() == []
+    cli._provider_command(spec, ["list", "--json"])
+    assert [row["standby"] for row in json.loads(capsys.readouterr().out)["accounts"]] == [False, False]
+
+
+def test_standby_survives_the_capture_every_switch_performs(provider):
+    two_accounts(provider)
+    provider.set_account_standby("1", True)
+    provider.switch_to("2", json_output=True)  # captures account 1's login again
+    provider.switch_to("1", json_output=True)
+    assert provider.standby_accounts() == [("1", "one@example.com")]
+
+
+def test_standby_unset_requires_an_account():
+    with pytest.raises(SystemExit):
+        cli._provider_command(providers.get("agy"), ["standby", "--unset"])

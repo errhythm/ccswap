@@ -1597,7 +1597,7 @@ class AutoSwitchEngine:
 
         consume_first = settings.strategy == "consume-first"
 
-        def _rank(**kw):
+        def _rank_tier(**kw):
             """Rank with the no-return bar, and WITHOUT it if that empties AND
             the barred account is a different proposition from the one we left.
 
@@ -1685,6 +1685,42 @@ class AutoSwitchEngine:
                 if unbarred[0]:
                     return unbarred
             return ranked
+
+        standby = {num for num, _ in self.switcher.standby_accounts()}
+
+        def _rank(**kw):
+            """Rank regular accounts first, standby ones only behind them.
+
+            Order: regular below its lines, standby below its lines, regular
+            over them, standby over them. A below-the-line consume-first nudge
+            never targets a standby account.
+            """
+            cands = kw["oauth_candidates"]
+            if not standby.intersection(cands):
+                return _rank_tier(**kw)
+            regular = _rank_tier(**{**kw, "oauth_candidates": [n for n in cands if n not in standby]})
+            if trigger == "consume-first":
+                return regular
+            reserve = _rank_tier(**{**kw, "oauth_candidates": [n for n in cands if n in standby]})
+            policy, current = kw["policy"], kw["current"]
+
+            def healthy(group: list[str], ranked: list[str]) -> bool:
+                return bool(ranked) and (
+                    trigger == "active-stale"
+                    or not _every_account_above_threshold(
+                        group, policy, policy.get(current), kw["settings"].threshold
+                    )
+                )
+
+            good_r = healthy([n for n in cands if n not in standby], regular[0])
+            good_s = healthy([n for n in cands if n in standby], reserve[0])
+            ordered = (
+                (regular[0] if good_r else [])
+                + (reserve[0] if good_s else [])
+                + ([] if good_r else regular[0])
+                + ([] if good_s else reserve[0])
+            )
+            return ordered, regular[1] or reserve[1], regular[2]
 
         if trigger == "active-stale":
             # The landing must be measured in this pass, and an idle peer is

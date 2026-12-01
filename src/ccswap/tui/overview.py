@@ -375,6 +375,8 @@ def _head(
         status.append("ACTIVE", style=f"bold {palette.provider(provider)}")
     if acc.disabled:
         status.append(f"{' ' if status else ''}(disabled)", style=palette.muted)
+    if acc.standby:
+        status.append(f"{' ' if status else ''}(standby)", style=palette.muted)
     age = data.format_age(acc.usage.age_s)
     if age:
         status.append(f"{' ' if status else ''}{age}", style=palette.dim)

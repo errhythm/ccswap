@@ -2280,6 +2280,7 @@ class ClaudeAccountSwitcher:
                     usage=entries[n],
                     alias=alias,
                     disabled=self._disabled_from_data(seq_data, n),
+                    standby=self._standby_from_data(seq_data, n),
                     login_expires_at=oauth.login_expires_at_epoch(creds),
                     subscription_plan=plans.get(n),
                 )
@@ -2435,7 +2436,7 @@ class ClaudeAccountSwitcher:
     #: rewrites from the new credential. ``add_account`` and
     #: ``add_account_from_token`` rebuild a ``--slot`` record wholesale and
     #: carry exactly these across; a new per-account setting belongs here.
-    USER_ACCOUNT_SETTINGS: tuple[str, ...] = ("alias", "disabled")
+    USER_ACCOUNT_SETTINGS: tuple[str, ...] = ("alias", "disabled", "standby")
 
     @classmethod
     def _carried_settings(cls, record: dict | None) -> dict:
@@ -2465,6 +2466,51 @@ class ClaudeAccountSwitcher:
             for num in data.get("sequence", [])
             if self._disabled_from_data(data, str(num))
         ]
+
+    @staticmethod
+    def _standby_from_data(data: dict, account_num: str) -> bool:
+        """Whether a slot is a reserve in already-loaded data; total like ``_disabled_from_data``."""
+        accounts = data.get("accounts")
+        record = accounts.get(str(account_num)) if isinstance(accounts, dict) else None
+        return isinstance(record, dict) and bool(record.get("standby"))
+
+    def standby_accounts(self) -> list[tuple[str, str]]:
+        """``(number, email)`` of every standby slot, in sequence order."""
+        data = self._get_sequence_data() or {}
+        return [
+            (str(num), data["accounts"][str(num)].get("email", ""))
+            for num in data.get("sequence", [])
+            if self._standby_from_data(data, str(num))
+        ]
+
+    def set_account_standby(self, identifier: str, standby: bool) -> tuple[str, str]:
+        """Flag an account as a reserve (``standby=True``) or make it regular again.
+
+        A standby account is a landing target for auto-switch and
+        ``switch --strategy`` only when no regular account qualifies. Idempotent.
+        Returns ``(account_num, email)``.
+
+        Raises:
+            ConfigError: no accounts are managed yet, or the email is ambiguous.
+            AccountNotFoundError: identifier doesn't match any account.
+        """
+        if not self.sequence_file.exists():
+            raise ConfigError("No accounts are managed yet")
+        self._refuse_session_shell()
+        account_num, email, _ = self.resolve_account(identifier)
+        data = self._get_sequence_data() or {}
+        record = data.get("accounts", {}).get(account_num)
+        if not record:
+            raise AccountNotFoundError(f"Account-{account_num} does not exist")
+        if bool(record.get("standby")) != standby:
+            if standby:
+                record["standby"] = True
+            else:
+                record.pop("standby", None)
+            data["lastUpdated"] = get_timestamp()
+            self._write_json(self.sequence_file, data)
+            self._logger.info(f"Standby={standby} for account {account_num}: {email}")
+        return account_num, email
 
     def set_account_disabled(self, identifier: str, disabled: bool) -> None:
         """Hold an account out of rotation (``disabled=True``) or return it.
@@ -6461,6 +6507,7 @@ class ClaudeAccountSwitcher:
         current_num: str | None,
         models: tuple[str, ...] = (),
         usage: dict | None = None,
+        standby: bool | None = None,
     ) -> tuple[str | None, str]:
         """Decide the ``best`` strategy target relative to the current account.
 
@@ -6494,6 +6541,7 @@ class ClaudeAccountSwitcher:
             if str(n) != str(current_num)
             and self._account_is_switchable(str(n))
             and not self._disabled_from_data(data, str(n))
+            and (standby is None or self._standby_from_data(data, str(n)) == standby)
         ]
         if not others:
             return None, "none"
@@ -6532,6 +6580,7 @@ class ClaudeAccountSwitcher:
         current_num: str | None,
         models: tuple[str, ...] = (),
         usage: dict | None = None,
+        standby: bool | None = None,
     ) -> tuple[str | None, str]:
         """Decide the ``consume-first`` strategy target.
 
@@ -6555,6 +6604,7 @@ class ClaudeAccountSwitcher:
             if str(n) != str(current_num)
             and self._account_is_switchable(str(n))
             and not self._disabled_from_data(data, str(n))
+            and (standby is None or self._standby_from_data(data, str(n)) == standby)
         ]
         if not others:
             return None, "none"
@@ -6574,13 +6624,46 @@ class ClaudeAccountSwitcher:
             if headroom is not None and headroom > 0 and reset is not None and reset > now:
                 ranked.append((reset, num))
         if not ranked:
-            return self._select_best_switchable(current_num, models, usage)
+            return self._select_best_switchable(current_num, models, usage, standby)
 
         # min() keeps the first minimal element: current, then rotation order.
         _reset, target = min(ranked, key=lambda t: t[0])
         if target == str(current_num):
             return None, "soonest-reset"
         return target, ""
+
+    def _select_with_standby(
+        self,
+        select,
+        current_num: str | None,
+        models: tuple[str, ...],
+        usage: dict,
+    ) -> tuple[str | None, str]:
+        """Run a ``best``/``consume-first`` selector, regular accounts first.
+
+        Standby accounts are tried only when no regular account is a target
+        and the current account is itself standby or at its limit. A regular
+        account with room is never left for a reserve.
+        """
+        data = self._get_sequence_data() or {}
+        if not any(self._standby_from_data(data, str(n)) for n in data.get("sequence", [])):
+            return select(current_num, models, usage)
+        target, note = select(current_num, models, usage, standby=False)
+        if target is not None:
+            return target, note
+        current_headroom = oauth.account_headroom(usage.get(str(current_num)), models)
+        if not (
+            self._standby_from_data(data, str(current_num))
+            or (current_headroom is not None and current_headroom <= 0)
+        ):
+            # "none" would fall through to plain rotation, which ignores the flag.
+            if note == "none":
+                note = "stay" if current_headroom is not None else "current-unavailable"
+            return target, note
+        reserve, reserve_note = select(current_num, models, usage, standby=True)
+        if reserve is not None or note == "none":
+            return reserve, reserve_note
+        return target, note
 
     def _duplicate_account_warnings(
         self, accounts_info: list[tuple[int, str, str, str, bool, str, str]]
@@ -6735,6 +6818,7 @@ class ClaudeAccountSwitcher:
                     last_429_at=entry.last_429_at,
                     alias=alias,
                     disabled=self._disabled_from_data(seq_data, str(num)),
+                    standby=self._standby_from_data(seq_data, str(num)),
                     login_expires_at=oauth.login_expires_at_iso(creds),
                     subscription_plan=(plans or {}).get(str(num)),
                 )
@@ -6817,6 +6901,8 @@ class ClaudeAccountSwitcher:
                 markers += f" {bold_accent('(active)')}"
             if self._disabled_from_data(seq_data, str(num)):
                 markers += f" {muted('(disabled)')}"
+            if self._standby_from_data(seq_data, str(num)):
+                markers += f" {muted('(standby)')}"
             markers += _plan_marker(plans.get(str(num)), self._usage_store.clock())
             print(f"  {num}: {label}{tag}{markers}")
             login_expires_at = oauth.login_expires_at_epoch(creds)
@@ -7262,7 +7348,9 @@ class ClaudeAccountSwitcher:
                 self._select_consume_first_switchable if strategy == "consume-first"
                 else self._select_best_switchable
             )
-            target, note = select(current_num, models, best_usage)
+            target, note = self._select_with_standby(
+                select, current_num, models, best_usage
+            )
             if target is not None:
                 op = self._perform_switch(target, emit_output=not json_output)
                 return (
@@ -7389,8 +7477,20 @@ class ClaudeAccountSwitcher:
 
         next_account: str | None = None
         skipped_exhausted: list[str] = []
-        for offset in range(1, len(sequence)):
+        # next-available lands on a standby slot only when no regular one is
+        # usable: pass 1 walks regular slots, pass 2 the standby ones.
+        tiers = (
+            (False, True)
+            if strategy == "next-available"
+            and any(self._standby_from_data(data, str(n)) for n in sequence)
+            else (None,)
+        )
+        for tier, offset in (
+            (tier, offset) for tier in tiers for offset in range(1, len(sequence))
+        ):
             candidate = str(sequence[(current_index + offset) % len(sequence)])
+            if tier is not None and self._standby_from_data(data, candidate) != tier:
+                continue
             if self._disabled_from_data(data, candidate):
                 if json_output:
                     warnings.append(f"Skipped Account-{candidate} (disabled)")

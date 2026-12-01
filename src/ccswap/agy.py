@@ -260,7 +260,9 @@ class AgyAccountSwitcher:
                 unchanged = False
         if not unchanged:
             self._write(path, credential.document)
-        data["accounts"][number] = {"email": credential.email, "authMethod": _AUTH_METHOD}
+        # A re-capture on every switch must not drop the user's standby flag.
+        standby = {"standby": True} if data["accounts"].get(number, {}).get("standby") else {}
+        data["accounts"][number] = {"email": credential.email, "authMethod": _AUTH_METHOD, **standby}
         self._write(self.sequence_file, data)
         return number
 
@@ -412,6 +414,24 @@ class AgyAccountSwitcher:
                 path.unlink(missing_ok=True)
         print(f"Removed saved Antigravity account {number}")
 
+    def set_account_standby(self, identifier: str, standby: bool) -> tuple[str, str]:
+        """Flag a saved account as a reserve, or make it regular again; idempotent."""
+        with self._lock():
+            data = self._roster()
+            number = self._resolve(identifier, data)
+            record = data["accounts"][number]
+            if bool(record.get("standby")) != standby:
+                if standby:
+                    record["standby"] = True
+                else:
+                    record.pop("standby")
+                self._write(self.sequence_file, data)
+            return number, record["email"]
+
+    def standby_accounts(self) -> list[tuple[str, str]]:
+        accounts = self._roster()["accounts"]
+        return [(n, accounts[n]["email"]) for n in sorted(accounts, key=int) if accounts[n].get("standby")]
+
     def _list(self, data: dict) -> dict:
         login = self._native() if data["accounts"] else None
         active = self._matching(data, login.credential) if login else None
@@ -437,6 +457,7 @@ class AgyAccountSwitcher:
                 "activeAccountNumber": int(snapshot.active_number) if snapshot.active_number else None,
                 "accounts": [{"number": int(account.number), "email": account.email,
                               "authMode": _AUTH_METHOD, "active": account.is_active,
+                              "standby": account.standby,
                               **usage_row_fields(
                                   account.usage.decision_value(),
                                   usage_fetched_at=account.usage.fetched_at,
@@ -455,6 +476,7 @@ class AgyAccountSwitcher:
         else:
             for account in payload["accounts"]:
                 marker = " ● active" if account["active"] else ""
+                marker += " (standby)" if account["standby"] else ""
                 print(f"{account['number']:>2}  {account['email']}  [Antigravity]{marker}")
                 for window in (account["usage"] or account.get("lastGoodUsage") or {}).get("scoped", []):
                     print(f"    {window['name']}: {window['pct']:.0f}% used")
@@ -800,7 +822,8 @@ class AgyAccountSwitcher:
                 entry = self._usage_entry(number, cached, credential, number == active, selected_deadline,
                                           native_login=login if number == active else None)
                 accounts.append(AccountSnapshot(number, account["email"], "Antigravity", "", number == active,
-                                                "oauth", entry.recovery is None, entry))
+                                                "oauth", entry.recovery is None, entry,
+                                                standby=bool(account.get("standby"))))
             return AccountsSnapshot(active, tuple(sorted(accounts, key=lambda account: int(account.number))), time.time())
 
     def usage_status(self, json_output: bool = False) -> dict:

@@ -85,7 +85,7 @@ def test_agy_list_sorts_by_next_reset(monkeypatch):
     def account(number, hours):
         scoped = [{"group": "Gemini Models", "window": "weekly", "pct": 5.0, "resets_at": _at(hours)}]
         return SimpleNamespace(number=number, email=f"{number}@x.com", is_active=False,
-                               usage=UsageEntry(last_good={"scoped": scoped}))
+                               standby=False, usage=UsageEntry(last_good={"scoped": scoped}))
 
     switcher = agy.AgyAccountSwitcher.__new__(agy.AgyAccountSwitcher)
     snapshot = SimpleNamespace(active_number=None, accounts=(account("1", 9), account("2", 2)))

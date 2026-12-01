@@ -269,6 +269,8 @@ class CodexAutoSwitchEngine:
             ):
                 continue
             if trigger == "consume-first":
+                if account.standby:
+                    continue  # a reserve is never a below-the-line nudge target
                 reset = resets[account.number]
                 if (
                     candidate_pct >= self.settings.threshold
@@ -282,6 +284,11 @@ class CodexAutoSwitchEngine:
             qualifying.sort(
                 key=lambda item: resets[item[1]] or float("inf")
             )
+
+        # Regular below its line, standby below, regular over, standby over.
+        qualifying.sort(key=lambda item: (
+            policy[item[1]] >= self.settings.threshold, accounts[item[1]].standby
+        ))
 
         if not qualifying:
             if below_threshold:

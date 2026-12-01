@@ -507,6 +507,7 @@ def account_row(
     last_429_at: float | None = None,
     alias: str = "",
     disabled: bool = False,
+    standby: bool = False,
     login_expires_at: str | None = None,
     subscription_plan: dict | None = None,
 ) -> dict:
@@ -533,6 +534,7 @@ def account_row(
     # existing consumers keying on the base schema are unaffected.
     if disabled:
         row["disabled"] = True
+    row["standby"] = standby
     # Additive field: when the stored login records the expiry of its refresh
     # token (see ``oauth.login_expires_at_iso``), scripts can warn ahead of the
     # ``relogin_required`` that follows; absent when the login carries none.
