@@ -1376,7 +1376,11 @@ class AutoSwitchEngine:
             return TickOutcome.NO_ACTION
 
         home_num = self._home_number(settings)
-        if home_num is not None and home_num != current and home_num not in quarantined:
+        if (
+            home_num is not None and home_num != current and home_num not in quarantined
+            # Returning home is a voluntary move; a standby home waits until no regular account has room.
+            and home_num not in {num for num, _ in self.switcher.standby_accounts()}
+        ):
             returned = self._try_return_home(
                 home_num, current, settings, state, entries, usage, headroom, policy,
             )
@@ -1699,9 +1703,10 @@ class AutoSwitchEngine:
             if not standby.intersection(cands):
                 return _rank_tier(**kw)
             regular = _rank_tier(**{**kw, "oauth_candidates": [n for n in cands if n not in standby]})
-            if trigger == "consume-first":
-                return regular
             reserve = _rank_tier(**{**kw, "oauth_candidates": [n for n in cands if n in standby]})
+            if trigger == "consume-first":
+                # A readable reserve still makes this a healthy hold, not a blind one.
+                return regular[0], regular[1] or reserve[1], regular[2]
             return regular[0] + reserve[0], regular[1] or reserve[1], regular[2]
 
         if trigger == "active-stale":

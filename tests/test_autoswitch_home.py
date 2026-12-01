@@ -63,6 +63,13 @@ def test_no_return_when_home_disabled(temp_home):
     assert h.active_number() == 2
 
 
+def test_no_return_to_a_standby_home_while_the_active_regular_has_room(temp_home):
+    h = _harness(temp_home)
+    h.switcher.set_account_standby("1", True)
+    assert h.tick_with_usage({"1": _usage(10), "2": _usage(30)}) is TickOutcome.NO_ACTION
+    assert h.active_number() == 2
+
+
 def test_unset_setting_never_returns(temp_home):
     h = _harness(temp_home, home_account=None)
     assert h.tick_with_usage({"1": _usage(10), "2": _usage(30)}) is TickOutcome.NO_ACTION

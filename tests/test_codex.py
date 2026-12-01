@@ -81,6 +81,19 @@ def test_add_refreshes_existing_account_in_place(switcher):
     assert json.loads((instance.credentials_dir / "account-1.json").read_text()) == refreshed
 
 
+def test_readd_of_the_same_login_keeps_its_standby_flag(switcher):
+    instance, home = switcher
+    _write_live(home, _auth("one@example.com", "account-one"))
+    instance.add_account(assume_yes=True)
+    instance.set_account_standby("1", True)
+    instance.add_account(assume_yes=True)
+    assert instance.standby_accounts() == [("1", "one@example.com")]
+    # A different login taking the slot does not inherit the flag.
+    _write_live(home, _auth("two@example.com", "account-two"))
+    instance.add_account(slot=1, assume_yes=True)
+    assert instance.standby_accounts() == []
+
+
 def test_switch_saves_the_currently_refreshed_auth_before_activating_target(switcher):
     instance, home = switcher
     _write_live(home, _auth("one@example.com", "account-one"))

@@ -140,7 +140,8 @@ class FakeSwitcher:
         return {
             "sequence": [int(a.number) for a in self._accounts],
             "accounts": {
-                a.number: {"email": a.email, "disabled": a.disabled} for a in self._accounts
+                a.number: {"email": a.email, "disabled": a.disabled, "standby": a.standby}
+                for a in self._accounts
             },
         }
 
@@ -148,6 +149,15 @@ class FakeSwitcher:
         return any(a.number == str(number) and a.switchable for a in self._accounts)
 
     _disabled_from_data = staticmethod(ClaudeAccountSwitcher._disabled_from_data)
+    _standby_from_data = staticmethod(ClaudeAccountSwitcher._standby_from_data)
+    _room_below_line = staticmethod(ClaudeAccountSwitcher._room_below_line)
+    _select_with_standby = ClaudeAccountSwitcher._select_with_standby
+    _select_regular_first = CodexAccountSwitcher._select_regular_first
+    _has_room = CodexAccountSwitcher._has_room
+
+    def _poll_policy_inputs(self) -> tuple[float, tuple[str, ...], tuple[str, ...]]:
+        return 90.0, (), ()
+
     _select_best_switchable = ClaudeAccountSwitcher._select_best_switchable
     _select_consume_first_switchable = ClaudeAccountSwitcher._select_consume_first_switchable
     _strategy_usage = staticmethod(CodexAccountSwitcher._strategy_usage)

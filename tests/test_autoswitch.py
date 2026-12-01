@@ -8888,6 +8888,18 @@ class TestStandbyAccounts:
         assert h.tick_with_usage(usage) is TickOutcome.SWITCHED
         assert h.active_number() == 3
 
+    def test_consume_first_hold_with_only_standby_peers_is_not_a_block(self, temp_home):
+        h = self._harness(temp_home, strategy="consume-first")
+        h.switcher.set_account_standby("2", True)
+        outcome = h.tick_with_usage({
+            "1": _usage7(20, 20, _R_LATER),
+            "2": _usage7(5, 5, _R_SOON),
+            "3": _usage7(5, 5, _R_SOON),
+        })
+        assert outcome is TickOutcome.NO_ACTION
+        assert h.active_number() == 1
+        assert not any(getattr(e, "reason", "") == "no-comparison" for e in h.events)
+
     def test_active_standby_below_its_line_stays_when_a_regular_recovers(self, temp_home):
         h = self._harness(temp_home)
         h.switcher.set_account_standby("1", True)

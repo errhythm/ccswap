@@ -479,6 +479,18 @@ def test_up_next_picks_what_the_switch_strategy_picks(tmp_path, provider, weekly
         assert CodexAccountSwitcher._select_consume_first(fake, accounts[0], accounts[1:])[0] == "3"
 
 
+@pytest.mark.parametrize("provider, weekly_key", [("claude", "seven_day"), ("codex", "weekly")])
+def test_up_next_skips_a_standby_peer_like_the_switch_command(tmp_path, provider, weekly_key):
+    import dataclasses
+
+    accounts = [
+        _acc(1, 50, 50, active=True, weekly_key=weekly_key),
+        _acc(2, 30, 30, weekly_key=weekly_key),
+        dataclasses.replace(_acc(3, 0, 0, weekly_key=weekly_key), standby=True),
+    ]
+    assert _rank(provider, accounts, "best", tmp_path).target == "2"
+
+
 def test_up_next_says_stays_on_when_the_active_account_is_best(tmp_path):
     from ccswap.tui.sidebar import up_next_text
     from ccswap.tui.theme import Palette

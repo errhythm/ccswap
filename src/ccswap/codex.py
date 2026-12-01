@@ -585,6 +585,8 @@ class CodexAccountSwitcher:
                     raise SwitchError("Codex login changed; retry")
                 remove_usage_locked(self.provider_dir, number)
                 self._write_json(self._credential_path(number), live_auth)
+            # Re-adding the same saved login keeps its standby flag, as Claude's add does.
+            standby = {"standby": True} if occupant and number == existing and occupant.get("standby") else {}
             data["accounts"][number] = {
                 "email": email,
                 "accountId": account_id,
@@ -592,6 +594,7 @@ class CodexAccountSwitcher:
                 "planType": plan_type,
                 "added": _timestamp(),
                 "usageGeneration": uuid.uuid4().hex,
+                **standby,
             }
             data["activeAccountNumber"] = int(number)
             self._write_sequence(data)
@@ -1011,21 +1014,25 @@ class CodexAccountSwitcher:
                 "No active managed ChatGPT login to compare; staying put.",
             )
         else:
-            select = selectors[strategy]
-            regular = [a for a in others if not a.standby]
-            selection = select(current, regular)
-            if selection[0] is None and len(regular) < len(others):
-                reserve = select(current, [a for a in others if a.standby])
-                # Same rule as auto: a standby only when no regular account has room.
-                if not any(map(self._has_room, [a for a in (current, *regular) if not a.standby])):
-                    if reserve[0] is not None:
-                        selection = reserve
-                elif reserve[0] is not None:
-                    selection = (
-                        None, "already-best",
-                        "Standby accounts are skipped while a regular account has room; staying put.",
-                    )
+            selection = self._select_regular_first(selectors[strategy], current, others)
         return self._finish_strategy_switch(current, strategy, selection, json_output)
+
+    def _select_regular_first(self, select, current: AccountSnapshot, others: list) -> tuple:
+        """Run a strategy selector over regular accounts first, standby ones only behind them."""
+        regular = [a for a in others if not a.standby]
+        selection = select(current, regular)
+        if selection[0] is None and len(regular) < len(others):
+            reserve = select(current, [a for a in others if a.standby])
+            # Same rule as auto: a standby only when no regular account has room.
+            if not any(map(self._has_room, [a for a in (current, *regular) if not a.standby])):
+                if reserve[0] is not None:
+                    selection = reserve
+            elif reserve[0] is not None:
+                selection = (
+                    None, "already-best",
+                    "Standby accounts are skipped while a regular account has room; staying put.",
+                )
+        return selection
 
     def _has_room(self, account: AccountSnapshot) -> bool:
         """Headroom left and under the auto-switch threshold."""

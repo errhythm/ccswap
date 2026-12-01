@@ -6632,6 +6632,12 @@ class ClaudeAccountSwitcher:
             return None, "soonest-reset"
         return target, ""
 
+    @staticmethod
+    def _room_below_line(num: str, models: tuple[str, ...], usage: dict, threshold: float) -> bool:
+        """Headroom left and under the auto-switch threshold."""
+        headroom = oauth.account_headroom(usage.get(num), models)
+        return headroom is not None and headroom > 0 and 100.0 - headroom < threshold
+
     def _select_with_standby(
         self,
         select,
@@ -6655,8 +6661,7 @@ class ClaudeAccountSwitcher:
         threshold = self._poll_policy_inputs()[0]
 
         def has_room(num: str) -> bool:
-            headroom = oauth.account_headroom(usage.get(num), models)
-            return headroom is not None and headroom > 0 and 100.0 - headroom < threshold
+            return self._room_below_line(num, models, usage, threshold)
 
         reserve, reserve_note = select(current_num, models, usage, standby=True)
         regular_room = any(
@@ -7030,6 +7035,7 @@ class ClaudeAccountSwitcher:
             "organizationUuid": org_uuid,
             "isOrganization": bool(org_uuid),
             "managed": True,
+            "standby": bool(acct.get("standby")),
             "usageStatus": status,
             "usage": usage,
         }
@@ -7501,6 +7507,7 @@ class ClaudeAccountSwitcher:
 
         next_account: str | None = None
         skipped_exhausted: list[str] = []
+        standby_held = False
         # next-available lands on a standby slot only when no regular one is
         # usable: pass 1 walks regular slots, pass 2 the standby ones.
         tiers = (
@@ -7512,6 +7519,14 @@ class ClaudeAccountSwitcher:
         for tier, offset in (
             (tier, offset) for tier in tiers for offset in range(1, len(sequence))
         ):
+            if (
+                tier and offset == 1
+                and not self._standby_from_data(data, str(current_num))
+                and self._room_below_line(str(current_num), models, usage, self._poll_policy_inputs()[0])
+            ):
+                # Same rule as _select_with_standby: the current regular account still has room.
+                standby_held = True
+                break
             candidate = str(sequence[(current_index + offset) % len(sequence)])
             if tier is not None and self._standby_from_data(data, candidate) != tier:
                 continue
@@ -7559,6 +7574,19 @@ class ClaudeAccountSwitcher:
                     continue
             next_account = candidate
             break
+
+        if standby_held:
+            msg = (
+                f"Staying on Account-{current_num}: standby accounts are "
+                f"skipped while a regular account has room."
+            )
+            if json_output:
+                return self._switch_noop(
+                    strategy=strategy_label, reason="already-best",
+                    to_ref=current_ref, warnings=warnings, message=msg,
+                )
+            print(dimmed(msg))
+            return None
 
         # Every rotation target is at its limit. Switching onto an exhausted
         # account would not help, so stay on the current one instead.
