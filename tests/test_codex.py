@@ -1251,6 +1251,16 @@ def test_strategy_takes_standby_once_no_regular_account_is_under_the_threshold(s
     assert instance.switch(strategy="best", json_output=True)["to"]["number"] == 3
 
 
+def test_a_regular_account_under_its_own_weekly_line_keeps_the_reserve_unused(strategy_accounts):
+    # threshold 90 but threshold7d 95: 92% weekly is still under its line.
+    instance = strategy_accounts([92, 95, 10, 96], standby=("3",))
+    from ccswap.settings import set_setting
+
+    set_setting(instance.backup_dir, "autoswitch.threshold7d", "95")
+    assert not instance.switch(strategy="best", json_output=True)["switched"]
+    assert instance.current_account_number() == "1"
+
+
 @pytest.mark.parametrize("strategy", ["best", "next-available", "consume-first"])
 def test_strategy_lands_on_standby_when_current_and_regulars_are_spent(strategy_accounts, strategy):
     instance = strategy_accounts([100, 100, 10, 100], standby=("3",))

@@ -6633,10 +6633,14 @@ class ClaudeAccountSwitcher:
         return target, ""
 
     @staticmethod
-    def _room_below_line(num: str, models: tuple[str, ...], usage: dict, threshold: float) -> bool:
-        """Headroom left and under the auto-switch threshold."""
+    def _room_below_line(num: str, models: tuple[str, ...], usage: dict, gates) -> bool:
+        """Headroom left, and every watched window under its own threshold."""
         headroom = oauth.account_headroom(usage.get(num), models)
-        return headroom is not None and headroom > 0 and 100.0 - headroom < threshold
+        if headroom is None or headroom <= 0:
+            return False
+        windows = oauth.relevant_windows(usage.get(num), models)
+        return all(pct < gates.for_label("7d" if label == "Weekly" else label)
+                   for label, pct, _ in windows)
 
     def _select_with_standby(
         self,
@@ -6658,10 +6662,10 @@ class ClaudeAccountSwitcher:
         target, note = select(current_num, models, usage, standby=False)
         if target is not None:
             return target, note
-        threshold = self._poll_policy_inputs()[0]
+        gates = gate_thresholds(load_settings(self.backup_dir))
 
         def has_room(num: str) -> bool:
-            return self._room_below_line(num, models, usage, threshold)
+            return self._room_below_line(num, models, usage, gates)
 
         reserve, reserve_note = select(current_num, models, usage, standby=True)
         regular_room = any(
@@ -7522,7 +7526,8 @@ class ClaudeAccountSwitcher:
             if (
                 tier and offset == 1
                 and not self._standby_from_data(data, str(current_num))
-                and self._room_below_line(str(current_num), models, usage, self._poll_policy_inputs()[0])
+                and self._room_below_line(
+                    str(current_num), models, usage, gate_thresholds(load_settings(self.backup_dir)))
             ):
                 # Same rule as _select_with_standby: the current regular account still has room.
                 standby_held = True

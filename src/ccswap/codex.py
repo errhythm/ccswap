@@ -48,7 +48,7 @@ from ccswap.oauth import account_headroom, format_reset, relevant_windows
 from ccswap.paths import get_backup_root
 from ccswap.poll_policy import parse_reset_ts, reset_sort_key
 from ccswap.reset_credit_display import reset_credit_display
-from ccswap.settings import load_settings
+from ccswap.settings import gate_thresholds, load_settings
 from ccswap.printer import accent, dimmed, warning
 from ccswap.process_detection import is_codex_running
 from ccswap.usage_store import SERVE_TTL_S, UsageEntry
@@ -1035,10 +1035,14 @@ class CodexAccountSwitcher:
         return selection
 
     def _has_room(self, account: AccountSnapshot) -> bool:
-        """Headroom left and under the auto-switch threshold."""
-        headroom = account_headroom(self._strategy_usage(account))
-        threshold = load_settings(self.backup_dir).threshold
-        return headroom is not None and headroom > 0 and 100.0 - headroom < threshold
+        """Headroom left, and each window under its own threshold (Weekly takes the 7d line)."""
+        usage = self._strategy_usage(account)
+        headroom = account_headroom(usage)
+        if headroom is None or headroom <= 0:
+            return False
+        gates = gate_thresholds(load_settings(self.backup_dir))
+        return all(pct < gates.for_label("7d" if label == "Weekly" else label)
+                   for label, pct, _ in relevant_windows(usage))
 
     def _finish_strategy_switch(
         self,

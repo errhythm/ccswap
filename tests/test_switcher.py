@@ -15177,6 +15177,13 @@ class TestStandbyAccount:
         assert "standby accounts are skipped while a regular account has room" in out
         assert "Already on the account with the most remaining quota" not in out
 
+    def test_a_regular_account_under_its_own_5h_line_keeps_the_reserve_unused(self, temp_home):
+        # threshold 90 but threshold5h 95: 92% on 5h is still under its line.
+        s = self._three(temp_home)
+        set_setting(s.backup_dir, "autoswitch.threshold5h", "95")
+        usage = {"1": self._usage(92), "2": self._usage(96), "3": self._usage(10)}
+        assert self._switch(s, "best", usage) == 1
+
     @pytest.mark.parametrize("strategy", ["best", "consume-first"])
     def test_strategy_takes_standby_once_no_regular_account_is_under_the_threshold(
         self, temp_home, strategy
