@@ -8802,3 +8802,77 @@ class TestNotifyHook:
         assert sent == [("error", "claude")]
         assert h.events[-1].kind == "error"  # the frontend still gets it
         assert h._make_engine(dry_run=True)._notifier is None
+
+
+class TestRefreshAhead:
+    """`autoswitch.refreshAheadMinutes`: the engine refreshes the active
+    login once, ahead of Claude Code's own buffer (upstream claude-swap#510)."""
+
+    _USAGE = {"1": _usage(10), "2": _usage(10), "3": _usage(10)}
+
+    def _engine(self, harness, *, minutes=30.0, dry_run=False):
+        harness.settings = replace(harness.settings, refresh_ahead_minutes=minutes)
+        harness.engine = harness._make_engine(dry_run=dry_run)
+
+    def _tick(self, harness, result):
+        with patch.object(
+            harness.switcher, "refresh_active_ahead", return_value=result
+        ) as ahead:
+            harness.tick_with_usage(self._USAGE)
+        return ahead
+
+    def test_off_by_default_never_calls(self, harness):
+        expires = (harness.clock.now + 600) * 1000
+        ahead = self._tick(harness, ("refreshed", expires))
+        ahead.assert_not_called()
+
+    def test_dry_run_never_calls(self, harness):
+        self._engine(harness, dry_run=True)
+        ahead = self._tick(harness, ("refreshed", 0))
+        ahead.assert_not_called()
+
+    def test_waits_for_the_window_then_refreshes_the_active_slot_once(self, harness):
+        self._engine(harness)
+        expires = (harness.clock.now + 2 * 3600) * 1000
+        ahead = self._tick(harness, ("not-due", expires))
+        ahead.assert_called_once_with("1", "a@example.com", 30 * 60 * 1000)
+        # The loop wakes when the window opens, even past a long interval.
+        assert harness.engine._ahead_wake_at == expires / 1000 - 30 * 60
+
+        harness.clock.advance(3600)
+        self._tick(harness, ("not-due", expires)).assert_not_called()
+
+        harness.clock.advance(1800 + 1)
+        self._tick(harness, ("refreshed", expires)).assert_called_once()
+        harness.clock.advance(60)
+        self._tick(harness, ("refreshed", expires)).assert_not_called()
+
+    def test_a_failure_backs_off_for_the_lead_time(self, harness, caplog):
+        import logging
+
+        self._engine(harness, minutes=20.0)
+        with caplog.at_level(logging.WARNING, logger="ccswap"):
+            self._tick(harness, ("refresh-failed", 0)).assert_called_once()
+        assert "Refresh-ahead for account 1: refresh-failed." in caplog.text
+        for _ in range(19):
+            harness.clock.advance(60)
+            self._tick(harness, ("refresh-failed", 0)).assert_not_called()
+        harness.clock.advance(61)
+        self._tick(harness, ("refresh-failed", 0)).assert_called_once()
+
+    def test_in_buffer_rechecks_in_five_minutes(self, harness):
+        self._engine(harness)
+        self._tick(harness, ("in-buffer", 0)).assert_called_once()
+        assert harness.engine._ahead_wake_at is None
+        harness.clock.advance(240)
+        self._tick(harness, ("in-buffer", 0)).assert_not_called()
+        harness.clock.advance(61)
+        self._tick(harness, ("in-buffer", 0)).assert_called_once()
+
+    def test_an_error_never_breaks_the_tick(self, harness):
+        self._engine(harness)
+        with patch.object(
+            harness.switcher, "refresh_active_ahead", side_effect=RuntimeError("x")
+        ):
+            outcome = harness.tick_with_usage(self._USAGE)
+        assert outcome is TickOutcome.NO_ACTION

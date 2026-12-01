@@ -3956,6 +3956,151 @@ class TestActiveAccountRefresh:
         mock_fetch.assert_not_called()
 
 
+class TestRefreshActiveAhead:
+    """`refresh_active_ahead`: the active login is refreshed once its token is
+    inside the lead window but outside Claude Code's 5-minute buffer, through
+    the same locked path and two-store persist as the expiry refresh."""
+
+    _LEAD_MS = 30 * 60 * 1000
+    _REFRESHED = TestActiveAccountRefresh._REFRESHED
+
+    @staticmethod
+    def _creds(minutes_left: float, rt: str = "rt-orig", at: str = "sk-active") -> str:
+        return json.dumps({
+            "claudeAiOauth": {
+                "accessToken": at,
+                "refreshToken": rt,
+                "expiresAt": int((time.time() + minutes_left * 60) * 1000),
+            }
+        })
+
+    @pytest.fixture(autouse=True)
+    def _no_network(self):
+        with patch("ccswap.oauth.fetch_oauth_profile", return_value=None), \
+             patch("ccswap.oauth.try_fetch_usage_for_account") as usage:
+            self.usage_fetch = usage
+            yield
+
+    def _run(self, sample_sequence_data, live, *, under_lock=None, backup=None,
+             degraded=False, refresh=None):
+        sample_sequence_data["accounts"]["1"]["email"] = "test@example.com"
+        switcher = ClaudeAccountSwitcher()
+        switcher._setup_directories()
+        switcher._write_json(switcher.sequence_file, sample_sequence_data)
+        refresh = refresh or MagicMock(
+            return_value=oauth.RefreshOutcome(self._REFRESHED, None)
+        )
+        with patch.object(
+                 switcher, "_read_active_credentials",
+                 return_value=ActiveCredentials(live, False, degraded),
+             ), \
+             patch.object(switcher, "_read_credentials",
+                          return_value=live if under_lock is None else under_lock), \
+             patch.object(switcher, "_read_account_credentials",
+                          return_value=live if backup is None else backup), \
+             patch.object(switcher, "_write_credentials") as write_live, \
+             patch.object(switcher, "_write_account_credentials") as write_backup, \
+             patch("ccswap.oauth.try_refresh_oauth_credentials", refresh):
+            status = switcher.refresh_active_ahead(
+                "1", "test@example.com", self._LEAD_MS
+            )
+        return status, refresh, write_live, write_backup
+
+    def test_inside_the_window_refreshes_once_and_persists_both_stores(
+        self, temp_home: Path, mock_claude_config: Path, sample_sequence_data: dict
+    ):
+        from ccswap.claude_locks import credentials_lock_dir, oauth_refresh_lock_dir
+
+        held = {}
+
+        def post(credentials, **kw):
+            held["locks"] = (
+                oauth_refresh_lock_dir().is_dir(), credentials_lock_dir().is_dir()
+            )
+            return oauth.RefreshOutcome(self._REFRESHED, None)
+
+        live = self._creds(20)
+        (status, expires_at), refresh, write_live, write_backup = self._run(
+            sample_sequence_data, live, refresh=MagicMock(side_effect=post)
+        )
+
+        assert status == "refreshed"
+        assert expires_at == json.loads(live)["claudeAiOauth"]["expiresAt"]
+        refresh.assert_called_once()
+        assert refresh.call_args.args[0] == live
+        assert held["locks"] == (True, True)
+        write_backup.assert_called_once_with("1", "test@example.com", self._REFRESHED)
+        write_live.assert_called_once_with(self._REFRESHED)
+        # A keepalive, not a usage poll: no usage request rides on it.
+        self.usage_fetch.assert_not_called()
+
+    @pytest.mark.parametrize(
+        "minutes_left, expected", [(60, "not-due"), (3, "in-buffer")]
+    )
+    def test_outside_the_window_does_nothing(
+        self, temp_home: Path, mock_claude_config: Path,
+        sample_sequence_data: dict, minutes_left, expected,
+    ):
+        (status, _), refresh, write_live, write_backup = self._run(
+            sample_sequence_data, self._creds(minutes_left)
+        )
+        assert status == expected
+        refresh.assert_not_called()
+        write_live.assert_not_called()
+        write_backup.assert_not_called()
+
+    def test_a_credential_changed_under_the_lock_is_not_posted(
+        self, temp_home: Path, mock_claude_config: Path, sample_sequence_data: dict
+    ):
+        """Claude Code rotated (or anything rewrote the store) between our
+        read and the lock: same lineage or not, nothing is POSTed or written."""
+        live = self._creds(20)
+        moved = self._creds(20, at="sk-other")
+        (status, _), refresh, write_live, write_backup = self._run(
+            sample_sequence_data, live, under_lock=moved
+        )
+        assert status == USAGE_TOKEN_EXPIRED  # the path's defer sentinel
+        refresh.assert_not_called()
+        write_live.assert_not_called()
+        write_backup.assert_not_called()
+
+    def test_an_unattributable_live_credential_is_left_alone(
+        self, temp_home: Path, mock_claude_config: Path, sample_sequence_data: dict
+    ):
+        """Live lineage differs from the slot backup: the expiry path would
+        restore the backup; an early refresh must not touch a working login."""
+        (status, _), refresh, write_live, write_backup = self._run(
+            sample_sequence_data, self._creds(20),
+            backup=self._creds(400, rt="rt-backup"),
+        )
+        assert status == USAGE_TOKEN_EXPIRED
+        refresh.assert_not_called()
+        write_live.assert_not_called()
+        write_backup.assert_not_called()
+
+    def test_a_degraded_read_is_never_consumed(
+        self, temp_home: Path, mock_claude_config: Path, sample_sequence_data: dict
+    ):
+        (status, _), refresh, write_live, _ = self._run(
+            sample_sequence_data, self._creds(20), degraded=True
+        )
+        assert status != "refreshed"
+        refresh.assert_not_called()
+        write_live.assert_not_called()
+
+    def test_a_transient_failure_reports_without_writing(
+        self, temp_home: Path, mock_claude_config: Path, sample_sequence_data: dict
+    ):
+        (status, _), refresh, write_live, write_backup = self._run(
+            sample_sequence_data, self._creds(20),
+            refresh=MagicMock(return_value=oauth.RefreshOutcome(None, "transient")),
+        )
+        assert status == "refresh-failed"
+        refresh.assert_called_once()
+        write_live.assert_not_called()
+        write_backup.assert_not_called()
+
+
 class TestPerformSwitchPostDisplay:
     """Regression tests for the post-switch display running outside the lock."""
 

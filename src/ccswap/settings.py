@@ -95,6 +95,10 @@ class AutoSwitchSettings:
     model_thresholds: str | None = None
     # Real, quota-consuming Haiku requests; deliberately opt-in.
     warmup_five_hour: bool = False
+    # Refresh the active Claude login this many minutes before its access
+    # token expires, so parallel Claude Code sessions never reach their own
+    # refresh window together. None = off (Claude Code refreshes as before).
+    refresh_ahead_minutes: float | None = None
     # Email of the preferred account. Auto-switch returns to it once it is
     # below every gate by ``hysteresis_pct`` and never proactively leaves it
     # while it is below its gates. None = no preferred account.
@@ -335,6 +339,11 @@ SETTING_SPECS: dict[str, SettingSpec] = {
         SettingSpec(
             "autoswitch", "warmupFiveHour", "warmup_five_hour", "bool",
             help="Start idle Claude 5h windows with a minimal Haiku request (uses quota)",
+        ),
+        SettingSpec(
+            "autoswitch", "refreshAheadMinutes", "refresh_ahead_minutes",
+            "optional_float", 10.0, 240.0,
+            help="Refresh the active Claude login this many minutes before it expires; unset is off",
         ),
         SettingSpec(
             "autoswitch", "cooldownSeconds", "cooldown_seconds", "float", 0.0, 86400.0,
@@ -868,6 +877,8 @@ def _clamped(settings: AutoSwitchSettings) -> AutoSwitchSettings:
                 isinstance(value, bool)
                 or not isinstance(value, (int, float))
                 or (isinstance(value, float) and not math.isfinite(value))
+                # A hand-written 0 means off, not the 10-minute minimum.
+                or (spec.field == "refresh_ahead_minutes" and value <= 0)
             ):
                 kwargs[spec.field] = None
             else:
