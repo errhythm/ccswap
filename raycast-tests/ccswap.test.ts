@@ -150,6 +150,26 @@ test("parseList prefers providers[], lists agy, shows a provider error without f
   assert.deepEqual(out[2].accounts, []);
 });
 
+test("parseList keeps saved accounts that arrive with a provider warning", () => {
+  const out = parseList(
+    JSON.stringify({
+      providers: [
+        {
+          id: "agy",
+          schemaVersion: 1,
+          accounts: [{ number: 1, email: "g@example.com", active: false, usage: null }],
+          error: "Antigravity Keychain and fallback file conflict",
+        },
+      ],
+    }),
+  );
+  assert.equal(out[0].error, "Antigravity Keychain and fallback file conflict");
+  assert.deepEqual(
+    out[0].accounts.map((a) => a.number),
+    [1],
+  );
+});
+
 test("best is offered only when the provider has the strategy", () => {
   const out = parseList(PROVIDERS);
   assert.deepEqual(out.map(canBest), [true, false, true]);
