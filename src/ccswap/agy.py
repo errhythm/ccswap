@@ -516,6 +516,9 @@ class AgyAccountSwitcher:
         original = native_login
         if active and original is None:
             pre = self._native()
+            # Deliberately not ``pre``: pairing the live backend with the passed
+            # credential sends a login that changed before the spawn to the
+            # refresh-conflict path instead of letting the writeback overwrite it.
             original = NativeLogin(pre.backend, credential)
         # Beside the saved accounts, not TMPDIR: macOS purges /var/folders, and a
         # recovery marker can outlive the process that wrote it.

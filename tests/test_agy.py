@@ -1488,6 +1488,59 @@ def test_active_usage_writeback_failure_recovers_without_rollback(provider, monk
         assert json.loads(provider._credential_path("1").read_text()) == refreshed
 
 
+def test_active_writeback_failure_shows_retry_not_relogin(provider, monkeypatch, capsys):
+    """While a failed active writeback waits to self-heal, list, card and menu
+    say it is retrying, and the bare re-login text never leads."""
+    from ccswap import menubar_controller
+    from tests.test_tui import card, mini
+
+    native(auth())
+    provider.add_account()
+    provider.accounts_snapshot(fetch={"1"})  # seed lastGood
+    cache_path = provider.backup_dir / "usage-1.json"
+    provider._write(cache_path, dict(json.loads(cache_path.read_text()), attemptedAt=0))
+    refreshed = auth()
+    refreshed["token"]["refresh_token"] = "synthetic-writeback-retry"
+    real_set = agy.macos_keychain.set_password
+
+    def run(argv, **kwargs):
+        provider._write(Path(kwargs["env"]["HOME"]) / agy._RELATIVE_AUTH, refreshed)
+        monkeypatch.setattr(
+            agy.macos_keychain, "set_password",
+            lambda *a, **kw: (_ for _ in ()).throw(agy.macos_keychain.KeychainTimeout("timeout")),
+        )
+        return SimpleNamespace(returncode=0, stdout=json.dumps(quota()))
+
+    monkeypatch.setattr(agy.spawn, "run", run)
+    account = provider.accounts_snapshot(fetch={"1"}).accounts[0]
+    assert account.usage.recovery.kind == "refresh-persistence"
+    monkeypatch.setattr(agy.spawn, "run", lambda *args, **kwargs: pytest.fail("pending recovery refetched"))
+
+    capsys.readouterr()
+    provider.list_accounts()
+    listed = capsys.readouterr().out
+    assert "ccswap retries it in a few minutes" in listed
+    assert "Recovery required" not in listed
+    assert listed.index("retries it") < listed.index("ccswap agy add")
+    for text in (card(account, 100, provider="agy").plain, mini(account, 0, provider="agy").plain):
+        assert "ccswap retries it in a few minutes" in text
+        assert "Recovery required" not in text
+        assert account.usage.recovery.path in text
+    row = menubar_controller._account_row(account, time.time(), "Antigravity")
+    assert row["note"] == "Saving refreshed login, retrying"
+
+    # After the retry window with Keychain back, the next snapshot clears every message.
+    monkeypatch.setattr(agy.macos_keychain, "set_password", real_set)
+    monkeypatch.setattr(agy.spawn, "run",
+                        lambda *args, **kwargs: SimpleNamespace(returncode=0, stdout=json.dumps(quota())))
+    later = time.time_ns() + 10**12
+    monkeypatch.setattr(agy.time, "time_ns", lambda: later)
+    capsys.readouterr()
+    agy.AgyAccountSwitcher().list_accounts()
+    healed = capsys.readouterr().out
+    assert "retries it" not in healed and "ccswap agy add" not in healed
+
+
 @pytest.mark.parametrize("mode", ["exit", "oauth-prompt"])
 def test_active_usage_auth_failure_preserves_cache_without_recovery(provider, monkeypatch, mode):
     native(auth())
