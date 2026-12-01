@@ -90,6 +90,16 @@ def _encode(document: dict) -> str:
     return json.dumps(document, ensure_ascii=True, sort_keys=True, separators=(",", ":"))
 
 
+def _durable_fields(document: dict) -> dict:
+    """Return credential fields excluding short-lived access token and expiry."""
+    durable = dict(document)
+    token = document.get("token")
+    if isinstance(token, dict):
+        durable["token"] = {key: value for key, value in token.items()
+                            if key not in ("access_token", "expiry")}
+    return durable
+
+
 @dataclass(frozen=True)
 class Credential:
     document: dict
@@ -241,7 +251,15 @@ class AgyAccountSwitcher:
         number = self._matching(data, credential)
         if number is None:
             number = str(max(map(int, data["accounts"]), default=0) + 1)
-        self._write(self._credential_path(number), credential.document)
+        path = self._credential_path(number)
+        unchanged = False
+        if path.exists() and not path.is_symlink():
+            try:
+                unchanged = _json_file(path) == credential.document
+            except AgyError:
+                unchanged = False
+        if not unchanged:
+            self._write(path, credential.document)
         data["accounts"][number] = {"email": credential.email, "authMethod": _AUTH_METHOD}
         self._write(self.sequence_file, data)
         return number
@@ -463,8 +481,32 @@ class AgyAccountSwitcher:
             raise _RecoveryRequired(UsageRecovery("refresh-conflict", str(recovery.absolute())))
         self._write(path, refreshed.document)
 
+    def _sync_active_native_refresh(
+        self, number: str, baseline: Credential, original: NativeLogin, refreshed: Credential
+    ) -> Credential:
+        if refreshed.email != baseline.email:
+            raise AgyError("Antigravity usage returned a different account identity")
+        observed = self._native()
+        if observed.credential == refreshed:
+            return refreshed
+        if observed.credential is None or observed.credential.email != baseline.email:
+            return refreshed
+        if observed.credential != original.credential:
+            if _durable_fields(refreshed.document) == _durable_fields(baseline.document):
+                return observed.credential
+            if _durable_fields(observed.credential.document) != _durable_fields(baseline.document):
+                # Both sides rotated the refresh token; neither copy can be trusted to win.
+                recovery = self.backup_dir / f"refresh-conflict-{number}-{time.time_ns()}.json"
+                self._write(recovery, refreshed.document)
+                raise _RecoveryRequired(UsageRecovery("refresh-conflict", str(recovery.absolute())))
+            # The live login only refreshed its access token, so the child's rotation wins.
+        self._preflight(observed, refreshed)
+        self._activate(observed, refreshed)
+        return refreshed
+
     def _invoke_usage(self, number: str, credential: Credential, active: bool,
-                      timeout: float = _USAGE_TIMEOUT, *, deadline: float | None = None) -> dict:
+                      timeout: float = _USAGE_TIMEOUT, *, deadline: float | None = None,
+                      native_login: NativeLogin | None = None) -> dict:
         if deadline is None:
             deadline = time.monotonic() + timeout
         cached = self._usage_cache(number)
@@ -474,6 +516,13 @@ class AgyAccountSwitcher:
         if binary is None:
             raise AgyError(_CLI_MISSING)
         binary = str(Path(binary).absolute())
+        original = native_login
+        if active and original is None:
+            pre = self._native()
+            # Deliberately not ``pre``: pairing the live backend with the passed
+            # credential sends a login that changed before the spawn to the
+            # refresh-conflict path instead of letting the writeback overwrite it.
+            original = NativeLogin(pre.backend, credential)
         # Beside the saved accounts, not TMPDIR: macOS purges /var/folders, and a
         # recovery marker can outlive the process that wrote it.
         directory = tempfile.TemporaryDirectory(prefix="ccswap-agy-", dir=self.backup_dir, delete=False)
@@ -485,14 +534,7 @@ class AgyAccountSwitcher:
             _private_dir(home)
             self._write(auth_path, credential.document)
             env = {key: os.environ[key] for key in ("PATH", "LANG", "LC_ALL", "SYSTEMROOT", "WINDIR", "TMPDIR") if key in os.environ}
-            if active:
-                env["HOME"] = str(Path.home())
-                for key in _SSH_KEYS:
-                    if os.environ.get(key):
-                        env[key] = os.environ[key]
-            else:
-                env.update(HOME=str(home), SSH_TTY="/dev/ccswap-usage")
-            env["USERPROFILE"] = env["HOME"]
+            env.update(HOME=str(home), USERPROFILE=str(home), SSH_TTY="/dev/ccswap-usage")
             if deadline <= time.monotonic():
                 raise _UsageSkipped
             # The child may rotate its refresh token before returning or crashing.
@@ -519,13 +561,13 @@ class AgyAccountSwitcher:
                 failure = "Antigravity usage command failed or timed out"
             finally:
                 try:
-                    refreshed = (self._native().credential if active else
-                                 Credential.parse(_json_file(auth_path)))
-                    if refreshed is None:
-                        raise AgyError("Antigravity login disappeared during usage refresh")
-                    if active:
-                        self._write(auth_path, refreshed.document)
-                    self._persist_refresh(number, credential, refreshed)
+                    refreshed = Credential.parse(_json_file(auth_path))
+                    to_persist = (
+                        self._sync_active_native_refresh(number, credential, original, refreshed)
+                        if active and original is not None and refreshed.document != credential.document
+                        else refreshed
+                    )
+                    self._persist_refresh(number, credential, to_persist)
                 except _RecoveryRequired as exc:
                     try:
                         self._record_recovery(number, dict(cached), exc.recovery)
@@ -570,7 +612,10 @@ class AgyAccountSwitcher:
                       error="Antigravity usage unavailable")
         self._write(self.backup_dir / f"usage-{number}.json", cached)
 
-    def _reconcile_interrupted(self, number: str, cached: dict, data: dict) -> None:
+    def _reconcile_interrupted(
+        self, number: str, cached: dict, data: dict,
+        login: NativeLogin | None = None, active: str | None = None,
+    ) -> NativeLogin | None:
         """Finish a usage refresh whose process died before its ``finally`` ran.
 
         Callers hold the agy lock, which every fetch holds until it clears its
@@ -582,13 +627,13 @@ class AgyAccountSwitcher:
         """
         recovery = cached["recovery"]
         if recovery is None or recovery["kind"] != "refresh-persistence":
-            return
+            return login
         retained = Path(recovery["path"])
         try:
             copied = retained.stat().st_mtime_ns
             # shortcut: an orphaned agy silent for 90s and then rotating still loses its token; track child pids if that shows up.
             if time.time_ns() - copied < 2 * _USAGE_TIMEOUT * 10**9:
-                return
+                return login
             refreshed = Credential.parse(_json_file(retained))
             saved = self._saved(number, data)
             # An identical saved login has nothing left to restore, which also lets a
@@ -596,22 +641,50 @@ class AgyAccountSwitcher:
             if saved.document != refreshed.document:
                 # A tie keeps the marker: coarse filesystem timestamps can't order the two writes.
                 if self._credential_path(number).stat().st_mtime_ns >= copied:
-                    return
-                self._persist_refresh(number, saved, refreshed)
+                    return login
+                if number == active and login is not None:
+                    if refreshed.email != saved.email:
+                        return login
+                    if login.credential == refreshed:
+                        to_persist = refreshed
+                    elif login.credential == saved:
+                        self._preflight(login, refreshed)
+                        self._activate(login, refreshed)
+                        login = NativeLogin(login.backend, refreshed)
+                        to_persist = refreshed
+                    elif (login.credential is not None
+                          and login.credential.email == saved.email
+                          and _durable_fields(refreshed.document) == _durable_fields(saved.document)):
+                        to_persist = login.credential
+                    elif (login.credential is not None
+                          and login.credential.email == saved.email
+                          and _durable_fields(login.credential.document) == _durable_fields(saved.document)):
+                        # The live login only refreshed its access token; the copy's rotation wins.
+                        self._preflight(login, refreshed)
+                        self._activate(login, refreshed)
+                        login = NativeLogin(login.backend, refreshed)
+                        to_persist = refreshed
+                    else:
+                        return login
+                    self._persist_refresh(number, saved, to_persist)
+                else:
+                    self._persist_refresh(number, saved, refreshed)
         except (AgyError, OSError):
-            return
+            return login
         cleared = dict(cached, recovery=None, error=None, attemptedAt=None)
         try:
             self._write(self.backup_dir / f"usage-{number}.json", cleared)
         except (AgyError, OSError):
-            return  # The credential now matches the copy, so the next pass clears the marker.
+            return login  # The credential now matches the copy, so the next pass clears the marker.
         cached.update(cleared)
         parts = retained.relative_to(self.backup_dir).parts if retained.is_relative_to(self.backup_dir) else ()
         if len(parts) == 4 and parts[0].startswith("ccswap-agy-") and Path(*parts[1:]) == _RELATIVE_AUTH:
             shutil.rmtree(self.backup_dir / parts[0], ignore_errors=True)
+        return login
 
     def _usage_entry(self, number: str, cached: dict, credential: Credential | None,
-                     active: bool, deadline: float | None) -> UsageEntry:
+                     active: bool, deadline: float | None,
+                     native_login: NativeLogin | None = None) -> UsageEntry:
         now = time.time()
         fetched = cached.get("fetchedAt")
         attempted = cached.get("attemptedAt")
@@ -621,7 +694,9 @@ class AgyAccountSwitcher:
                 and (attempted is None or now - attempted >= _POLL_SECONDS)):
             attempted_fetch = True
             try:
-                cached["lastGood"] = self._invoke_usage(number, credential, active, deadline=deadline)
+                cached["lastGood"] = self._invoke_usage(
+                    number, credential, active, deadline=deadline, native_login=native_login
+                )
                 cached["fetchedAt"] = now
                 cached["error"] = None
                 diagnostic = None
@@ -703,7 +778,7 @@ class AgyAccountSwitcher:
             for number in ordered:
                 account, cached = data["accounts"][number], caches[number]
                 credential = None
-                self._reconcile_interrupted(number, cached, data)
+                login = self._reconcile_interrupted(number, cached, data, login=login, active=active)
                 if cached["recovery"] is None:
                     saved = self._saved(number, data)
                     credential = login.credential if number == active and login else saved
@@ -713,7 +788,8 @@ class AgyAccountSwitcher:
                         except _RecoveryRequired as exc:
                             self._record_recovery(number, cached, exc.recovery)
                 selected_deadline = deadline if fetch is None or number in fetch else None
-                entry = self._usage_entry(number, cached, credential, number == active, selected_deadline)
+                entry = self._usage_entry(number, cached, credential, number == active, selected_deadline,
+                                          native_login=login if number == active else None)
                 accounts.append(AccountSnapshot(number, account["email"], "Antigravity", "", number == active,
                                                 "oauth", entry.recovery is None, entry))
             return AccountsSnapshot(active, tuple(sorted(accounts, key=lambda account: int(account.number))), time.time())

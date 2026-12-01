@@ -311,8 +311,20 @@ class UsageRecovery:
 
     @property
     def instruction(self) -> str:
+        if self.kind == "refresh-persistence":
+            # Usually self-heals: the next snapshot after the retry window
+            # writes the retained copy back, so lead with that, not a re-login.
+            return ("Recovery pending. Saving a refreshed login did not finish; ccswap retries it in a few minutes. "
+                    "If this stays, sign in again and run ccswap agy add. "
+                    f"Keep private recovery file: {self.path}")
         return ("Recovery required. Sign in again and run ccswap agy add. "
                 f"Keep private recovery file: {self.path}")
+
+    @property
+    def menu_note(self) -> str:
+        if self.kind == "refresh-persistence":
+            return "Saving refreshed login, retrying"
+        return "Recovery required: run ccswap agy add"
 
 
 @dataclass(frozen=True)

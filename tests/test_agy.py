@@ -313,16 +313,25 @@ def test_active_usage_recaptures_native_refresh(provider, monkeypatch):
     native(auth())
     provider.add_account()
     refreshed = auth()
+    refreshed["token"]["refresh_token"] = "synthetic-active-rotated"
     refreshed["token"]["access_token"] = "synthetic-new-access"
 
     def run(*args, **kwargs):
-        assert kwargs["env"]["HOME"] == str(Path.home())
-        assert "SSH_TTY" not in kwargs["env"]
-        native(refreshed)
+        env = kwargs["env"]
+        assert env["HOME"] != str(Path.home())
+        assert env["USERPROFILE"] == env["HOME"]
+        assert env["SSH_TTY"] == "/dev/ccswap-usage"
+        assert kwargs["stdin"] == subprocess.DEVNULL
+        provider._write(Path(env["HOME"]) / agy._RELATIVE_AUTH, refreshed)
         return SimpleNamespace(returncode=0, stdout=json.dumps(quota()))
 
     monkeypatch.setattr(agy.spawn, "run", run)
     provider.usage_status()
+    assert read_native() == refreshed
+    assert json.loads(provider._credential_path("1").read_text()) == refreshed
+    # A subsequent snapshot must not roll the saved or native login back.
+    provider.accounts_snapshot(fetch=set())
+    assert read_native() == refreshed
     assert json.loads(provider._credential_path("1").read_text()) == refreshed
 
 
@@ -703,10 +712,9 @@ def test_write_denial_after_refresh_keeps_durable_recovery(provider, monkeypatch
         child_file = Path(kwargs["cwd"]) / agy._RELATIVE_AUTH
         child_files.append(child_file)
         assert provider._usage_cache("1")["recovery"]["path"] == str(child_file)
-        if active:
-            native(refreshed)
-        else:
-            write(child_file, refreshed)
+        assert kwargs["env"]["HOME"] == str(kwargs["cwd"])
+        assert kwargs["env"]["SSH_TTY"] == "/dev/ccswap-usage"
+        write(child_file, refreshed)
 
         def deny_backup(path, document):
             # The child's own home sits under the backup dir; deny only ccswap's files.
@@ -733,6 +741,8 @@ def test_write_denial_after_refresh_keeps_durable_recovery(provider, monkeypatch
     healed = agy.AgyAccountSwitcher().accounts_snapshot(fetch={"1"}).accounts[0]
     assert healed.usage.recovery is None and healed.switchable is True
     assert json.loads(provider._credential_path("1").read_text()) == refreshed
+    if active:
+        assert read_native() == refreshed
     assert not child_files[0].exists()
 
 
@@ -1211,7 +1221,7 @@ def test_menu_bar_row_names_the_recovery_step(provider, monkeypatch):
 
 
 def _quota_by_account(provider, remaining):
-    """Usage child answering per identity: the active child reads the native login."""
+    """Usage child answering per identity from its isolated HOME file."""
     def run(argv, **kwargs):
         home = Path(kwargs["env"]["HOME"])
         if home == Path.home():
@@ -1265,3 +1275,444 @@ def test_autoswitch_never_targets_an_account_with_pending_recovery(provider, mon
     assert engine.tick() is TickOutcome.BLOCKED
     assert events[-1].reason == "no-candidates"
     assert read_native()["id_token_email"] == "two@example.com"
+
+
+def test_active_usage_without_rotation_never_writes_native(provider, monkeypatch):
+    native(auth())
+    provider.add_account()
+    writes = []
+    real_set = agy.macos_keychain.set_password
+    monkeypatch.setattr(agy.macos_keychain, "set_password", lambda *a, **kw: (writes.append(a), real_set(*a, **kw)))
+    seen_homes = []
+
+    def run(argv, **kwargs):
+        env = kwargs["env"]
+        assert env["HOME"] != str(Path.home())
+        assert env["USERPROFILE"] == env["HOME"]
+        assert env["SSH_TTY"] == "/dev/ccswap-usage"
+        assert "SSH_CLIENT" not in env and "SSH_CONNECTION" not in env
+        assert kwargs["stdin"] == subprocess.DEVNULL
+        seen_homes.append(Path(env["HOME"]))
+        return SimpleNamespace(returncode=0, stdout=json.dumps(quota()))
+
+    monkeypatch.setattr(agy.spawn, "run", run)
+    account = provider.accounts_snapshot(fetch={"1"}).accounts[0]
+    assert account.usage.last_good is not None
+    assert account.usage.recovery is None
+    assert writes == []
+    assert len(seen_homes) == 1 and not seen_homes[0].exists()
+
+
+def test_active_usage_rotation_on_ssh_file_backend(provider, monkeypatch):
+    monkeypatch.setenv("SSH_TTY", "/dev/pts/0")
+    monkeypatch.setenv("SSH_CLIENT", "10.0.0.1 54321 22")
+    monkeypatch.setenv("SSH_CONNECTION", "10.0.0.1 54321 10.0.0.2 22")
+    native_file = Path.home() / agy._RELATIVE_AUTH
+    provider._write(native_file, auth())
+    provider.add_account()
+    refreshed = auth()
+    refreshed["token"]["refresh_token"] = "synthetic-ssh-rotated"
+
+    def run(argv, **kwargs):
+        env = kwargs["env"]
+        assert env["HOME"] != str(Path.home())
+        assert env["SSH_TTY"] == "/dev/ccswap-usage"
+        assert "SSH_CLIENT" not in env and "SSH_CONNECTION" not in env
+        provider._write(Path(env["HOME"]) / agy._RELATIVE_AUTH, refreshed)
+        return SimpleNamespace(returncode=0, stdout=json.dumps(quota()))
+
+    monkeypatch.setattr(agy.spawn, "run", run)
+    account = provider.accounts_snapshot(fetch={"1"}).accounts[0]
+    assert account.usage.recovery is None
+    assert json.loads(native_file.read_text()) == refreshed
+    assert json.loads(provider._credential_path("1").read_text()) == refreshed
+
+
+@pytest.mark.parametrize("external", ["switch", "logout"])
+def test_active_usage_rotation_with_external_switch_or_logout(provider, monkeypatch, external):
+    two_accounts(provider)
+    native(auth())  # account 1 active
+    refreshed = auth()
+    refreshed["token"]["refresh_token"] = "synthetic-rotated-during-switch"
+
+    def run(argv, **kwargs):
+        provider._write(Path(kwargs["env"]["HOME"]) / agy._RELATIVE_AUTH, refreshed)
+        if external == "switch":
+            native(auth("two@example.com"))
+        else:
+            agy.macos_keychain.delete_password(agy._SERVICE, agy._ACCOUNT)
+        return SimpleNamespace(returncode=0, stdout=json.dumps(quota()))
+
+    monkeypatch.setattr(agy.spawn, "run", run)
+    account = provider.accounts_snapshot(fetch={"1"}).accounts[0]
+    assert account.usage.recovery is None and account.switchable is True
+    assert json.loads(provider._credential_path("1").read_text()) == refreshed
+    if external == "switch":
+        assert read_native()["id_token_email"] == "two@example.com"
+    else:
+        assert agy.macos_keychain.get_password(agy._SERVICE, agy._ACCOUNT) is None
+
+
+def test_active_usage_rotation_with_external_same_account_conflict(provider, monkeypatch):
+    native(auth())
+    provider.add_account()
+    external = auth()
+    external["token"]["refresh_token"] = "synthetic-external-rotated"
+    refreshed = auth()
+    refreshed["token"]["refresh_token"] = "synthetic-poll-rotated"
+
+    def run(argv, **kwargs):
+        native(external)
+        provider._write(Path(kwargs["env"]["HOME"]) / agy._RELATIVE_AUTH, refreshed)
+        return SimpleNamespace(returncode=0, stdout=json.dumps(quota()))
+
+    monkeypatch.setattr(agy.spawn, "run", run)
+    account = provider.accounts_snapshot(fetch={"1"}).accounts[0]
+    assert account.switchable is False
+    assert account.usage.recovery is not None
+    assert account.usage.recovery.kind == "refresh-conflict"
+    assert read_native() == external
+    assert json.loads(provider._credential_path("1").read_text()) == auth()
+    assert json.loads(Path(account.usage.recovery.path).read_text()) == refreshed
+
+
+def test_active_usage_concurrent_access_token_refresh_adopts_native(provider, monkeypatch):
+    native(auth())
+    provider.add_account()
+    external = auth()
+    external["token"]["access_token"] = "synthetic-live-access"
+    external["token"]["expiry"] = "2026-12-01T01:00:00Z"
+    poll_access = auth()
+    poll_access["token"]["access_token"] = "synthetic-poll-access"
+    poll_access["token"]["expiry"] = "2026-12-01T01:01:00Z"
+
+    def run(argv, **kwargs):
+        native(external)
+        provider._write(Path(kwargs["env"]["HOME"]) / agy._RELATIVE_AUTH, poll_access)
+        return SimpleNamespace(returncode=0, stdout=json.dumps(quota()))
+
+    monkeypatch.setattr(agy.spawn, "run", run)
+    account = provider.accounts_snapshot(fetch={"1"}).accounts[0]
+    assert account.usage.recovery is None and account.switchable is True
+    assert read_native() == external
+    assert json.loads(provider._credential_path("1").read_text()) == external
+
+
+def test_active_usage_rotation_wins_over_live_access_token_refresh(provider, monkeypatch):
+    native(auth())
+    provider.add_account()
+    live_access = auth()
+    live_access["token"]["access_token"] = "synthetic-live-access"
+    live_access["token"]["expiry"] = "2026-12-01T01:00:00Z"
+    rotated = auth()
+    rotated["token"]["refresh_token"] = "synthetic-poll-rotated"
+
+    def run(argv, **kwargs):
+        native(live_access)
+        provider._write(Path(kwargs["env"]["HOME"]) / agy._RELATIVE_AUTH, rotated)
+        return SimpleNamespace(returncode=0, stdout=json.dumps(quota()))
+
+    monkeypatch.setattr(agy.spawn, "run", run)
+    account = provider.accounts_snapshot(fetch={"1"}).accounts[0]
+    assert account.usage.recovery is None and account.switchable is True
+    assert read_native() == rotated
+    assert json.loads(provider._credential_path("1").read_text()) == rotated
+    assert not list(provider.backup_dir.glob("refresh-conflict-1-*.json"))
+
+
+def test_active_usage_rotation_persists_even_on_nonzero_exit(provider, monkeypatch):
+    native(auth())
+    provider.add_account()
+    refreshed = auth()
+    refreshed["token"]["refresh_token"] = "synthetic-rotated-before-fail"
+
+    def run(argv, **kwargs):
+        provider._write(Path(kwargs["env"]["HOME"]) / agy._RELATIVE_AUTH, refreshed)
+        return SimpleNamespace(returncode=1, stdout="", stderr="transient failure")
+
+    monkeypatch.setattr(agy.spawn, "run", run)
+    account = provider.accounts_snapshot(fetch={"1"}).accounts[0]
+    assert account.usage.recovery is None
+    assert account.usage.last_error == "Antigravity usage command failed"
+    assert read_native() == refreshed
+    assert json.loads(provider._credential_path("1").read_text()) == refreshed
+
+
+def test_active_usage_identity_mismatch_never_touches_native(provider, monkeypatch):
+    native(auth())
+    provider.add_account()
+    wrong = auth("two@example.com")
+
+    def run(argv, **kwargs):
+        provider._write(Path(kwargs["env"]["HOME"]) / agy._RELATIVE_AUTH, wrong)
+        return SimpleNamespace(returncode=0, stdout=json.dumps(quota()))
+
+    monkeypatch.setattr(agy.spawn, "run", run)
+    account = provider.accounts_snapshot(fetch={"1"}).accounts[0]
+    assert account.usage.recovery is not None
+    assert account.usage.recovery.kind == "refresh-persistence"
+    assert read_native() == auth()
+    assert json.loads(provider._credential_path("1").read_text()) == auth()
+
+
+@pytest.mark.parametrize("reason", ["timeout", "oversized"])
+def test_active_usage_writeback_failure_recovers_without_rollback(provider, monkeypatch, reason):
+    native(auth())
+    provider.add_account()
+    refreshed = auth()
+    refreshed["token"]["refresh_token"] = (
+        "x" * 2500 if reason == "oversized" else "synthetic-writeback-timeout"
+    )
+    real_set = agy.macos_keychain.set_password
+    child_files = []
+
+    def run(argv, **kwargs):
+        child_file = Path(kwargs["env"]["HOME"]) / agy._RELATIVE_AUTH
+        child_files.append(child_file)
+        provider._write(child_file, refreshed)
+        if reason == "timeout":
+            monkeypatch.setattr(
+                agy.macos_keychain,
+                "set_password",
+                lambda *a, **kw: (_ for _ in ()).throw(agy.macos_keychain.KeychainTimeout("timeout")),
+            )
+        return SimpleNamespace(returncode=0, stdout=json.dumps(quota()))
+
+    monkeypatch.setattr(agy.spawn, "run", run)
+    account = provider.accounts_snapshot(fetch={"1"}).accounts[0]
+    assert account.switchable is False
+    assert account.usage.recovery is not None
+    assert account.usage.recovery.kind == "refresh-persistence"
+    assert Path(account.usage.recovery.path) == child_files[0]
+    assert read_native() == auth()
+    assert json.loads(provider._credential_path("1").read_text()) == auth()
+    assert json.loads(child_files[0].read_text()) == refreshed
+
+    # Before 90s elapses, another snapshot must neither clobber nor discard the retained token.
+    early = provider.accounts_snapshot(fetch=set()).accounts[0]
+    assert early.usage.recovery is not None
+    assert json.loads(child_files[0].read_text()) == refreshed
+
+    if reason == "timeout":
+        # Once Keychain recovers and the 90s orphan window passes, both stores heal without rollback.
+        monkeypatch.setattr(agy.macos_keychain, "set_password", real_set)
+        later = time.time_ns() + 10**12
+        monkeypatch.setattr(agy.time, "time_ns", lambda: later)
+        healed = agy.AgyAccountSwitcher().accounts_snapshot(fetch=set()).accounts[0]
+        assert healed.usage.recovery is None and healed.switchable is True
+        assert read_native() == refreshed
+        assert json.loads(provider._credential_path("1").read_text()) == refreshed
+        assert not child_files[0].exists()
+        # A subsequent snapshot still keeps the healed credentials.
+        again = agy.AgyAccountSwitcher().accounts_snapshot(fetch=set()).accounts[0]
+        assert again.usage.recovery is None
+        assert read_native() == refreshed
+        assert json.loads(provider._credential_path("1").read_text()) == refreshed
+
+
+def test_active_writeback_failure_shows_retry_not_relogin(provider, monkeypatch, capsys):
+    """While a failed active writeback waits to self-heal, list, card and menu
+    say it is retrying, and the bare re-login text never leads."""
+    from ccswap import menubar_controller
+    from tests.test_tui import card, mini
+
+    native(auth())
+    provider.add_account()
+    provider.accounts_snapshot(fetch={"1"})  # seed lastGood
+    cache_path = provider.backup_dir / "usage-1.json"
+    provider._write(cache_path, dict(json.loads(cache_path.read_text()), attemptedAt=0))
+    refreshed = auth()
+    refreshed["token"]["refresh_token"] = "synthetic-writeback-retry"
+    real_set = agy.macos_keychain.set_password
+
+    def run(argv, **kwargs):
+        provider._write(Path(kwargs["env"]["HOME"]) / agy._RELATIVE_AUTH, refreshed)
+        monkeypatch.setattr(
+            agy.macos_keychain, "set_password",
+            lambda *a, **kw: (_ for _ in ()).throw(agy.macos_keychain.KeychainTimeout("timeout")),
+        )
+        return SimpleNamespace(returncode=0, stdout=json.dumps(quota()))
+
+    monkeypatch.setattr(agy.spawn, "run", run)
+    account = provider.accounts_snapshot(fetch={"1"}).accounts[0]
+    assert account.usage.recovery.kind == "refresh-persistence"
+    monkeypatch.setattr(agy.spawn, "run", lambda *args, **kwargs: pytest.fail("pending recovery refetched"))
+
+    capsys.readouterr()
+    provider.list_accounts()
+    listed = capsys.readouterr().out
+    assert "ccswap retries it in a few minutes" in listed
+    assert "Recovery required" not in listed
+    assert listed.index("retries it") < listed.index("ccswap agy add")
+    for text in (card(account, 100, provider="agy").plain, mini(account, 0, provider="agy").plain):
+        assert "ccswap retries it in a few minutes" in text
+        assert "Recovery required" not in text
+        assert account.usage.recovery.path in text
+    row = menubar_controller._account_row(account, time.time(), "Antigravity")
+    assert row["note"] == "Saving refreshed login, retrying"
+
+    # After the retry window with Keychain back, the next snapshot clears every message.
+    monkeypatch.setattr(agy.macos_keychain, "set_password", real_set)
+    monkeypatch.setattr(agy.spawn, "run",
+                        lambda *args, **kwargs: SimpleNamespace(returncode=0, stdout=json.dumps(quota())))
+    later = time.time_ns() + 10**12
+    monkeypatch.setattr(agy.time, "time_ns", lambda: later)
+    capsys.readouterr()
+    agy.AgyAccountSwitcher().list_accounts()
+    healed = capsys.readouterr().out
+    assert "retries it" not in healed and "ccswap agy add" not in healed
+
+
+@pytest.mark.parametrize("mode", ["exit", "oauth-prompt"])
+def test_active_usage_auth_failure_preserves_cache_without_recovery(provider, monkeypatch, mode):
+    native(auth())
+    provider.add_account()
+    provider.accounts_snapshot(fetch={"1"})  # seed lastGood
+    cache_path = provider.backup_dir / "usage-1.json"
+    provider._write(cache_path, dict(json.loads(cache_path.read_text()), attemptedAt=0))
+    seen_homes = []
+
+    def run(argv, **kwargs):
+        seen_homes.append(Path(kwargs["env"]["HOME"]))
+        if mode == "exit":
+            return SimpleNamespace(returncode=1, stdout="", stderr="Open https://accounts.google.com/secret")
+        return SimpleNamespace(returncode=0, stdout="Open the following URL in your local browser", stderr="")
+
+    monkeypatch.setattr(agy.spawn, "run", run)
+    account = provider.accounts_snapshot(fetch={"1"}).accounts[0]
+    assert account.usage.recovery is None
+    assert account.usage.last_good is not None
+    assert account.usage.last_error in agy._USAGE_ERRORS
+    assert "accounts.google.com" not in (account.usage.last_error or "")
+    assert len(seen_homes) == 1 and not seen_homes[0].exists()
+
+
+def test_direct_invoke_usage_active_resolves_pre_spawn_native(provider, monkeypatch):
+    two_accounts(provider)  # account 2 is active in Keychain
+    refreshed = auth()
+    refreshed["token"]["refresh_token"] = "synthetic-direct-rotated"
+
+    def run(argv, **kwargs):
+        provider._write(Path(kwargs["env"]["HOME"]) / agy._RELATIVE_AUTH, refreshed)
+        return SimpleNamespace(returncode=0, stdout=json.dumps(quota()))
+
+    monkeypatch.setattr(agy.spawn, "run", run)
+    result = provider._invoke_usage("1", agy.Credential.parse(auth()), True)
+    assert "scoped" in result
+    assert json.loads(provider._credential_path("1").read_text()) == refreshed
+    # Account 2 in Keychain was never overwritten by a stale active=True direct call for account 1.
+    assert read_native()["id_token_email"] == "two@example.com"
+
+
+def test_reconcile_interrupted_active_external_fork_and_retry(provider, monkeypatch):
+    native(auth())
+    provider.add_account()
+    rotated = auth()
+    rotated["token"]["refresh_token"] = "synthetic-interrupted-rotated"
+    home = interrupted_fetch(provider, rotated)
+
+    # 1. External durable same-account fork: refuse to auto-heal.
+    external = auth()
+    external["token"]["refresh_token"] = "synthetic-external-fork"
+    native(external)
+    blocked(provider, monkeypatch)
+    assert read_native() == external
+    assert json.loads(provider._credential_path("1").read_text()) == auth()
+    assert home.exists()
+
+    # 2. Native still at pre-rotation baseline, but Keychain write fails during heal: keep marker for retry.
+    native(auth())
+    real_set = agy.macos_keychain.set_password
+    monkeypatch.setattr(
+        agy.macos_keychain,
+        "set_password",
+        lambda *a, **kw: (_ for _ in ()).throw(agy.macos_keychain.KeychainTimeout("timeout")),
+    )
+    blocked(provider, monkeypatch)
+    assert read_native() == auth()
+    assert json.loads(provider._credential_path("1").read_text()) == auth()
+    assert home.exists()
+
+    # 3. Once Keychain recovers, heal both native and saved without same-pass rollback.
+    monkeypatch.setattr(agy.macos_keychain, "set_password", real_set)
+    healed = agy.AgyAccountSwitcher().accounts_snapshot(fetch=set()).accounts[0]
+    assert healed.usage.recovery is None and healed.switchable is True
+    assert read_native() == rotated
+    assert json.loads(provider._credential_path("1").read_text()) == rotated
+    assert not home.exists()
+
+
+def test_reconcile_interrupted_active_ephemeral_access_adopts_native(provider, monkeypatch):
+    native(auth())
+    provider.add_account()
+    interrupted_access = auth()
+    interrupted_access["token"]["access_token"] = "synthetic-interrupted-access"
+    interrupted_access["token"]["expiry"] = "2026-12-01T01:00:00Z"
+    home = interrupted_fetch(provider, interrupted_access)
+
+    live_access = auth()
+    live_access["token"]["access_token"] = "synthetic-live-access"
+    live_access["token"]["expiry"] = "2026-12-01T02:00:00Z"
+    native(live_access)
+
+    healed = agy.AgyAccountSwitcher().accounts_snapshot(fetch=set()).accounts[0]
+    assert healed.usage.recovery is None and healed.switchable is True
+    assert read_native() == live_access
+    assert json.loads(provider._credential_path("1").read_text()) == live_access
+    assert not home.exists()
+
+
+def test_reconcile_interrupted_active_rotation_wins_over_live_access_refresh(provider, monkeypatch):
+    native(auth())
+    provider.add_account()
+    rotated = auth()
+    rotated["token"]["refresh_token"] = "synthetic-interrupted-rotated"
+    home = interrupted_fetch(provider, rotated)
+
+    live_access = auth()
+    live_access["token"]["access_token"] = "synthetic-live-access"
+    live_access["token"]["expiry"] = "2026-12-01T02:00:00Z"
+    native(live_access)
+
+    healed = agy.AgyAccountSwitcher().accounts_snapshot(fetch=set()).accounts[0]
+    assert healed.usage.recovery is None and healed.switchable is True
+    assert read_native() == rotated
+    assert json.loads(provider._credential_path("1").read_text()) == rotated
+    assert not home.exists()
+
+
+def test_switch_away_with_unchanged_login_does_not_block_active_auto_heal(provider, monkeypatch):
+    two_accounts(provider)
+    native(auth())  # account 1 active
+    refreshed = auth()
+    refreshed["token"]["refresh_token"] = "synthetic-rotated-before-switch"
+    real_set = agy.macos_keychain.set_password
+    child_files = []
+
+    def run(argv, **kwargs):
+        child_file = Path(kwargs["env"]["HOME"]) / agy._RELATIVE_AUTH
+        child_files.append(child_file)
+        provider._write(child_file, refreshed)
+        monkeypatch.setattr(
+            agy.macos_keychain,
+            "set_password",
+            lambda *a, **kw: (_ for _ in ()).throw(agy.macos_keychain.KeychainTimeout("timeout")),
+        )
+        return SimpleNamespace(returncode=0, stdout=json.dumps(quota()))
+
+    monkeypatch.setattr(agy.spawn, "run", run)
+    first = provider.accounts_snapshot(fetch={"1"}).accounts[0]
+    assert first.usage.recovery is not None
+    # Keychain recovers and autoswitch moves from account 1 (unchanged native) to account 2.
+    monkeypatch.setattr(agy.macos_keychain, "set_password", real_set)
+    provider.switch_to("2", json_output=True)
+    assert read_native()["id_token_email"] == "two@example.com"
+
+    # After 90s, account 1 (now inactive) auto-heals its saved copy without touching active account 2.
+    later = time.time_ns() + 10**12
+    monkeypatch.setattr(agy.time, "time_ns", lambda: later)
+    healed = agy.AgyAccountSwitcher().accounts_snapshot(fetch=set()).accounts[0]
+    assert healed.usage.recovery is None and healed.switchable is True
+    assert json.loads(provider._credential_path("1").read_text()) == refreshed
+    assert read_native()["id_token_email"] == "two@example.com"
+    assert not child_files[0].exists()
