@@ -285,10 +285,9 @@ class CodexAutoSwitchEngine:
                 key=lambda item: resets[item[1]] or float("inf")
             )
 
-        # Regular below its line, standby below, regular over, standby over.
-        qualifying.sort(key=lambda item: (
-            policy[item[1]] >= self.settings.threshold, accounts[item[1]].standby
-        ))
+        # Any regular account with room outranks every standby one; stable, so
+        # without standby accounts the order above is untouched.
+        qualifying.sort(key=lambda item: accounts[item[1]].standby)
 
         if not qualifying:
             if below_threshold:

@@ -48,6 +48,7 @@ from ccswap.oauth import account_headroom, format_reset, relevant_windows
 from ccswap.paths import get_backup_root
 from ccswap.poll_policy import parse_reset_ts, reset_sort_key
 from ccswap.reset_credit_display import reset_credit_display
+from ccswap.settings import load_settings
 from ccswap.printer import accent, dimmed, warning
 from ccswap.process_detection import is_codex_running
 from ccswap.usage_store import SERVE_TTL_S, UsageEntry
@@ -1013,18 +1014,24 @@ class CodexAccountSwitcher:
             select = selectors[strategy]
             regular = [a for a in others if not a.standby]
             selection = select(current, regular)
-            current_headroom = account_headroom(self._strategy_usage(current))
-            # Reserves only when no regular account is a target and the
-            # current one is itself standby or at its limit.
-            if (
-                selection[0] is None
-                and len(regular) < len(others)
-                and (current.standby or (current_headroom is not None and current_headroom <= 0))
-            ):
+            if selection[0] is None and len(regular) < len(others):
                 reserve = select(current, [a for a in others if a.standby])
-                if reserve[0] is not None:
-                    selection = reserve
+                # Same rule as auto: a standby only when no regular account has room.
+                if not any(map(self._has_room, [a for a in (current, *regular) if not a.standby])):
+                    if reserve[0] is not None:
+                        selection = reserve
+                elif reserve[0] is not None:
+                    selection = (
+                        None, "already-best",
+                        "Standby accounts are skipped while a regular account has room; staying put.",
+                    )
         return self._finish_strategy_switch(current, strategy, selection, json_output)
+
+    def _has_room(self, account: AccountSnapshot) -> bool:
+        """Headroom left and under the auto-switch threshold."""
+        headroom = account_headroom(self._strategy_usage(account))
+        threshold = load_settings(self.backup_dir).threshold
+        return headroom is not None and headroom > 0 and 100.0 - headroom < threshold
 
     def _finish_strategy_switch(
         self,

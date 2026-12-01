@@ -1226,8 +1226,16 @@ def test_strategy_best_prefers_regular_over_standby_with_more_headroom(strategy_
 
 def test_strategy_stays_on_a_regular_account_with_room_instead_of_a_reserve(strategy_accounts):
     instance = strategy_accounts([50, 60, 0, 70], standby=("3",))
-    assert not instance.switch(strategy="best", json_output=True)["switched"]
+    result = instance.switch(strategy="best", json_output=True)
+    assert not result["switched"]
+    assert "standby accounts are skipped" in result["message"].lower()
     assert instance.current_account_number() == "1"
+
+
+def test_strategy_takes_standby_once_no_regular_account_is_under_the_threshold(strategy_accounts):
+    # Default threshold 90: every regular account has room left but is over it.
+    instance = strategy_accounts([92, 95, 10, 96], standby=("3",))
+    assert instance.switch(strategy="best", json_output=True)["to"]["number"] == 3
 
 
 @pytest.mark.parametrize("strategy", ["best", "next-available", "consume-first"])

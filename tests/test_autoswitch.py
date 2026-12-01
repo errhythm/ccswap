@@ -8850,6 +8850,29 @@ class TestStandbyAccounts:
         assert outcome is TickOutcome.SWITCHED
         assert h.active_number() == 3
 
+    def test_regular_account_with_room_beats_standby_at_the_limit_escape(self, temp_home):
+        h = self._harness(temp_home)
+        outcome = h.tick_with_usage({"1": _usage(100), "2": _usage(96), "3": _usage(30)})
+        assert outcome is TickOutcome.SWITCHED
+        assert h.active_number() == 2
+
+    # (active, 2, 3) as (5h pct, weekly reset), and main's pick per strategy.
+    _NO_STANDBY_CASES = {
+        "at-limit": (((100, _R_LATEST), (96, _R_SOON), (30, _R_LATER)), {"best": 3, "consume-first": 2}),
+        "proactive": (((96, _R_LATEST), (60, _R_LATER), (20, _R_LATEST)), {"best": 3, "consume-first": 2}),
+        "below-line": (((50, _R_LATEST), (40, _R_SOON), (10, _R_LATER)), {"best": 1, "consume-first": 2}),
+    }
+
+    @pytest.mark.parametrize("strategy", ["best", "consume-first"])
+    @pytest.mark.parametrize("case", sorted(_NO_STANDBY_CASES))
+    def test_no_standby_flags_pick_exactly_what_main_picks(self, temp_home, case, strategy):
+        h = self._harness(temp_home, strategy=strategy)
+        h.switcher.set_account_standby("3", False)
+        h.engine = h._make_engine()
+        rows, picks = self._NO_STANDBY_CASES[case]
+        h.tick_with_usage({str(n): _usage7(pct, 20, reset) for n, (pct, reset) in enumerate(rows, 1)})
+        assert h.active_number() == picks[strategy]
+
     def test_below_line_consume_first_never_nudges_onto_standby(self, temp_home):
         usage = {
             "1": _usage7(20, 20, _R_LATER),

@@ -6641,28 +6641,40 @@ class ClaudeAccountSwitcher:
     ) -> tuple[str | None, str]:
         """Run a ``best``/``consume-first`` selector, regular accounts first.
 
-        Standby accounts are tried only when no regular account is a target
-        and the current account is itself standby or at its limit. A regular
-        account with room is never left for a reserve.
+        Same rule as auto-switch: a standby account is a target only when no
+        regular account has room under the threshold. ``"standby-skipped"``
+        means a standby would have been picked but a regular one has room.
         """
         data = self._get_sequence_data() or {}
-        if not any(self._standby_from_data(data, str(n)) for n in data.get("sequence", [])):
+        sequence = [str(n) for n in data.get("sequence", [])]
+        if not any(self._standby_from_data(data, n) for n in sequence):
             return select(current_num, models, usage)
         target, note = select(current_num, models, usage, standby=False)
         if target is not None:
             return target, note
-        current_headroom = oauth.account_headroom(usage.get(str(current_num)), models)
-        if not (
-            self._standby_from_data(data, str(current_num))
-            or (current_headroom is not None and current_headroom <= 0)
-        ):
-            # "none" would fall through to plain rotation, which ignores the flag.
-            if note == "none":
-                note = "stay" if current_headroom is not None else "current-unavailable"
-            return target, note
+        threshold = self._poll_policy_inputs()[0]
+
+        def has_room(num: str) -> bool:
+            headroom = oauth.account_headroom(usage.get(num), models)
+            return headroom is not None and headroom > 0 and 100.0 - headroom < threshold
+
         reserve, reserve_note = select(current_num, models, usage, standby=True)
-        if reserve is not None or note == "none":
-            return reserve, reserve_note
+        regular_room = any(
+            has_room(n) for n in sequence
+            if not self._standby_from_data(data, n)
+            and not self._disabled_from_data(data, n)
+            and (n == str(current_num) or self._account_is_switchable(n))
+        )
+        if not regular_room:
+            if reserve is not None or note == "none":
+                return reserve, reserve_note
+            return target, note
+        if reserve is not None:
+            return None, "standby-skipped"
+        if note == "none":
+            # "none" would fall through to plain rotation, which ignores the flag.
+            current_headroom = oauth.account_headroom(usage.get(str(current_num)), models)
+            note = "stay" if current_headroom is not None else "current-unavailable"
         return target, note
 
     def _duplicate_account_warnings(
@@ -7416,6 +7428,18 @@ class ClaudeAccountSwitcher:
                     f"{accent('Already on the account with the most remaining quota')} "
                     f"(Account-{current_num})."
                 )
+                return None
+            if note == "standby-skipped":
+                msg = (
+                    f"Staying on Account-{current_num}: standby accounts are "
+                    f"skipped while a regular account has room."
+                )
+                if json_output:
+                    return self._switch_noop(
+                        strategy=strategy_label, reason="already-best",
+                        to_ref=current_ref, warnings=warnings, message=msg,
+                    )
+                print(dimmed(msg))
                 return None
             if note == "soonest-reset":
                 msg = (

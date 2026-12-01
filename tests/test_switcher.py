@@ -15173,7 +15173,18 @@ class TestStandbyAccount:
         s = self._three(temp_home)
         usage = {"1": self._usage(50), "2": self._usage(60), "3": self._usage(0)}
         assert self._switch(s, "best", usage) == 1
-        assert "Already on the account with the most remaining quota" in capsys.readouterr().out
+        out = capsys.readouterr().out
+        assert "standby accounts are skipped while a regular account has room" in out
+        assert "Already on the account with the most remaining quota" not in out
+
+    @pytest.mark.parametrize("strategy", ["best", "consume-first"])
+    def test_strategy_takes_standby_once_no_regular_account_is_under_the_threshold(
+        self, temp_home, strategy
+    ):
+        # Default threshold 90: both regular accounts have room left but are over it.
+        s = self._three(temp_home)
+        usage = {"1": self._usage(92), "2": self._usage(95), "3": self._usage(10)}
+        assert self._switch(s, strategy, usage) == 3
 
     @pytest.mark.parametrize("strategy", ["best", "consume-first", "next-available"])
     def test_strategy_lands_on_standby_when_current_and_regulars_are_at_the_limit(
