@@ -14,6 +14,7 @@ import hashlib
 import http.client
 import json
 import math
+import time
 import urllib.error
 import urllib.request
 from collections.abc import Callable
@@ -40,7 +41,7 @@ MAX_USAGE_AGE_S = 120.0
 EXPIRY_MARGIN_S = 60.0
 # Codex reports an idle window with a reset one full window ahead of the
 # reading; allow this much drift between the server's clock and ours.
-IDLE_SLACK_S = 5 * 60
+IDLE_SLACK_S = 2 * 60
 STATE_FILENAME = "codex-warmup.json"
 MODEL = "gpt-6-luna"
 
@@ -86,10 +87,11 @@ def responses_url(base_url: str) -> str:
 def build_payload() -> dict:
     return {
         "model": MODEL,
-        "instructions": "Reply OK.",
+        # Same text as Lampese's warm-up, the payload known to work on this route.
+        "instructions": "You are Codex.",
         "input": [{
             "type": "message", "role": "user",
-            "content": [{"type": "input_text", "text": "OK"}],
+            "content": [{"type": "input_text", "text": "Thanks"}],
         }],
         "tools": [],
         "tool_choice": "auto",
@@ -122,11 +124,16 @@ def _send(auth: dict, base_url: str) -> int | None:
         responses_url(base_url), data=json.dumps(build_payload()).encode("utf-8"),
         headers=headers, method="POST",
     )
+    # The socket timeout bounds each wait; this bounds a stream that keeps sending.
+    deadline = time.monotonic() + TIMEOUT_S
     try:
         with urllib.request.urlopen(request, timeout=TIMEOUT_S) as response:
-            response.read()  # let the turn finish; the body is never logged
+            # Let the turn finish; the body is never logged.
+            while response.read(65536) and time.monotonic() < deadline:
+                pass
             return response.status
     except urllib.error.HTTPError as exc:
+        exc.close()
         return exc.code
     except (http.client.HTTPException, urllib.error.URLError, OSError):
         return None
@@ -170,11 +177,19 @@ class CodexWarmupEngine:
         path = switcher.provider_dir / STATE_FILENAME
         with FileLock(switcher.lock_file):
             effective = switcher._effective_account_auth(account.number, allow_refresh=False)
+            # A session may have started on the slot, or `codex add` replaced
+            # it, after the snapshot; only warm the state the snapshot approved.
+            if (effective.get("custody") not in ("none", "quiescent")
+                    or switcher.is_account_disabled(account.number)):
+                return False
             auth = effective["auth"]
             try:
                 # Rejects API-key and other non-ChatGPT logins.
                 identity, _ = extract_identity(auth)
             except SessionError:
+                return False
+            if (identity["email"] != account.email.strip().casefold()
+                    or identity["workspaceId"] != account.org_uuid):
                 return False
             key = _identity_key(identity)
             now = self.clock()
@@ -191,9 +206,11 @@ class CodexWarmupEngine:
         status = _send(auth, effective["base_url"])
         if status is not None and 200 <= status < 300:
             self.report(f"Account-{account.number}: warmup request completed")
-        elif status in (401, 403):
+        elif status == 401:
             # A rejected token spent nothing. Release the claim and let usage
             # polling refresh it; refreshing here could race Codex's rotation.
+            # A 403 keeps the guard: a challenge or a plan without Codex access
+            # would otherwise retry every 10 minutes forever.
             self._retry_after[key] = self.clock() + RETRY_S
             with FileLock(switcher.lock_file):
                 claims = _read_claims(path)

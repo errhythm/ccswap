@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import base64
+import dataclasses
 import json
 import urllib.error
 from datetime import datetime, timezone
@@ -79,6 +80,12 @@ def _account(
         # The reading was taken after the previous window reset.
         (_account(five={"pct": 30.0, "resets_at": _iso(FETCHED - 60)}), True),
         (_account(five={"pct": 0.0}), True),
+        # Within the clock-drift slack of a fresh window.
+        (_account(five={"pct": 0.0, "resets_at": _iso(FETCHED + 5 * HOUR - 90)}), True),
+        (_account(five={"pct": 0.0, "resets_at": _iso(FETCHED + 5 * HOUR + 90)}), True),
+        # A window that began 3+ minutes ago can round down to 0%.
+        (_account(five={"pct": 0.0, "resets_at": _iso(FETCHED + 5 * HOUR - 180)}), False),
+        (_account(five={"pct": 0.0, "resets_at": _iso(FETCHED + 5 * HOUR + 180)}), False),
         (_account(five=None), False),
         (_account(weekly={"pct": 100.0}), False),
         (_account(weekly=None), False),
@@ -101,6 +108,11 @@ class FakeSwitcher:
         self.accounts = tuple(accounts)
         self.auth = auth if auth is not None else _auth()
         self.base_url = base_url
+        self.custody = "none"
+        self.disabled = False
+
+    def is_account_disabled(self, identifier):
+        return self.disabled
 
     def accounts_snapshot(self, fetch=None):
         assert fetch == set()
@@ -108,12 +120,13 @@ class FakeSwitcher:
 
     def _effective_account_auth(self, number, *, allow_refresh):
         assert allow_refresh is False
-        return {"auth": self.auth, "base_url": self.base_url}
+        return {"auth": self.auth, "base_url": self.base_url, "custody": self.custody}
 
 
 class FakeResponse:
-    def __init__(self, status=200):
+    def __init__(self, status=200, chunks=None):
         self.status = status
+        self.chunks = iter(chunks if chunks is not None else [b"data: secret-body\n\n"])
 
     def __enter__(self):
         return self
@@ -121,8 +134,8 @@ class FakeResponse:
     def __exit__(self, *exc):
         return False
 
-    def read(self):
-        return b"data: secret-body\n\n"
+    def read(self, size=-1):
+        return next(self.chunks, b"")
 
 
 @pytest.fixture
@@ -171,6 +184,8 @@ def test_sends_one_request_with_expected_shape(tmp_path, http):
     body = json.loads(request.data)
     assert body["store"] is False and body["stream"] is True
     assert body["model"] == codex_warmup.MODEL
+    assert body["instructions"] == "You are Codex."
+    assert body["input"][0]["content"][0]["text"] == "Thanks"
     assert events == ["Account-1: warmup request completed"]
     assert not any("secret-body" in e for e in events)
 
@@ -214,10 +229,9 @@ def test_corrupt_guard_blocks_send(tmp_path, http):
     assert events == ["Account-1: warmup skipped or failed"]
 
 
-@pytest.mark.parametrize("status", [401, 403])
-def test_rejected_token_backs_off_without_refresh(tmp_path, http, status):
+def test_rejected_token_backs_off_without_refresh(tmp_path, http):
     calls, outcome = http
-    outcome["status"] = status
+    outcome["status"] = 401
     switcher = FakeSwitcher(tmp_path, [_account()])
     events = []
     clock = [NOW]
@@ -238,6 +252,56 @@ def test_rejected_token_backs_off_without_refresh(tmp_path, http, status):
         five={"pct": 0.0, "resets_at": _iso(later + 5 * HOUR)}, fetched_at=later),)
     engine.tick()
     assert len(calls) == 2
+
+
+def test_forbidden_keeps_five_hour_guard(tmp_path, http):
+    calls, outcome = http
+    outcome["status"] = 403
+    switcher = FakeSwitcher(tmp_path, [_account()])
+    events = []
+    clock = [NOW]
+    engine = CodexWarmupEngine(switcher, lambda: clock[0], events.append)
+    engine.tick()
+    assert "guard retained" in events[-1]
+    guard = json.loads((switcher.provider_dir / codex_warmup.STATE_FILENAME).read_text())
+    assert len(guard) == 1
+    clock[0] = NOW + codex_warmup.RETRY_S + 1
+    later = clock[0] - 5
+    switcher.accounts = (_account(
+        five={"pct": 0.0, "resets_at": _iso(later + 5 * HOUR)}, fetched_at=later),)
+    _engine(switcher, events).tick()
+    engine.tick()
+    assert len(calls) == 1
+
+
+@pytest.mark.parametrize("change", [
+    {"custody": "live"},
+    {"custody": "unknown"},
+    {"disabled": True},
+    {"email": "other@example.com"},
+    {"org_uuid": "workspace-2"},
+])
+def test_state_changed_before_lock_skips(tmp_path, http, change):
+    calls, _ = http
+    account = _account()
+    # The snapshot said eligible; the slot changed before the lock was taken.
+    if "email" in change or "org_uuid" in change:
+        account = dataclasses.replace(account, **change)
+    switcher = FakeSwitcher(tmp_path, [account])
+    switcher.custody = change.get("custody", "none")
+    switcher.disabled = change.get("disabled", False)
+    events = []
+    _engine(switcher, events).tick()
+    assert calls == [] and events == []
+    assert not (switcher.provider_dir / codex_warmup.STATE_FILENAME).exists()
+
+
+def test_quiescent_custody_still_warms(tmp_path, http):
+    calls, _ = http
+    switcher = FakeSwitcher(tmp_path, [_account()])
+    switcher.custody = "quiescent"
+    _engine(switcher, []).tick()
+    assert len(calls) == 1
 
 
 @pytest.mark.parametrize("exp", [NOW - 1, NOW + 30, None])
@@ -267,6 +331,30 @@ def test_dry_run_sends_nothing(tmp_path, http):
     assert calls == []
     assert events == ["Account-1: would warm five-hour window"]
     assert not (switcher.provider_dir / codex_warmup.STATE_FILENAME).exists()
+
+
+def test_endless_stream_stops_at_deadline(monkeypatch):
+    clock = iter(range(0, 10_000, 10))
+    monkeypatch.setattr(codex_warmup.time, "monotonic", lambda: next(clock))
+    endless = FakeResponse(chunks=iter(lambda: b"data: x\n\n", None))
+    monkeypatch.setattr(codex_warmup.urllib.request, "urlopen", lambda *a, **k: endless)
+    assert codex_warmup._send(_auth(), "https://chatgpt.com/backend-api") == 200
+    assert next(clock) <= codex_warmup.TIMEOUT_S + 20
+
+
+def test_http_error_response_is_closed(monkeypatch):
+    errors = []
+
+    def urlopen(request, timeout):
+        exc = urllib.error.HTTPError(request.full_url, 500, "err", {}, None)
+        errors.append(exc)
+        raise exc
+
+    monkeypatch.setattr(codex_warmup.urllib.request, "urlopen", urlopen)
+    closed = []
+    monkeypatch.setattr(urllib.error.HTTPError, "close", lambda self: closed.append(self), raising=False)
+    assert codex_warmup._send(_auth(), "https://chatgpt.com/backend-api") == 500
+    assert closed == errors
 
 
 def test_network_failure_keeps_guard(tmp_path, http):

@@ -85,11 +85,15 @@ started).
 Warming never refreshes a Codex token, because Codex rotates refresh tokens
 and a second refresh could lock the account out. An access token that has
 expired, or expires within a minute, is skipped until normal usage polling
-refreshes it. A 401 or 403 answer backs that account off for ten minutes.
+refreshes it. A 401 answer backs that account off for ten minutes. Under the
+store lock, ccswap checks again that no session holds the slot, that it is not
+disabled, and that its login still matches the account's email and workspace.
 The guard is `codex/codex-warmup.json` in the ccswap data directory, keyed by
 a hash of the ChatGPT workspace, user and email, and written before the
 request. Timeouts and other failures keep it for five hours plus the
-one-minute timeout; only a 401 or 403, which spends nothing, releases it.
+one-minute timeout, and so does a 403 (often a challenge page or a plan
+without Codex). Only a 401, which spends nothing, releases it. A response
+stream is read for at most one minute in total.
 A corrupt guard file stops warming rather than allowing a send. Response
 bodies are never logged.
 
