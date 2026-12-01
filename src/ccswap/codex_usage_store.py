@@ -204,10 +204,12 @@ def write_usage(
         # Quota collection remains usable on read-only disks or a busy cache.
         return
     if recorded is not None:
-        usage_history.record(
-            switcher.provider_dir, "codex", number, usage_history.stable_id(account.get("accountId")),
-            *recorded,
-        )
+        usage_history.record(switcher.provider_dir, "codex", number, history_id(account), *recorded)
+
+
+def history_id(account: dict[str, Any]) -> str:
+    """Usage-history id: seats in one workspace share accountId, so the login is in it too."""
+    return usage_history.hashed_id(f"{account.get('email') or ''}\n{account.get('accountId') or ''}")
 
 
 def remove_usage_locked(provider_dir: Path, number: str) -> None:

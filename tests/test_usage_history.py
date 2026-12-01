@@ -153,7 +153,11 @@ def test_codex_store_records(switcher, monkeypatch):  # noqa: F811
     entry = codex_usage_store.UsageEntry(last_good=usage, fetched_at=NOW)
     codex_usage_store.write_usage(instance, "1", account, entry, NOW)
     (row,) = _rows(instance.provider_dir / "history")
-    assert row["provider"] == "codex" and row["id"] == "synthetic-account-id"
+    assert row["provider"] == "codex" and len(row["id"]) == 16
+    assert row["id"] == codex_usage_store.history_id(account)
+    # A second seat in the same workspace gets its own id.
+    seat = {**account, "email": "two@example.com"}
+    assert codex_usage_store.history_id(seat) != row["id"]
     assert row["windows"]["7d"]["pct"] == 42.0
     assert "example.com" not in json.dumps(row)
 
