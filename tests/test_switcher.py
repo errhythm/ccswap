@@ -10023,6 +10023,30 @@ class TestSharedOAuthCredentialPreservation:
             "mcpOAuthClientConfig": {"server": {"clientId": "current"}},
         }
 
+    @pytest.mark.parametrize(
+        "target_grant",
+        [pytest.param(None, id="slot-has-none"),
+         pytest.param({"refreshToken": "older"}, id="slot-has-older")],
+    )
+    def test_live_design_grant_survives_a_switch(self, temp_home, target_grant):
+        switcher = ClaudeAccountSwitcher()
+        target = {"claudeAiOauth": {"accessToken": "target"}}
+        if target_grant is not None:
+            target["designOauth"] = target_grant
+        live = {
+            "claudeAiOauth": {"accessToken": "live"},
+            "designOauth": {"refreshToken": "current"},
+        }
+
+        composed = json.loads(switcher._prepare_credentials_for_activation(
+            json.dumps(target), json.dumps(live)
+        ))
+
+        assert composed == {
+            "claudeAiOauth": {"accessToken": "target"},
+            "designOauth": {"refreshToken": "current"},
+        }
+
     @staticmethod
     def _cred(token, pointer=None):
         data = {"claudeAiOauth": {"accessToken": token}}

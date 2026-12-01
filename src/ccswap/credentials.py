@@ -270,6 +270,9 @@ SHARED_CREDENTIAL_KEYS = frozenset({
     "mcpXaaIdp",
     "mcpXaaIdpConfig",
     "pluginSecrets",
+    # /design-login's grant. Claude Code refreshes it whichever account is
+    # active, so a slot's copy is missing or an older generation (#450 upstream).
+    "designOauth",
     "keychainOverflow",
 })
 
