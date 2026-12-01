@@ -47,8 +47,20 @@ def test_row_on_change_and_heartbeat_only(tmp_path):
     assert rows[1]["prev"] == NOW + 60
     assert rows[0] == {
         "t": NOW, "provider": "claude", "account": 1, "id": "id-1", "prev": None,
-        "windows": {"5h": USAGE["five_hour"], "7d": USAGE["seven_day"]},
+        "windows": {"5h": {"pct": 10.0, "resets_at": "2027-01-15T15:00:00+00:00"},
+                    "7d": {"pct": 40.0, "resets_at": "2027-01-20T00:00:00+00:00"}},
     }
+
+
+def test_reset_jitter_is_not_a_change_and_keeps_one_cycle(tmp_path):
+    # The usage endpoint returns resets_at with sub-second jitter (see switcher.py, #161).
+    for i, pct in enumerate((10.0, 10.0, 10.0, 16.0, 22.0)):
+        jittered = {"seven_day": {"pct": pct, "resets_at": f"2027-01-20T00:00:00.{i}3{i}93Z"}}
+        _record(tmp_path, jittered, now=NOW + i * 3600, prev=None)
+    rows = _rows(tmp_path / "history")
+    assert [r["windows"]["7d"]["pct"] for r in rows] == [10.0, 16.0, 22.0]
+    (p,) = usage_history.project(rows, NOW + 4 * 3600)
+    assert p["ratePctPerDay"] == pytest.approx(12 / (4 / 24))
 
 
 def test_each_account_has_its_own_last_row(tmp_path):
@@ -107,15 +119,17 @@ def test_rows_hold_no_email(tmp_path):
 
 
 def test_claude_store_records_on_record_and_adopt(tmp_path):
-    clock = iter(range(int(NOW), int(NOW) + 1000))
-    store = UsageStore(tmp_path / "cache", clock=lambda: float(next(clock)), history_root=tmp_path)
+    now = [NOW]
+    store = UsageStore(tmp_path / "cache", clock=lambda: now[0], history_root=tmp_path)
     ident = {"1": ("a@example.com", "org-1")}
     store.record({"1": FetchRecord(usage=USAGE)}, ident)
     store.record({"1": FetchRecord(error="http-429")}, ident)  # failures leave no row
     other = {**USAGE, "seven_day": {**USAGE["seven_day"], "pct": 55.0}}
-    store.adopt({"1": (other, 0.0)}, ident)
+    now[0] = NOW + 3600
+    store.adopt({"1": (other, 100.0)}, ident)  # a reading already 100 s old
     rows = _rows(tmp_path / "history")
     assert [r["windows"]["7d"]["pct"] for r in rows] == [40.0, 55.0]
+    assert rows[1]["t"] == NOW + 3600 - 100  # dated when it was fetched, not when adopted
     assert rows[1]["prev"] == rows[0]["t"]
     assert "example.com" not in json.dumps(rows)
 
@@ -192,6 +206,7 @@ def test_history_command_json_and_text(tmp_path, monkeypatch, capsys):
     cli._history_command(["--json", "--days", "3"])
     payload = json.loads(capsys.readouterr().out)
     assert len(payload["rows"]) == 3
+    assert all("id" not in r for r in payload["rows"] + payload["projections"])
     (p,) = payload["projections"]
     assert p["ratePctPerDay"] == pytest.approx(20.0) and p["hitsBeforeReset"] is True
     assert "points" not in p

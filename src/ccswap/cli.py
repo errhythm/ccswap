@@ -533,8 +533,11 @@ def _history_command(argv: list[str]) -> None:
     rows = usage_history.read_rows(paths.get_backup_root(), args.provider, now - args.days * 86400)
     projections = usage_history.project(rows, now)
     if args.json:
+        # Ids are hashes an email can be checked against; keep them out of pasteable output.
         for item in projections:
             del item["points"]
+            item.pop("id", None)
+        rows = [{k: v for k, v in row.items() if k != "id"} for row in rows]
         print(json.dumps({"schemaVersion": 1, "days": args.days, "rows": rows,
                           "projections": projections}, indent=2))
     else:

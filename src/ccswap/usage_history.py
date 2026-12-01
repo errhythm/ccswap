@@ -46,6 +46,14 @@ def stable_id(value: object) -> str:
     return hashed_id(text) if not text or "@" in text else text
 
 
+def _minute(resets_at: object) -> object:
+    """``resets_at`` rounded to the minute: the endpoint jitters it by fractions of a second."""
+    ts = _resets_at_ts(resets_at) if isinstance(resets_at, str) else None
+    if ts is None:
+        return resets_at
+    return datetime.fromtimestamp(round(ts / 60) * 60, timezone.utc).isoformat()
+
+
 def _windows(provider: str, usage: dict) -> dict[str, dict]:
     """Label -> ``{"pct", "resets_at"}`` for the 5h and weekly windows only."""
     found: dict[str, dict] = {}
@@ -53,7 +61,7 @@ def _windows(provider: str, usage: dict) -> dict[str, dict]:
     def add(label: str, window: object) -> None:
         pct = window.get("pct") if isinstance(window, dict) else None
         if isinstance(pct, (int, float)) and not isinstance(pct, bool):
-            found[label] = {"pct": pct, "resets_at": window.get("resets_at")}
+            found[label] = {"pct": pct, "resets_at": _minute(window.get("resets_at"))}
 
     if provider == "agy":
         for window in usage.get("scoped") or []:

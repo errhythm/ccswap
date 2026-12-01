@@ -995,15 +995,15 @@ class UsageStore:
         self._history_root = history_root
 
     def _record_history(
-        self, fresh: list[tuple[str, Identity, dict, float | None]], now: float
+        self, fresh: list[tuple[str, Identity, dict, float | None, float]]
     ) -> None:
         """Append history rows for readings just stored; call after the lock is released."""
         if self._history_root is None:
             return
-        for num, identity, usage, previous in fresh:
+        for num, identity, usage, previous, at in fresh:
             usage_history.record(
                 self._history_root, "claude", num,
-                usage_history.hashed_id("\n".join(identity)), usage, now, previous,
+                usage_history.hashed_id("\n".join(identity)), usage, at, previous,
             )
 
     # -- raw I/O ------------------------------------------------------------
@@ -1252,7 +1252,7 @@ class UsageStore:
             return set()
         now = self.clock()
         accepted: set[str] = set()
-        fresh: list[tuple[str, Identity, dict, float | None]] = []
+        fresh: list[tuple[str, Identity, dict, float | None, float]] = []
 
         def apply(num: str, row: dict) -> None:
             accepted.add(num)
@@ -1267,7 +1267,7 @@ class UsageStore:
             if rec.error is None:
                 if isinstance(rec.usage, dict):
                     fresh.append((num, identities[num], rec.usage,
-                                  _num_or_none(row.get("fetchedAt"))))
+                                  _num_or_none(row.get("fetchedAt")), now))
                 row["lastGood"] = rec.usage
                 row["fetchedAt"] = now
                 # Replace the old, possibly due plan in the outcome transaction
@@ -1336,7 +1336,7 @@ class UsageStore:
                 apply(num, row)
             if accepted:
                 self._write_rows(rows)
-        self._record_history(fresh, now)
+        self._record_history(fresh)
         return accepted
 
     def adopt(
@@ -1378,14 +1378,14 @@ class UsageStore:
             return set()
         now = self.clock()
         adopted: set[str] = set()
-        fresh: list[tuple[str, Identity, dict, float | None]] = []
+        fresh: list[tuple[str, Identity, dict, float | None, float]] = []
 
         def apply(num: str, row: dict) -> None:
             usage, age_s = readings[num]
             fetched_at = now - max(0.0, age_s)
             stored = _num_or_none(row.get("fetchedAt"))
             if stored is None or fetched_at > stored:
-                fresh.append((num, identities[num], usage, stored))
+                fresh.append((num, identities[num], usage, stored, fetched_at))
                 row["lastGood"] = usage
                 row["fetchedAt"] = fetched_at
                 stored = fetched_at
@@ -1409,7 +1409,7 @@ class UsageStore:
                 row.pop("heldUntil", None)
 
         self._mutate(identities, readings.keys(), apply)
-        self._record_history(fresh, now)
+        self._record_history(fresh)
         return adopted
 
     def observe(
