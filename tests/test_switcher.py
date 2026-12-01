@@ -3982,11 +3982,12 @@ class TestRefreshActiveAhead:
             yield
 
     def _run(self, sample_sequence_data, live, *, under_lock=None, backup=None,
-             degraded=False, refresh=None):
-        sample_sequence_data["accounts"]["1"]["email"] = "test@example.com"
-        switcher = ClaudeAccountSwitcher()
-        switcher._setup_directories()
-        switcher._write_json(switcher.sequence_file, sample_sequence_data)
+             degraded=False, refresh=None, write_live_effect=None, switcher=None):
+        if switcher is None:
+            sample_sequence_data["accounts"]["1"]["email"] = "test@example.com"
+            switcher = ClaudeAccountSwitcher()
+            switcher._setup_directories()
+            switcher._write_json(switcher.sequence_file, sample_sequence_data)
         refresh = refresh or MagicMock(
             return_value=oauth.RefreshOutcome(self._REFRESHED, None)
         )
@@ -3998,12 +3999,14 @@ class TestRefreshActiveAhead:
                           return_value=live if under_lock is None else under_lock), \
              patch.object(switcher, "_read_account_credentials",
                           return_value=live if backup is None else backup), \
-             patch.object(switcher, "_write_credentials") as write_live, \
+             patch.object(switcher, "_write_credentials",
+                          side_effect=write_live_effect) as write_live, \
              patch.object(switcher, "_write_account_credentials") as write_backup, \
              patch("ccswap.oauth.try_refresh_oauth_credentials", refresh):
             status = switcher.refresh_active_ahead(
                 "1", "test@example.com", self._LEAD_MS
             )
+        self.switcher = switcher
         return status, refresh, write_live, write_backup
 
     def test_inside_the_window_refreshes_once_and_persists_both_stores(
@@ -4059,7 +4062,7 @@ class TestRefreshActiveAhead:
         (status, _), refresh, write_live, write_backup = self._run(
             sample_sequence_data, live, under_lock=moved
         )
-        assert status == USAGE_TOKEN_EXPIRED  # the path's defer sentinel
+        assert status == "deferred"
         refresh.assert_not_called()
         write_live.assert_not_called()
         write_backup.assert_not_called()
@@ -4073,7 +4076,7 @@ class TestRefreshActiveAhead:
             sample_sequence_data, self._creds(20),
             backup=self._creds(400, rt="rt-backup"),
         )
-        assert status == USAGE_TOKEN_EXPIRED
+        assert status == "deferred"
         refresh.assert_not_called()
         write_live.assert_not_called()
         write_backup.assert_not_called()
@@ -4097,6 +4100,119 @@ class TestRefreshActiveAhead:
         )
         assert status == "refresh-failed"
         refresh.assert_called_once()
+        write_live.assert_not_called()
+        write_backup.assert_not_called()
+
+
+    def test_a_failed_live_write_is_retried_under_the_lock(
+        self, temp_home: Path, mock_claude_config: Path, sample_sequence_data: dict
+    ):
+        (status, _), refresh, write_live, write_backup = self._run(
+            sample_sequence_data, self._creds(20),
+            write_live_effect=[TimeoutError("keychain"), None],
+        )
+        assert status == "refreshed"
+        refresh.assert_called_once()
+        write_backup.assert_called_once_with("1", "test@example.com", self._REFRESHED)
+        assert write_live.call_count == 2
+
+    def _strand(self, sample_sequence_data):
+        """POST succeeds, backup saved, every live write fails: the live
+        store keeps the spent pair."""
+        live = self._creds(20)
+        (status, _), refresh, write_live, write_backup = self._run(
+            sample_sequence_data, live, write_live_effect=TimeoutError("keychain"),
+        )
+        assert status == "live-write-failed"
+        refresh.assert_called_once()
+        write_backup.assert_called_once_with("1", "test@example.com", self._REFRESHED)
+        assert write_live.call_count == 3
+        return live
+
+    def test_a_stranded_successor_is_restored_without_a_post(
+        self, temp_home: Path, mock_claude_config: Path, sample_sequence_data: dict
+    ):
+        live = self._strand(sample_sequence_data)
+        (status, _), refresh, write_live, write_backup = self._run(
+            sample_sequence_data, live, backup=self._REFRESHED,
+            switcher=self.switcher,
+        )
+        assert status == "refreshed"
+        refresh.assert_not_called()
+        write_backup.assert_not_called()
+        write_live.assert_called_once()
+        written = json.loads(write_live.call_args.args[0])["claudeAiOauth"]
+        assert written == json.loads(self._REFRESHED)["claudeAiOauth"]
+        # Restored once; a later pass with the same bytes is not a restore.
+        assert self.switcher._ahead_unwritten == {}
+
+    def test_a_401_on_a_stranded_successor_restores_instead_of_posting(
+        self, temp_home: Path, mock_claude_config: Path, sample_sequence_data: dict
+    ):
+        """The same tick's usage poll gets 401 on the spent access token; the
+        expiry path restores our successor rather than POST it again."""
+        live = self._strand(sample_sequence_data)
+        switcher = self.switcher
+        refresh = MagicMock()
+        self.usage_fetch.side_effect = [
+            oauth.UsageOutcome(None, error="http-401"),
+            oauth.UsageOutcome({"five_hour": {}}),
+        ]
+        with patch.object(switcher, "_read_credentials", return_value=live), \
+             patch.object(switcher, "_read_account_credentials",
+                          return_value=self._REFRESHED), \
+             patch.object(switcher, "_write_credentials") as write_live, \
+             patch.object(switcher, "_write_account_credentials") as write_backup, \
+             patch("ccswap.oauth.try_refresh_oauth_credentials", refresh):
+            record = switcher._fetch_active_usage("1", "test@example.com", live)
+        refresh.assert_not_called()
+        write_backup.assert_not_called()
+        written = json.loads(write_live.call_args.args[0])["claudeAiOauth"]
+        assert written == json.loads(self._REFRESHED)["claudeAiOauth"]
+        assert record.usage == {"five_hour": {}}
+
+    @pytest.mark.parametrize("moved", ["before-read", "under-lock"])
+    def test_a_stranded_successor_is_not_restored_over_another_writer(
+        self, temp_home: Path, mock_claude_config: Path,
+        sample_sequence_data: dict, moved,
+    ):
+        live = self._strand(sample_sequence_data)
+        other = self._creds(20, rt="rt-someone-else")
+        (status, _), refresh, write_live, write_backup = self._run(
+            sample_sequence_data,
+            other if moved == "before-read" else live,
+            under_lock=other, backup=self._REFRESHED, switcher=self.switcher,
+        )
+        assert status == "deferred"
+        refresh.assert_not_called()
+        write_live.assert_not_called()
+        write_backup.assert_not_called()
+
+    def test_a_busy_lock_reports_busy_without_posting(
+        self, temp_home: Path, mock_claude_config: Path, sample_sequence_data: dict
+    ):
+        from ccswap.exceptions import LockError as LE
+
+        with patch("ccswap.switcher.claude_credentials_lock",
+                   side_effect=LE("held elsewhere")):
+            (status, _), refresh, write_live, write_backup = self._run(
+                sample_sequence_data, self._creds(20)
+            )
+        assert status == "busy"
+        refresh.assert_not_called()
+        write_live.assert_not_called()
+        write_backup.assert_not_called()
+
+    def test_a_redirected_secure_storage_skips_the_refresh(
+        self, temp_home: Path, mock_claude_config: Path,
+        sample_sequence_data: dict, monkeypatch,
+    ):
+        monkeypatch.setenv("CLAUDE_SECURESTORAGE_CONFIG_DIR", str(temp_home / "x"))
+        (status, _), refresh, write_live, write_backup = self._run(
+            sample_sequence_data, self._creds(20)
+        )
+        assert status == "store-unmirrored"
+        refresh.assert_not_called()
         write_live.assert_not_called()
         write_backup.assert_not_called()
 

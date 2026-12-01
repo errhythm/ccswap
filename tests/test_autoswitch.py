@@ -8876,3 +8876,47 @@ class TestRefreshAhead:
         ):
             outcome = harness.tick_with_usage(self._USAGE)
         assert outcome is TickOutcome.NO_ACTION
+
+    @pytest.mark.parametrize("status", ["busy", "live-write-failed"])
+    def test_busy_or_unwritten_retries_within_a_minute(self, harness, status):
+        """No POST behind ``busy``; ``live-write-failed`` retries a no-POST
+        restore. Neither waits out the lead time."""
+        self._engine(harness)
+        self._tick(harness, (status, 0)).assert_called_once()
+        wake = harness.engine._ahead_wake_at
+        assert wake is not None and wake - harness.clock.now <= 60
+        harness.clock.advance(61)
+        self._tick(harness, (status, 0)).assert_called_once()
+
+    def test_a_tick_that_returns_early_clears_a_stale_wake(self, harness):
+        """A past wake time left behind by an early return would make the
+        loop tick every second."""
+        self._engine(harness)
+        expires = (harness.clock.now + 2 * 3600) * 1000
+        self._tick(harness, ("not-due", expires))
+        assert harness.engine._ahead_wake_at is not None
+        with patch.object(
+            harness.switcher, "current_account_number", return_value=None
+        ):
+            self._tick(harness, ("not-due", expires)).assert_not_called()
+        assert harness.engine._ahead_wake_at is None
+
+    @pytest.mark.parametrize("method", ["account_kind_for", "live_session_pids_for"])
+    def test_a_raising_precheck_never_breaks_the_tick(self, harness, method):
+        self._engine(harness)
+        real = getattr(harness.switcher, method)
+        calls = []
+
+        def first_call_raises(*args):
+            # Refresh-ahead runs first in the tick; later callers get the real one.
+            calls.append(args)
+            if len(calls) == 1:
+                raise RuntimeError("x")
+            return real(*args)
+
+        with patch.object(
+            harness.switcher, method, side_effect=first_call_raises
+        ), patch.object(harness.switcher, "refresh_active_ahead") as ahead:
+            outcome = harness.tick_with_usage(self._USAGE)
+        ahead.assert_not_called()
+        assert outcome is TickOutcome.NO_ACTION

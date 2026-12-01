@@ -572,6 +572,11 @@ class ClaudeAccountSwitcher:
         # account in a long-lived process warns afresh and distinct
         # conditions don't suppress each other's warning.
         self._provenance_warned: set[tuple[str, str, str]] = set()
+        # Refresh-ahead POSTs whose successor reached the backup but not the
+        # live store: (slot, email) -> (spent fingerprint, successor
+        # fingerprint). Licenses one no-POST restore while live still holds
+        # exactly the spent lineage.
+        self._ahead_unwritten: dict[tuple[str, str], tuple[str, str]] = {}
 
         # Definitive ownership verdicts for credential lineages, keyed by
         # _lineage_key (slot, caller email, stored email, org, uuid,
@@ -5015,6 +5020,9 @@ class ClaudeAccountSwitcher:
         record = self._fetch_active_usage(
             account_num, email, creds, org_uuid, lead_ms=lead_ms
         )
+        if record.sentinel == USAGE_TOKEN_EXPIRED:
+            # A defer before any POST, not an expired token.
+            return "deferred", expires_at
         return record.error or record.sentinel or "refreshed", expires_at
 
     def _fetch_active_usage(
@@ -5207,7 +5215,13 @@ class ClaudeAccountSwitcher:
         attributable = creds == backup or (
             oauth.credential_fingerprint(creds) == backup_fp
         )
-        if lead_ms is not None and not attributable:
+        # Our own refresh-ahead POST left its successor only in the backup
+        # and live still holds the spent pair: restore it, never POST again.
+        own_unwritten = self._ahead_unwritten.get((account_num, email)) == (
+            oauth.credential_fingerprint(creds), backup_fp
+        )
+        restore_only = lead_ms is not None and own_unwritten
+        if lead_ms is not None and not attributable and not restore_only:
             # The live token still works for every running session; restoring
             # the backup over it, or POSTing a lineage we can't attribute, is
             # the expiry path's call to make, not an early refresh's.
@@ -5431,10 +5445,12 @@ class ClaudeAccountSwitcher:
                     if (
                         refresh_input == backup
                         and backup_usable
-                        and not force_refresh
+                        and (not force_refresh or own_unwritten)
                         and input_oauth
                         and not oauth.is_oauth_token_expired(
-                            input_oauth.get("expiresAt"), buffer_ms
+                            input_oauth.get("expiresAt"),
+                            oauth.OAUTH_EXPIRY_BUFFER_MS if own_unwritten
+                            else buffer_ms,
                         )
                     ):
                         # The backup already holds a live, non-expired
@@ -5444,6 +5460,8 @@ class ClaudeAccountSwitcher:
                         # generation consumed.
                         restore_source = backup
                         working = backup
+                    elif restore_only:
+                        return _defer(None)
                     else:
                         # The POST runs while holding the account FileLock
                         # (contended by `ccswap switch` with a 10s acquire
@@ -5564,23 +5582,31 @@ class ClaudeAccountSwitcher:
                                 "active store.",
                                 account_num,
                             )
-                    try:
-                        # _write_credentials can touch ~/.claude.json (via
-                        # _clear_managed_key) — the config lock covers just
-                        # this write. A timeout here is a live-write failure
-                        # (the grant is already consumed), not a defer.
-                        # A successor built from the backup (or the
-                        # collector's read) carries that snapshot's shared
-                        # fields (mcpOAuth, ...); the live store's are current.
-                        live_write = working
-                        if refresh_input != live:
-                            live_write = self._prepare_credentials_for_activation(
-                                working, live
-                            )
-                        with claude_config_lock():
-                            self._write_credentials(live_write)  # active store — CC reads this
-                    except Exception:
-                        live_ok = False
+                    # Ahead mode retries under the same locks: a spent pair
+                    # left live 401s every session into an invalid_grant.
+                    for _ in range(1 if lead_ms is None else 3):
+                        try:
+                            # _write_credentials can touch ~/.claude.json (via
+                            # _clear_managed_key) — the config lock covers just
+                            # this write. A timeout here is a live-write failure
+                            # (the grant is already consumed), not a defer.
+                            # A successor built from the backup (or the
+                            # collector's read) carries that snapshot's shared
+                            # fields (mcpOAuth, ...); the live store's are current.
+                            live_write = working
+                            if refresh_input != live:
+                                live_write = self._prepare_credentials_for_activation(
+                                    working, live
+                                )
+                            with claude_config_lock():
+                                self._write_credentials(live_write)  # active store — CC reads this
+                            live_ok = True
+                            break
+                        except Exception:
+                            live_ok = False
+                    if live_ok:
+                        self._ahead_unwritten.pop((account_num, email), None)
+                    else:
                         self._logger.warning(
                             "Active-store write failed after a %s for "
                             "account %s%s.",
@@ -5602,6 +5628,13 @@ class ClaudeAccountSwitcher:
                             ),
                         )
                     if not live_ok:
+                        if lead_ms is not None:
+                            if posted and backup_ok:
+                                self._ahead_unwritten[(account_num, email)] = (
+                                    oauth.credential_fingerprint(live),
+                                    oauth.credential_fingerprint(working),
+                                )
+                            return FetchRecord(error="live-write-failed")
                         # Live still holds the dead token — don't serve
                         # usage for a credential CC can't currently use.
                         return FetchRecord(sentinel=USAGE_TOKEN_EXPIRED)
@@ -5616,6 +5649,8 @@ class ClaudeAccountSwitcher:
                 "active-token refresh for account %s to the next pass.",
                 account_num,
             )
+            if lead_ms is not None:
+                return FetchRecord(error="busy")
             return _defer(force_refresh)
         except Exception:
             # _fetch_account_usage promises never to raise into the collect

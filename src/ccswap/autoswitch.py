@@ -1004,12 +1004,12 @@ class AutoSwitchEngine:
             self._ahead_wake_at = next_at if wake else None
             return "waiting"
         lead_s = minutes * 60
-        if self.switcher.account_kind_for(number) == "api_key":
-            return "api-key"
-        if self.switcher.live_session_pids_for(number, email):
-            # One lineage in two config dirs; leave it to its owners.
-            return "live-session"
         try:
+            if self.switcher.account_kind_for(number) == "api_key":
+                return "api-key"
+            if self.switcher.live_session_pids_for(number, email):
+                # One lineage in two config dirs; leave it to its owners.
+                return "live-session"
             status, expires_at = self.switcher.refresh_active_ahead(
                 number, email, int(lead_s * 1000)
             )
@@ -1027,9 +1027,19 @@ class AutoSwitchEngine:
             # Nothing to do until Claude Code or a re-login replaces it; look
             # again in five minutes rather than read the keychain every tick.
             self._ahead_next_at[number] = (now + 300.0, False)
+        elif status in ("busy", "live-write-failed"):
+            # No POST behind a busy lock; an unwritten successor retries as a
+            # no-POST restore. Neither should wait out the lead time.
+            self._ahead_wake_at = now + (60.0 if status == "busy" else 30.0)
+            self._ahead_next_at[number] = (self._ahead_wake_at, True)
+            log = _logger.info if status == "busy" else _logger.warning
+            log("Refresh-ahead for account %s: %s.", number, status)
         else:
             self._ahead_next_at[number] = (now + lead_s, False)
-            log = _logger.info if status == "refreshed" else _logger.warning
+            log = (
+                _logger.info if status in ("refreshed", "deferred")
+                else _logger.warning
+            )
             log("Refresh-ahead for account %s: %s.", number, status)
         return status
 
@@ -1327,6 +1337,7 @@ class AutoSwitchEngine:
 
     def _tick_inner(self) -> TickOutcome:
         self._sleep_until_ts = None
+        self._ahead_wake_at = None
         self._blocked_wait_long = False
         self._idle_hold_slow = False
         settings = self.settings

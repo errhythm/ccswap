@@ -89,11 +89,16 @@ changed between ccswap's read and its lock (Claude Code or a `/login` got there
 first), when the live login is not the one this account's backup holds, when
 the Keychain read was degraded, when `CLAUDE_SECURESTORAGE_CONFIG_DIR` is set,
 for API keys and setup tokens, for a quarantined account, and for an account
-with a live `ccswap run` session. It tries at most once per token: after a
-failure it logs a warning and waits for the next token rather than retrying,
-because a refresh that timed out may already have used up the old refresh
-token. The loop wakes up when the window opens even if the poll interval is
-longer. A dry run never refreshes. Restart a running auto process after
+with a live `ccswap run` session. It sends at most one refresh per token:
+after a failure it logs a warning and waits for the next token rather than
+retrying, because a refresh that timed out may already have used up the old
+refresh token. Two cases retry within a minute because no refresh is resent:
+when Claude Code or another ccswap command holds the credential lock, and when
+the new token reached the backup but the live login write failed (it retries
+that write twice on the spot, then copies the backup's new token into the live
+login without another refresh, and only while the live login still holds the
+token it replaced). The loop wakes up when the window opens even if the poll
+interval is longer. A dry run never refreshes. Restart a running auto process after
 changing this setting.
 
 Codex and Antigravity are not covered. Codex rotates its refresh token on every
