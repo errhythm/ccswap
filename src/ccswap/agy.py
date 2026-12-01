@@ -422,8 +422,17 @@ class AgyAccountSwitcher:
                              "authMode": _AUTH_METHOD, "active": number == active})
         return {"provider": "agy", "activeAccountNumber": int(active) if active else None, "accounts": accounts}
 
-    def list_payload(self) -> dict:
+    def list_payload(self, sort: str | None = None) -> dict:
+        from ccswap.agy_autoswitch import gemini_windows  # it imports this module
+        from ccswap.poll_policy import reset_sort_key
+
         snapshot = self.accounts_snapshot()
+        accounts = list(snapshot.accounts)
+        if sort:
+            now = time.time()
+            accounts.sort(key=lambda account: reset_sort_key(
+                gemini_windows(account.usage.last_good, now), sort, now
+            ))
         return {"schemaVersion": SCHEMA_VERSION, "provider": "agy",
                 "activeAccountNumber": int(snapshot.active_number) if snapshot.active_number else None,
                 "accounts": [{"number": int(account.number), "email": account.email,
@@ -435,10 +444,10 @@ class AgyAccountSwitcher:
                                   last_good_usage=account.usage.last_good,
                                   last_error=account.usage.last_error),
                               "error": account.usage.last_error}
-                             for account in snapshot.accounts]}
+                             for account in accounts]}
 
-    def list_accounts(self, json_output: bool = False) -> dict:
-        payload = self.list_payload()
+    def list_accounts(self, json_output: bool = False, sort: str | None = None) -> dict:
+        payload = self.list_payload(sort)
         if json_output:
             print(json.dumps(payload, indent=2))
         elif not payload["accounts"]:

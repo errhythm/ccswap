@@ -235,6 +235,26 @@ def parse_reset_ts(resets_at: str | None) -> float | None:
         return None
 
 
+def reset_sort_key(
+    windows: list[tuple[str, float, str | None]], sort: str, now: float
+) -> float:
+    """Epoch of the soonest future reset among ``sort``'s windows, for ``list --sort``.
+
+    ``windows`` is ``(label, pct, resets_at)`` as a provider reports them;
+    ``7d`` also matches Codex's and Antigravity's ``Weekly``, and ``reset``
+    takes any account window. No reset sorts last.
+    """
+    wanted = {"5h": ("5h",), "7d": ("7d", "weekly")}.get(sort, ("5h", "7d", "weekly"))
+    resets = [
+        ts
+        for label, _, resets_at in windows
+        if label.lower() in wanted
+        and (ts := parse_reset_ts(resets_at)) is not None
+        and ts > now
+    ]
+    return min(resets, default=float("inf"))
+
+
 def scoped_probe_after(
     now: float, resets_at: str | None, retry_after_s: float | None
 ) -> float:

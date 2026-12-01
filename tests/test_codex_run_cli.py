@@ -145,7 +145,7 @@ def test_list_dispatch_preserves_session_fields(launch, provider_factory):
     session = dict(state="uncertain", capturePending=True, runCount=0, shared=False)
     payload = {"provider": "codex", "accounts": [{"number": 1, "session": session}]}
     launch[0].return_value.list_payload.return_value = payload
-    args = SimpleNamespace(provider="codex", debug=False, json=True, token_status=False)
+    args = SimpleNamespace(provider="codex", debug=False, json=True, token_status=False, sort=None)
     assert cli._list_dispatch(Mock(), args) is payload
     args.provider = "all"
     assert cli._list_dispatch(Mock(), args)["codex"] is payload

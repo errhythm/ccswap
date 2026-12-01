@@ -6757,15 +6757,16 @@ class ClaudeAccountSwitcher:
             payload["unclaimedCredentials"] = sorted(unclaimed)
         return payload
 
-    def list_payload(self) -> dict:
+    def list_payload(self, sort: str | None = None) -> dict:
         """The schema-v1 section; JSON mode never prints or prompts."""
-        return self.list_accounts(json_output=True)
+        return self.list_accounts(json_output=True, sort=sort)
 
     def list_accounts(
         self,
         show_token_status: bool = False,
         json_output: bool = False,
         fetch: set[str] | None = None,
+        sort: str | None = None,
     ) -> dict | None:
         """List all managed accounts.
 
@@ -6775,6 +6776,9 @@ class ClaudeAccountSwitcher:
         ``fetch`` restricts which accounts *may* be fetched this pass (the TUI
         watch view's adaptive set); ``None`` — the CLI default — leaves every
         stale account eligible.
+
+        ``sort`` (``reset``, ``5h`` or ``7d``) orders accounts by their next
+        reset in those windows, soonest first; ``None`` keeps slot order.
         """
         if not self.sequence_file.exists():
             # JSON mode must never prompt — emit an empty list instead of the
@@ -6792,6 +6796,11 @@ class ClaudeAccountSwitcher:
         accounts_info = self._build_accounts_info()
         entries = self._collect_usage_entries(accounts_info, fetch=fetch)
         plans = self._plans_for_pass(accounts_info, fetch)
+        if sort:
+            now = self._usage_store.clock()
+            accounts_info.sort(key=lambda info: poll_policy.reset_sort_key(
+                oauth.relevant_windows(entries[str(info[0])].last_good), sort, now
+            ))
 
         if json_output:
             return self._build_list_payload(accounts_info, entries, plans)

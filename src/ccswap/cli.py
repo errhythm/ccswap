@@ -770,11 +770,11 @@ def _new_provider(spec, debug: bool = False):
     return spec.factory(debug=debug)
 
 
-def _print_provider_list(switcher, json_output: bool = False) -> None:
+def _print_provider_list(switcher, json_output: bool = False, sort: str | None = None) -> None:
     if hasattr(switcher, "list_accounts"):
-        switcher.list_accounts(json_output=json_output)
+        switcher.list_accounts(json_output=json_output, sort=sort)
     else:  # usage-only providers expose just the payload
-        print(json.dumps(switcher.list_payload(), indent=2))
+        print(json.dumps(switcher.list_payload(sort), indent=2))
 
 
 def _provider_command(spec, argv: list[str]) -> None:
@@ -1024,13 +1024,13 @@ def _list_dispatch(claude_switcher: "ClaudeAccountSwitcher", args) -> dict | Non
     provider = args.provider
     if provider == "claude":
         return claude_switcher.list_accounts(
-            show_token_status=args.token_status, json_output=args.json
+            show_token_status=args.token_status, json_output=args.json, sort=args.sort
         )
     if provider != "all":
         switcher = _new_provider(registry.get(provider), args.debug)
         if args.json:
-            return switcher.list_payload()
-        _print_provider_list(switcher)
+            return switcher.list_payload(args.sort)
+        _print_provider_list(switcher, sort=args.sort)
         return None
 
     if args.json:
@@ -1041,10 +1041,10 @@ def _list_dispatch(claude_switcher: "ClaudeAccountSwitcher", args) -> dict | Non
             print()
         print(bolded(spec.label))
         if spec.id != "claude":
-            _print_provider_list(_new_provider(spec, args.debug))
+            _print_provider_list(_new_provider(spec, args.debug), sort=args.sort)
         elif claude_switcher.sequence_file.exists():
             claude_switcher.list_accounts(
-                show_token_status=args.token_status, json_output=False
+                show_token_status=args.token_status, json_output=False, sort=args.sort
             )
         else:
             print(dimmed("  No Claude Code accounts."))
@@ -1060,9 +1060,9 @@ def _list_all_json(claude_switcher, args) -> dict:
     def section(spec):
         if spec.id == "claude":  # needs show_token_status
             return claude_switcher.list_accounts(
-                show_token_status=args.token_status, json_output=True
+                show_token_status=args.token_status, json_output=True, sort=args.sort
             )
-        return _new_provider(spec, args.debug).list_payload()
+        return _new_provider(spec, args.debug).list_payload(args.sort)
 
     out: dict = {}
     entries = []
@@ -1971,6 +1971,15 @@ The original flag spellings (%(prog)s --switch, %(prog)s --list, ...) keep worki
         ),
     )
     parser.add_argument(
+        "--sort",
+        choices=["reset", "5h", "7d"],
+        help=(
+            "With 'list': order each provider's accounts by their next reset, "
+            "soonest first. 'reset' takes the soonest of the 5h and weekly "
+            "resets; '5h' or '7d' uses only that window."
+        ),
+    )
+    parser.add_argument(
         "--strategy",
         choices=["best", "next-available", "consume-first"],
         metavar="{best,next-available,consume-first}",
@@ -2222,6 +2231,9 @@ The original flag spellings (%(prog)s --switch, %(prog)s --list, ...) keep worki
 
     if args.provider != "all" and not args.list:
         parser.error("--provider can only be used with 'list'")
+
+    if args.sort and not args.list:
+        parser.error("--sort can only be used with 'list'")
 
     if args.token_status and args.provider not in ("claude", "all"):
         parser.error("--token-status applies only to Claude Code")

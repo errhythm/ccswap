@@ -18,10 +18,10 @@ class Fake:
     def __init__(self, debug=False):
         self.switched = []
 
-    def list_payload(self):
+    def list_payload(self, sort=None):
         return {"schemaVersion": 1, "provider": "fake", "activeAccountNumber": None, "accounts": []}
 
-    def list_accounts(self, json_output=False):
+    def list_accounts(self, json_output=False, sort=None):
         print(json.dumps(self.list_payload()) if json_output else "fake accounts")
 
     def switch_to(self, identifier, json_output=False):
@@ -56,7 +56,7 @@ def test_agy_uses_generic_parser(provider_factory, capsys):
     calls = []
 
     class Agy:
-        def list_accounts(self, json_output=False):
+        def list_accounts(self, json_output=False, sort=None):
             calls.append(json_output)
             print("agy list")
 
