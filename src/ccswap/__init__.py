@@ -3,6 +3,7 @@
 from importlib.metadata import version
 
 __version__ = version("ccswap")
+USER_AGENT = f"ccswap/{__version__}"
 
 __all__ = ["ClaudeAccountSwitcher", "__version__"]
 
