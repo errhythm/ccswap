@@ -197,6 +197,33 @@ def test_ambiguous_or_failed_native_backend_fails_closed(provider, monkeypatch, 
         assert read_native() == before
 
 
+@pytest.mark.parametrize("json_output", [True, False])
+def test_list_shows_cached_accounts_when_native_backend_conflicts(provider, monkeypatch, capsys, json_output):
+    """#56: a Keychain/fallback-file conflict blocks switching, not the listing."""
+    two_accounts(provider)
+    provider.list_payload()  # caches usage for both accounts
+    fallback = Path.home() / agy._RELATIVE_AUTH
+    provider._write(fallback, auth("stale@example.com"))
+    before = (read_native(), fallback.read_bytes(),
+              {p.name: p.read_bytes() for p in provider.backup_dir.glob("*.json")})
+    monkeypatch.setattr(agy.spawn, "run", lambda *a, **k: pytest.fail("usage fetch"))
+    capsys.readouterr()
+
+    payload = provider.list_accounts(json_output=json_output)
+
+    assert payload["error"] == "Antigravity Keychain and fallback file conflict"
+    assert payload["activeAccountNumber"] is None
+    assert [(a["number"], a["active"]) for a in payload["accounts"]] == [(1, False), (2, False)]
+    assert all((a["usage"] or a.get("lastGoodUsage"))["scoped"] for a in payload["accounts"])
+    out = capsys.readouterr().out
+    if not json_output:
+        assert "switching stays blocked" in out and "one@example.com" in out and "% used" in out
+    assert before == (read_native(), fallback.read_bytes(),
+                      {p.name: p.read_bytes() for p in provider.backup_dir.glob("*.json")})
+    with pytest.raises(agy.AgyError, match="conflict"):
+        provider.switch_to("1")
+
+
 def test_oversized_target_rejected_before_native_write(provider, monkeypatch):
     native(auth(future_field="s" * 3000))
     provider.add_account()
