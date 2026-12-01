@@ -215,3 +215,18 @@ def test_history_command_json_and_text(tmp_path, monkeypatch, capsys):
     cli._history_command([])
     out = capsys.readouterr().out
     assert "claude #1" in out and "20.0%/day" in out
+
+
+def test_a_moved_account_keeps_one_series_under_its_new_slot():
+    rows = [_row(NOW - 2 * DAY, 20, account=3), _row(NOW, 40, account=1)]  # same id "x"
+    (p,) = usage_history.project(rows, NOW)
+    assert p["account"] == 1 and p["ratePctPerDay"] == pytest.approx(10.0)
+    assert len(p["points"]) == 2
+
+
+def test_a_full_window_reads_full_not_flat():
+    rows = [_row(NOW - DAY, 80), _row(NOW - 3600, 100), _row(NOW, 100)]
+    (p,) = usage_history.project(rows, NOW)
+    assert p["hitsFullAt"] == NOW - 3600 and p["hitsBeforeReset"] is True
+    assert "full" in usage_history.render([p], 3, NOW)
+    assert "not climbing" not in usage_history.render([p], 3, NOW)

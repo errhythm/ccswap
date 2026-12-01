@@ -189,28 +189,37 @@ def project(rows: list[dict], now: float) -> list[dict]:
     (same ``resets_at`` as the latest one) inside ``rows``, so a reset never
     reads as negative use. It needs two readings at least an hour apart.
     """
-    series: dict[tuple, list[tuple[float, float, str | None]]] = {}
+    series: dict[tuple, list[tuple[float, float, str | None, object]]] = {}
     for row in rows:
         for label, window in row["windows"].items():
             pct = window.get("pct") if isinstance(window, dict) else None
             if label.endswith("7d") and isinstance(pct, (int, float)):
-                key = (row.get("provider"), row.get("account"), row.get("id"), label)
-                series.setdefault(key, []).append((row["t"], pct, window.get("resets_at")))
+                # Keyed by account id, not slot, so a moved account keeps one series.
+                who = row.get("id") or ("slot", row.get("account"))
+                key = (row.get("provider"), who, label)
+                series.setdefault(key, []).append(
+                    (row["t"], pct, window.get("resets_at"), row.get("account")))
     result = []
-    for (provider, account, ident, label), points in sorted(series.items(), key=str):
-        t_last, pct_last, resets_at = points[-1]
+    for (provider, who, label), points in sorted(series.items(), key=str):
+        points.sort(key=lambda p: p[0])
+        t_last, pct_last, resets_at, account = points[-1]
+        ident = who if isinstance(who, str) else None
         cycle = [p for p in points if p[2] == resets_at]
         span = cycle[-1][0] - cycle[0][0]
         rate = (cycle[-1][1] - cycle[0][1]) / (span / 86400) if span >= 3600 else None
         reset_ts = _resets_at_ts(resets_at)
-        hits = (t_last + (100 - pct_last) / rate * 86400
-                if rate and rate > 0 and pct_last < 100 else None)
+        if pct_last >= 100:  # already full: when this cycle first reached it
+            hits = next(t for t, pct, _, _ in cycle if pct >= 100)
+        elif rate and rate > 0:
+            hits = t_last + (100 - pct_last) / rate * 86400
+        else:
+            hits = None
         result.append({
             "provider": provider, "account": account, "id": ident, "window": label,
             "pct": pct_last, "readingAt": t_last, "resetsAt": resets_at,
             "ratePctPerDay": rate, "hitsFullAt": hits,
             "hitsBeforeReset": None if hits is None or reset_ts is None else hits < reset_ts,
-            "points": [[t, pct] for t, pct, _ in points],
+            "points": [[t, pct] for t, pct, _, _ in points],
         })
     return result
 
@@ -245,7 +254,9 @@ def render(projections: list[dict], days: int, now: float) -> str:
             "" if p["window"] == "7d" else f" {p['window'][:-3]}")
         reset_ts = _resets_at_ts(p["resetsAt"])
         reset = f"resets in {_span(reset_ts - now)}" if reset_ts and reset_ts > now else "reset passed"
-        if p["ratePctPerDay"] is None:
+        if p["pct"] >= 100:
+            outlook = "full"
+        elif p["ratePctPerDay"] is None:
             outlook = "no pace yet"
         elif p["hitsFullAt"] is None:
             outlook = f"{p['ratePctPerDay']:.1f}%/day, not climbing"
