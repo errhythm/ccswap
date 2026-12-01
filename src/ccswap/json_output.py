@@ -602,7 +602,8 @@ def provider_entry(spec, section: dict | None, error: str | None = None) -> dict
         },
         "activeAccountNumber": section.get("activeAccountNumber"),
         "accounts": section.get("accounts", []),
-        "error": error,
+        # A section can list saved accounts and still carry why it is degraded (#56).
+        "error": error if error is not None else section.get("error"),
     }
 
 

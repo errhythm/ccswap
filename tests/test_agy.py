@@ -224,6 +224,16 @@ def test_list_shows_cached_accounts_when_native_backend_conflicts(provider, monk
         provider.switch_to("1")
 
 
+def test_combined_list_json_keeps_the_conflict_warning(provider):
+    from ccswap.json_output import provider_entry
+
+    two_accounts(provider)
+    provider._write(Path.home() / agy._RELATIVE_AUTH, auth("stale@example.com"))
+    entry = provider_entry(providers.get("agy"), provider.list_payload())
+    assert entry["error"] == "Antigravity Keychain and fallback file conflict"
+    assert len(entry["accounts"]) == 2
+
+
 def test_oversized_target_rejected_before_native_write(provider, monkeypatch):
     native(auth(future_field="s" * 3000))
     provider.add_account()
