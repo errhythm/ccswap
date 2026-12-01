@@ -494,9 +494,12 @@ class AgyAccountSwitcher:
         if observed.credential != original.credential:
             if _durable_fields(refreshed.document) == _durable_fields(baseline.document):
                 return observed.credential
-            recovery = self.backup_dir / f"refresh-conflict-{number}-{time.time_ns()}.json"
-            self._write(recovery, refreshed.document)
-            raise _RecoveryRequired(UsageRecovery("refresh-conflict", str(recovery.absolute())))
+            if _durable_fields(observed.credential.document) != _durable_fields(baseline.document):
+                # Both sides rotated the refresh token; neither copy can be trusted to win.
+                recovery = self.backup_dir / f"refresh-conflict-{number}-{time.time_ns()}.json"
+                self._write(recovery, refreshed.document)
+                raise _RecoveryRequired(UsageRecovery("refresh-conflict", str(recovery.absolute())))
+            # The live login only refreshed its access token, so the child's rotation wins.
         self._preflight(observed, refreshed)
         self._activate(observed, refreshed)
         return refreshed
@@ -653,6 +656,14 @@ class AgyAccountSwitcher:
                           and login.credential.email == saved.email
                           and _durable_fields(refreshed.document) == _durable_fields(saved.document)):
                         to_persist = login.credential
+                    elif (login.credential is not None
+                          and login.credential.email == saved.email
+                          and _durable_fields(login.credential.document) == _durable_fields(saved.document)):
+                        # The live login only refreshed its access token; the copy's rotation wins.
+                        self._preflight(login, refreshed)
+                        self._activate(login, refreshed)
+                        login = NativeLogin(login.backend, refreshed)
+                        to_persist = refreshed
                     else:
                         return login
                     self._persist_refresh(number, saved, to_persist)

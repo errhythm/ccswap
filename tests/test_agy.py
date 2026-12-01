@@ -1398,6 +1398,28 @@ def test_active_usage_concurrent_access_token_refresh_adopts_native(provider, mo
     assert json.loads(provider._credential_path("1").read_text()) == external
 
 
+def test_active_usage_rotation_wins_over_live_access_token_refresh(provider, monkeypatch):
+    native(auth())
+    provider.add_account()
+    live_access = auth()
+    live_access["token"]["access_token"] = "synthetic-live-access"
+    live_access["token"]["expiry"] = "2026-12-01T01:00:00Z"
+    rotated = auth()
+    rotated["token"]["refresh_token"] = "synthetic-poll-rotated"
+
+    def run(argv, **kwargs):
+        native(live_access)
+        provider._write(Path(kwargs["env"]["HOME"]) / agy._RELATIVE_AUTH, rotated)
+        return SimpleNamespace(returncode=0, stdout=json.dumps(quota()))
+
+    monkeypatch.setattr(agy.spawn, "run", run)
+    account = provider.accounts_snapshot(fetch={"1"}).accounts[0]
+    assert account.usage.recovery is None and account.switchable is True
+    assert read_native() == rotated
+    assert json.loads(provider._credential_path("1").read_text()) == rotated
+    assert not list(provider.backup_dir.glob("refresh-conflict-1-*.json"))
+
+
 def test_active_usage_rotation_persists_even_on_nonzero_exit(provider, monkeypatch):
     native(auth())
     provider.add_account()
@@ -1637,6 +1659,25 @@ def test_reconcile_interrupted_active_ephemeral_access_adopts_native(provider, m
     assert healed.usage.recovery is None and healed.switchable is True
     assert read_native() == live_access
     assert json.loads(provider._credential_path("1").read_text()) == live_access
+    assert not home.exists()
+
+
+def test_reconcile_interrupted_active_rotation_wins_over_live_access_refresh(provider, monkeypatch):
+    native(auth())
+    provider.add_account()
+    rotated = auth()
+    rotated["token"]["refresh_token"] = "synthetic-interrupted-rotated"
+    home = interrupted_fetch(provider, rotated)
+
+    live_access = auth()
+    live_access["token"]["access_token"] = "synthetic-live-access"
+    live_access["token"]["expiry"] = "2026-12-01T02:00:00Z"
+    native(live_access)
+
+    healed = agy.AgyAccountSwitcher().accounts_snapshot(fetch=set()).accounts[0]
+    assert healed.usage.recovery is None and healed.switchable is True
+    assert read_native() == rotated
+    assert json.loads(provider._credential_path("1").read_text()) == rotated
     assert not home.exists()
 
 
