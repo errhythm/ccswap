@@ -1007,8 +1007,8 @@ class AutoSwitchEngine:
         try:
             if self.switcher.account_kind_for(number) == "api_key":
                 return "api-key"
-            if self.switcher.live_session_pids_for(number, email):
-                # One lineage in two config dirs; leave it to its owners.
+            if not self.switcher.session_profile_quiescent_for(number, email):
+                # One lineage in two config dirs, or a record we can't read; leave it.
                 return "live-session"
             status, expires_at = self.switcher.refresh_active_ahead(
                 number, email, int(lead_s * 1000)

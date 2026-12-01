@@ -8826,6 +8826,13 @@ class TestRefreshAhead:
         ahead = self._tick(harness, ("refreshed", expires))
         ahead.assert_not_called()
 
+    def test_an_unreadable_session_record_blocks_the_refresh(self, harness):
+        # Not knowing whether a `ccswap run` session holds the token is not "none".
+        self._engine(harness)
+        with patch("ccswap.session.scan_live_sessions", return_value=([], 1)):
+            ahead = self._tick(harness, ("refreshed", 0))
+        ahead.assert_not_called()
+
     def test_dry_run_never_calls(self, harness):
         self._engine(harness, dry_run=True)
         ahead = self._tick(harness, ("refreshed", 0))
@@ -8901,7 +8908,7 @@ class TestRefreshAhead:
             self._tick(harness, ("not-due", expires)).assert_not_called()
         assert harness.engine._ahead_wake_at is None
 
-    @pytest.mark.parametrize("method", ["account_kind_for", "live_session_pids_for"])
+    @pytest.mark.parametrize("method", ["account_kind_for", "session_profile_quiescent_for"])
     def test_a_raising_precheck_never_breaks_the_tick(self, harness, method):
         self._engine(harness)
         real = getattr(harness.switcher, method)

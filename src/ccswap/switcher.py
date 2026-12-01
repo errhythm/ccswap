@@ -2561,6 +2561,12 @@ class ClaudeAccountSwitcher:
         """Public wrapper: PIDs of live ``cswap run`` sessions for a slot."""
         return self._live_session_pids(account_num, email)
 
+    def session_profile_quiescent_for(self, account_num: str, email: str) -> bool:
+        """No live ``cswap run`` session on a slot, and every record was readable."""
+        from ccswap.session import profile_is_quiescent
+
+        return profile_is_quiescent(self._session_dir(account_num, email))
+
     def persist_backup_credentials(
         self, account_num: str, email: str, credentials: str
     ) -> None:
