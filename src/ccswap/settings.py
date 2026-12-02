@@ -98,6 +98,10 @@ class AutoSwitchSettings:
     # Real, quota-consuming Codex requests; separate so Claude-only users
     # never spend Codex quota.
     codex_warmup: bool = False
+    # Refresh the active Claude login this many minutes before its access
+    # token expires, so parallel Claude Code sessions never reach their own
+    # refresh window together. None = off (Claude Code refreshes as before).
+    refresh_ahead_minutes: float | None = None
     # Email of the preferred account. Auto-switch returns to it once it is
     # below every gate by ``hysteresis_pct`` and never proactively leaves it
     # while it is below its gates. None = no preferred account.
@@ -106,6 +110,8 @@ class AutoSwitchSettings:
     # same threshold, gates, cooldown and strategy on its Gemini quota.
     # Opt-in like Codex auto-switching.
     antigravity: bool = False
+    # Real, quota-consuming Antigravity prompts; deliberately opt-in.
+    antigravity_warmup: bool = False
 
 
 @dataclass(frozen=True)
@@ -344,6 +350,11 @@ SETTING_SPECS: dict[str, SettingSpec] = {
             help="Start idle Codex 5h windows with a minimal request (uses quota)",
         ),
         SettingSpec(
+            "autoswitch", "refreshAheadMinutes", "refresh_ahead_minutes",
+            "optional_float", 10.0, 240.0,
+            help="Refresh the active Claude login this many minutes before it expires; unset is off",
+        ),
+        SettingSpec(
             "autoswitch", "cooldownSeconds", "cooldown_seconds", "float", 0.0, 86400.0,
             help="Minimum seconds between proactive switches",
         ),
@@ -388,6 +399,10 @@ SETTING_SPECS: dict[str, SettingSpec] = {
         SettingSpec(
             "autoswitch", "antigravity", "antigravity", "bool",
             help="Also switch the shared Antigravity login from ccswap auto (Gemini quota)",
+        ),
+        SettingSpec(
+            "autoswitch", "antigravityWarmup", "antigravity_warmup", "bool",
+            help="Start idle Antigravity Gemini 5h windows with a one-line prompt (uses quota)",
         ),
         SettingSpec(
             "autoswitch", "homeAccount", "home_account", "string",
@@ -861,7 +876,7 @@ def _clamped(settings: AutoSwitchSettings) -> AutoSwitchSettings:
             else:
                 kwargs[spec.field] = (
                     value is True
-                    if spec.field in ("warmup_five_hour", "codex_warmup", "antigravity")
+                    if spec.field in ("warmup_five_hour", "codex_warmup", "antigravity", "antigravity_warmup")
                     else bool(value)
                 )
         elif spec.kind == "string":
@@ -875,6 +890,8 @@ def _clamped(settings: AutoSwitchSettings) -> AutoSwitchSettings:
                 isinstance(value, bool)
                 or not isinstance(value, (int, float))
                 or (isinstance(value, float) and not math.isfinite(value))
+                # A hand-written 0 means off, not the 10-minute minimum.
+                or (spec.field == "refresh_ahead_minutes" and value <= 0)
             ):
                 kwargs[spec.field] = None
             else:

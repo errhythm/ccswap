@@ -3956,6 +3956,290 @@ class TestActiveAccountRefresh:
         mock_fetch.assert_not_called()
 
 
+class TestRefreshActiveAhead:
+    """`refresh_active_ahead`: the active login is refreshed once its token is
+    inside the lead window but outside Claude Code's 5-minute buffer, through
+    the same locked path and two-store persist as the expiry refresh."""
+
+    _LEAD_MS = 30 * 60 * 1000
+    _REFRESHED = TestActiveAccountRefresh._REFRESHED
+
+    @staticmethod
+    def _creds(minutes_left: float, rt: str = "rt-orig", at: str = "sk-active") -> str:
+        return json.dumps({
+            "claudeAiOauth": {
+                "accessToken": at,
+                "refreshToken": rt,
+                "expiresAt": int((time.time() + minutes_left * 60) * 1000),
+            }
+        })
+
+    @pytest.fixture(autouse=True)
+    def _no_network(self):
+        with patch("ccswap.oauth.fetch_oauth_profile", return_value=None), \
+             patch("ccswap.oauth.try_fetch_usage_for_account") as usage:
+            self.usage_fetch = usage
+            yield
+
+    def _run(self, sample_sequence_data, live, *, under_lock=None, backup=None,
+             degraded=False, refresh=None, write_live_effect=None, switcher=None,
+             write_backup_effect=None):
+        if switcher is None:
+            sample_sequence_data["accounts"]["1"]["email"] = "test@example.com"
+            switcher = ClaudeAccountSwitcher()
+            switcher._setup_directories()
+            switcher._write_json(switcher.sequence_file, sample_sequence_data)
+        refresh = refresh or MagicMock(
+            return_value=oauth.RefreshOutcome(self._REFRESHED, None)
+        )
+        with patch.object(
+                 switcher, "_read_active_credentials",
+                 return_value=ActiveCredentials(live, False, degraded),
+             ), \
+             patch.object(switcher, "_read_credentials",
+                          return_value=live if under_lock is None else under_lock), \
+             patch.object(switcher, "_read_account_credentials",
+                          return_value=live if backup is None else backup), \
+             patch.object(switcher, "_write_credentials",
+                          side_effect=write_live_effect) as write_live, \
+             patch.object(switcher, "_write_account_credentials",
+                          side_effect=write_backup_effect) as write_backup, \
+             patch("ccswap.oauth.try_refresh_oauth_credentials", refresh):
+            status = switcher.refresh_active_ahead(
+                "1", "test@example.com", self._LEAD_MS
+            )
+        self.switcher = switcher
+        return status, refresh, write_live, write_backup
+
+    def test_inside_the_window_refreshes_once_and_persists_both_stores(
+        self, temp_home: Path, mock_claude_config: Path, sample_sequence_data: dict
+    ):
+        from ccswap.claude_locks import credentials_lock_dir, oauth_refresh_lock_dir
+
+        held = {}
+
+        def post(credentials, **kw):
+            held["locks"] = (
+                oauth_refresh_lock_dir().is_dir(), credentials_lock_dir().is_dir()
+            )
+            return oauth.RefreshOutcome(self._REFRESHED, None)
+
+        live = self._creds(20)
+        (status, expires_at), refresh, write_live, write_backup = self._run(
+            sample_sequence_data, live, refresh=MagicMock(side_effect=post)
+        )
+
+        assert status == "refreshed"
+        assert expires_at == json.loads(live)["claudeAiOauth"]["expiresAt"]
+        refresh.assert_called_once()
+        assert refresh.call_args.args[0] == live
+        assert held["locks"] == (True, True)
+        write_backup.assert_called_once_with("1", "test@example.com", self._REFRESHED)
+        write_live.assert_called_once_with(self._REFRESHED)
+        # A keepalive, not a usage poll: no usage request rides on it.
+        self.usage_fetch.assert_not_called()
+
+    @pytest.mark.parametrize(
+        "minutes_left, expected", [(60, "not-due"), (3, "in-buffer")]
+    )
+    def test_outside_the_window_does_nothing(
+        self, temp_home: Path, mock_claude_config: Path,
+        sample_sequence_data: dict, minutes_left, expected,
+    ):
+        (status, _), refresh, write_live, write_backup = self._run(
+            sample_sequence_data, self._creds(minutes_left)
+        )
+        assert status == expected
+        refresh.assert_not_called()
+        write_live.assert_not_called()
+        write_backup.assert_not_called()
+
+    def test_a_credential_changed_under_the_lock_is_not_posted(
+        self, temp_home: Path, mock_claude_config: Path, sample_sequence_data: dict
+    ):
+        """Claude Code rotated (or anything rewrote the store) between our
+        read and the lock: same lineage or not, nothing is POSTed or written."""
+        live = self._creds(20)
+        moved = self._creds(20, at="sk-other")
+        (status, _), refresh, write_live, write_backup = self._run(
+            sample_sequence_data, live, under_lock=moved
+        )
+        assert status == "deferred"
+        refresh.assert_not_called()
+        write_live.assert_not_called()
+        write_backup.assert_not_called()
+
+    def test_an_unattributable_live_credential_is_left_alone(
+        self, temp_home: Path, mock_claude_config: Path, sample_sequence_data: dict
+    ):
+        """Live lineage differs from the slot backup: the expiry path would
+        restore the backup; an early refresh must not touch a working login."""
+        (status, _), refresh, write_live, write_backup = self._run(
+            sample_sequence_data, self._creds(20),
+            backup=self._creds(400, rt="rt-backup"),
+        )
+        assert status == "deferred"
+        refresh.assert_not_called()
+        write_live.assert_not_called()
+        write_backup.assert_not_called()
+
+    def test_a_degraded_read_is_never_consumed(
+        self, temp_home: Path, mock_claude_config: Path, sample_sequence_data: dict
+    ):
+        (status, _), refresh, write_live, _ = self._run(
+            sample_sequence_data, self._creds(20), degraded=True
+        )
+        assert status != "refreshed"
+        refresh.assert_not_called()
+        write_live.assert_not_called()
+
+    def test_a_transient_failure_reports_without_writing(
+        self, temp_home: Path, mock_claude_config: Path, sample_sequence_data: dict
+    ):
+        (status, _), refresh, write_live, write_backup = self._run(
+            sample_sequence_data, self._creds(20),
+            refresh=MagicMock(return_value=oauth.RefreshOutcome(None, "transient")),
+        )
+        assert status == "refresh-failed"
+        refresh.assert_called_once()
+        write_live.assert_not_called()
+        write_backup.assert_not_called()
+
+
+    def test_a_failed_live_write_is_retried_under_the_lock(
+        self, temp_home: Path, mock_claude_config: Path, sample_sequence_data: dict
+    ):
+        (status, _), refresh, write_live, write_backup = self._run(
+            sample_sequence_data, self._creds(20),
+            write_live_effect=[TimeoutError("keychain"), None],
+        )
+        assert status == "refreshed"
+        refresh.assert_called_once()
+        write_backup.assert_called_once_with("1", "test@example.com", self._REFRESHED)
+        assert write_live.call_count == 2
+
+    def _strand(self, sample_sequence_data):
+        """POST succeeds, backup saved, every live write fails: the live
+        store keeps the spent pair."""
+        live = self._creds(20)
+        (status, _), refresh, write_live, write_backup = self._run(
+            sample_sequence_data, live, write_live_effect=TimeoutError("keychain"),
+        )
+        assert status == "live-write-failed"
+        refresh.assert_called_once()
+        write_backup.assert_called_once_with("1", "test@example.com", self._REFRESHED)
+        assert write_live.call_count == 3
+        return live
+
+    def test_a_successor_saved_nowhere_is_never_posted_again(
+        self, temp_home: Path, mock_claude_config: Path, sample_sequence_data: dict
+    ):
+        """POST succeeds but both stores refuse the write: both still hold
+        the spent pair, so later passes defer instead of sending it again."""
+        live = self._creds(20)
+        (status, _), refresh, write_live, _ = self._run(
+            sample_sequence_data, live, write_live_effect=TimeoutError("keychain"),
+            write_backup_effect=OSError("disk"),
+        )
+        assert status == "unpersisted"
+        refresh.assert_called_once()
+        assert self.switcher._ahead_unwritten == {}
+        (status, _), refresh, write_live, write_backup = self._run(
+            sample_sequence_data, live, switcher=self.switcher,
+        )
+        assert status == "deferred"
+        refresh.assert_not_called()
+        write_live.assert_not_called()
+        write_backup.assert_not_called()
+
+    def test_a_stranded_successor_is_restored_without_a_post(
+        self, temp_home: Path, mock_claude_config: Path, sample_sequence_data: dict
+    ):
+        live = self._strand(sample_sequence_data)
+        (status, _), refresh, write_live, write_backup = self._run(
+            sample_sequence_data, live, backup=self._REFRESHED,
+            switcher=self.switcher,
+        )
+        assert status == "refreshed"
+        refresh.assert_not_called()
+        write_backup.assert_not_called()
+        write_live.assert_called_once()
+        written = json.loads(write_live.call_args.args[0])["claudeAiOauth"]
+        assert written == json.loads(self._REFRESHED)["claudeAiOauth"]
+        # Restored once; a later pass with the same bytes is not a restore.
+        assert self.switcher._ahead_unwritten == {}
+
+    def test_a_401_on_a_stranded_successor_restores_instead_of_posting(
+        self, temp_home: Path, mock_claude_config: Path, sample_sequence_data: dict
+    ):
+        """The same tick's usage poll gets 401 on the spent access token; the
+        expiry path restores our successor rather than POST it again."""
+        live = self._strand(sample_sequence_data)
+        switcher = self.switcher
+        refresh = MagicMock()
+        self.usage_fetch.side_effect = [
+            oauth.UsageOutcome(None, error="http-401"),
+            oauth.UsageOutcome({"five_hour": {}}),
+        ]
+        with patch.object(switcher, "_read_credentials", return_value=live), \
+             patch.object(switcher, "_read_account_credentials",
+                          return_value=self._REFRESHED), \
+             patch.object(switcher, "_write_credentials") as write_live, \
+             patch.object(switcher, "_write_account_credentials") as write_backup, \
+             patch("ccswap.oauth.try_refresh_oauth_credentials", refresh):
+            record = switcher._fetch_active_usage("1", "test@example.com", live)
+        refresh.assert_not_called()
+        write_backup.assert_not_called()
+        written = json.loads(write_live.call_args.args[0])["claudeAiOauth"]
+        assert written == json.loads(self._REFRESHED)["claudeAiOauth"]
+        assert record.usage == {"five_hour": {}}
+
+    @pytest.mark.parametrize("moved", ["before-read", "under-lock"])
+    def test_a_stranded_successor_is_not_restored_over_another_writer(
+        self, temp_home: Path, mock_claude_config: Path,
+        sample_sequence_data: dict, moved,
+    ):
+        live = self._strand(sample_sequence_data)
+        other = self._creds(20, rt="rt-someone-else")
+        (status, _), refresh, write_live, write_backup = self._run(
+            sample_sequence_data,
+            other if moved == "before-read" else live,
+            under_lock=other, backup=self._REFRESHED, switcher=self.switcher,
+        )
+        assert status == "deferred"
+        refresh.assert_not_called()
+        write_live.assert_not_called()
+        write_backup.assert_not_called()
+
+    def test_a_busy_lock_reports_busy_without_posting(
+        self, temp_home: Path, mock_claude_config: Path, sample_sequence_data: dict
+    ):
+        from ccswap.exceptions import LockError as LE
+
+        with patch("ccswap.switcher.claude_credentials_lock",
+                   side_effect=LE("held elsewhere")):
+            (status, _), refresh, write_live, write_backup = self._run(
+                sample_sequence_data, self._creds(20)
+            )
+        assert status == "busy"
+        refresh.assert_not_called()
+        write_live.assert_not_called()
+        write_backup.assert_not_called()
+
+    def test_a_redirected_secure_storage_skips_the_refresh(
+        self, temp_home: Path, mock_claude_config: Path,
+        sample_sequence_data: dict, monkeypatch,
+    ):
+        monkeypatch.setenv("CLAUDE_SECURESTORAGE_CONFIG_DIR", str(temp_home / "x"))
+        (status, _), refresh, write_live, write_backup = self._run(
+            sample_sequence_data, self._creds(20)
+        )
+        assert status == "store-unmirrored"
+        refresh.assert_not_called()
+        write_live.assert_not_called()
+        write_backup.assert_not_called()
+
+
 class TestPerformSwitchPostDisplay:
     """Regression tests for the post-switch display running outside the lock."""
 

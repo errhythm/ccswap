@@ -130,7 +130,7 @@ export default function Command() {
           {provider.error && (
             <List.Item
               icon={{ source: Icon.Warning, tintColor: Color.Red }}
-              title="Couldn't load accounts"
+              title={provider.accounts.length ? "Showing saved accounts" : "Couldn't load accounts"}
               subtitle={provider.error}
               actions={
                 <ActionPanel>

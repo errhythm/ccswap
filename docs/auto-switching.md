@@ -26,6 +26,8 @@ ccswap auto                     # keep running for automatic warming
 Disable it with `ccswap config set autoswitch.warmupFiveHour false`. Restart
 an already running auto process after changing this setting. It is **off by
 default**, applies only to Claude, and sends real subscription requests.
+Antigravity has its own switch, `autoswitch.antigravityWarmup`; see
+[Antigravity accounts](antigravity.md#five-hour-warm-up).
 The fixed prompt is `Reply OK.`, using the `haiku` model alias and one turn;
 Claude Code's normal request overhead still applies. It does not create
 additional quota or promise that every model-specific window will start.
@@ -97,6 +99,51 @@ stream is read for about one minute in total (each wait for data gives up after 
 A corrupt guard file stops warming rather than allowing a send. Response
 bodies are never logged.
 
+## Optional refresh ahead of expiry
+
+Claude Code refreshes its login in the last five minutes before the access
+token expires. With many sessions on one login, every session reaches that
+window at the same moment, and a refresh that the server accepted but that
+never got saved (a killed process, a Keychain write that timed out) can revoke
+the whole login for all of them. To have `ccswap auto` refresh the active login
+earlier, while no session is racing for it:
+
+```bash
+ccswap config set autoswitch.refreshAheadMinutes 30   # 10 to 240; unset is off
+```
+
+It is **off by default** and applies to the active Claude login only. While it
+is on, each auto check looks at the active login's expiry. Once the access
+token is within that many minutes of expiring, but before Claude Code's own
+five-minute window, ccswap refreshes it once, under the same locks and checks
+as the refresh it already does at expiry, and saves the new token to both the
+live login and the account's backup. Running Claude Code sessions then find a
+fresh token in the store: one that gets a 401 on its old access token reloads
+the store instead of refreshing. It costs one refresh per token lifetime, the same as
+before; it is only earlier.
+
+It skips the refresh, and leaves it to Claude Code as before, when the login
+changed between ccswap's read and its lock (Claude Code or a `/login` got there
+first), when the live login is not the one this account's backup holds, when
+the Keychain read was degraded, when `CLAUDE_SECURESTORAGE_CONFIG_DIR` is set,
+for API keys and setup tokens, for a quarantined account, and for an account
+with a live `ccswap run` session. It sends at most one refresh per token:
+after a failure it logs a warning and waits for the next token rather than
+retrying, because a refresh that timed out may already have used up the old
+refresh token. Two cases retry within a minute because no refresh is resent:
+when Claude Code or another ccswap command holds the credential lock, and when
+the new token reached the backup but the live login write failed (it retries
+that write twice on the spot, then copies the backup's new token into the live
+login without another refresh, and only while the live login still holds the
+token it replaced). The loop wakes up when the window opens even if the poll
+interval is longer. A dry run never refreshes. Restart a running auto process after
+changing this setting.
+
+Codex and Antigravity are not covered. Codex rotates its refresh token on every
+refresh and a running Codex keeps its own copy in memory, so a refresh by
+ccswap would leave that copy spent; ccswap never refreshes the active Codex
+login. Antigravity refreshes its own login.
+
 ## Warning before unused quota is lost
 
 Quota left in a weekly window is lost when it resets. To get a heads-up, turn on the opt-in warning:
@@ -145,7 +192,7 @@ ccswap config set notify.command 'curl -s -H "Content-Type: application/json" --
 - **Strategies** (`--strategy`, or `ccswap config set autoswitch.strategy`): `best` (default) stays put until the active account nears its limit, then moves to the account with the most quota left. `consume-first` proactively keeps you on the account whose **weekly window resets soonest** — use-it-or-lose-it — switching to a sooner-resetting account (with room to spare) even below the threshold, so perishable weekly quota isn't wasted. It keeps that order once every account is past the threshold too: when the accounts are held back by their weekly windows, it moves to the one whose weekly window resets first (if it has at least 3 points left) and won't move back to one that resets later.
 - **Home account** (`ccswap config set autoswitch.homeAccount <num|email>`): the account you prefer, such as a Teams seat. Auto-switch moves off it when it hits a gate, and signs you back in once its usage is below every gate by the hysteresis margin (default 10 points under the threshold), so you do not drift away from it for good. While home is below its gates, `consume-first` will not move you off it. The return follows the usual guards: cooldown, quarantine, live `ccswap run` sessions and `--dry-run`, and it is reported as a `home` switch. A home account that is disabled, removed or unreadable is ignored. The email and organization are what get stored, so renumbering accounts does not change it. A blocked return is reported once as `home-blocked`. Unset by default.
 - Usage polling is adaptive — a couple of accounts per check, busy alternates watched more closely, and exhausted ones checked about every ten minutes (or slower after 429s) — so API traffic stays flat no matter how many accounts you manage.
-- It fails safe: if a usage check errors it keeps trusting the last-known numbers while retries back off, and an expired token on an idle machine makes it hold rather than fail over (Claude Code refreshes the token on your next message).
+- It fails safe: if a usage check errors it keeps trusting the last-known numbers while retries back off, and an expired token on an idle machine makes it hold rather than fail over (Claude Code refreshes the token on your next message; with `autoswitch.refreshAheadMinutes` set, ccswap refreshes it before it expires).
 - The active account is the exception while its usage checks are being rate-limited (a 429). It is the one being used, so its last-known numbers only show how far it had got: enough to act on once they reach a switch line, not enough to stay on. Once they are more than five minutes old the check reports `active-usage-stale`, and after `autoswitch.unhealthyTicks` such checks (about eight minutes after the last good reading by default) it moves, once the cooldown allows, to an account it has just read with at least the hysteresis margin of room under every one of its lines. While no account qualifies it stays and reports `no-verified-target`. An ordinary switch straight back to the account it just left waits until that account's usage has been read again. One refused check is enough to start this, so an account that was fine can be left early.
 - An account whose refresh token has died is quarantined and reported until you either log in with it and re-run `ccswap add --slot N`, or replace its stored credentials from a known-good export — a plain `ccswap import backup.cswap` replaces dead-token slots on its own (`--force` is still required to replace other existing accounts; note a stale export can carry an already-superseded token). API-key accounts are never rotated onto unless you pass `--include-api-key-accounts`.
 - To hold an account out of rotation yourself — a work account you don't want touched, one you're resting — run `ccswap disable <num|email>`; `ccswap enable <num|email>` puts it back. Disabled accounts are skipped by auto-switch, bare `ccswap switch`, and the `best` / `next-available` strategies, but stay fully managed and remain a valid explicit `ccswap switch <num|email>` target. They show a `(disabled)` marker in `ccswap list`, in the [TUI](dashboard.md#interactive-dashboard-tui), and in the [menu bar](dashboard.md#menu-bar-macos) — both of which also let you toggle the state in place (TUI: menu → *Disable / enable account…*; menu bar: *Disable / enable account*).

@@ -176,3 +176,13 @@ async def test_tui_asks_once_and_saves_the_answer(tmp_path, sends):
         await settle(pilot)
         assert not isinstance(app.screen, ConfirmModal)
     assert load_telemetry_settings(tmp_path).enabled and not telemetry.should_ask(tmp_path)
+
+
+def test_send_names_ccswap_and_its_version(monkeypatch):
+    from ccswap import USER_AGENT
+
+    seen = []
+    monkeypatch.setattr(telemetry.urllib.request, "urlopen", lambda req, timeout: seen.append(req) or req)
+    monkeypatch.setattr(telemetry.urllib.request.Request, "close", lambda self: None, raising=False)
+    telemetry._send(b"{}")
+    assert seen[0].get_header("User-agent") == USER_AGENT

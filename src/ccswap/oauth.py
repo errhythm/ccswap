@@ -16,6 +16,7 @@ from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 
+from ccswap import USER_AGENT
 from ccswap.printer import warning as print_warning
 
 OAUTH_BETA_HEADER = "oauth-2025-04-20"
@@ -220,13 +221,15 @@ def login_expiry_clock(expires_at: float, now: float | None = None) -> str:
     return reset_clock_string(datetime.fromtimestamp(expires_at, tz=timezone.utc), now_utc)
 
 
-def is_oauth_token_expired(expires_at: object) -> bool:
-    """Return whether an OAuth token is expired or about to expire."""
+def is_oauth_token_expired(
+    expires_at: object, buffer_ms: int = OAUTH_EXPIRY_BUFFER_MS
+) -> bool:
+    """Return whether an OAuth token expires within ``buffer_ms``."""
     if not isinstance(expires_at, (int, float)):
         return False
 
     now_ms = int(datetime.now(timezone.utc).timestamp() * 1000)
-    return now_ms + OAUTH_EXPIRY_BUFFER_MS >= int(expires_at)
+    return now_ms + buffer_ms >= int(expires_at)
 
 
 @dataclass(frozen=True)
@@ -306,7 +309,7 @@ def try_refresh_oauth_credentials(
             data=body,
             headers={
                 "Content-Type": "application/json",
-                "User-Agent": "claude-swap/1.0",
+                "User-Agent": USER_AGENT,
             },
             method="POST",
         )
@@ -473,7 +476,7 @@ def fetch_oauth_profile(access_token: str) -> dict | None:
     headers = {
         "Authorization": f"Bearer {access_token}",
         "Content-Type": "application/json",
-        "User-Agent": "claude-swap/1.0",
+        "User-Agent": USER_AGENT,
     }
     req = urllib.request.Request(url, headers=headers)
     try:
@@ -618,7 +621,7 @@ def request_usage_data(
     headers = {
         "Authorization": f"Bearer {access_token}",
         "anthropic-beta": OAUTH_BETA_HEADER,
-        "User-Agent": "claude-swap/1.0",
+        "User-Agent": USER_AGENT,
     }
     req = urllib.request.Request(url, headers=headers)
     outcome, resp_headers = "?", None
@@ -848,7 +851,7 @@ def _probe_request(access_token: str, model: str) -> urllib.request.Request:
         "anthropic-beta": OAUTH_BETA_HEADER,
         "anthropic-version": USAGE_PROBE_API_VERSION,
         "Content-Type": "application/json",
-        "User-Agent": "claude-swap/1.0",
+        "User-Agent": USER_AGENT,
     }
     return urllib.request.Request(
         USAGE_PROBE_URL, data=body, headers=headers, method="POST"

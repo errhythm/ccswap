@@ -5,7 +5,7 @@ from __future__ import annotations
 import base64
 import json
 
-from ccswap import codex_usage
+from ccswap import USER_AGENT, __version__, codex_usage
 
 
 def _jwt(claims: dict) -> str:
@@ -74,7 +74,7 @@ def test_fetch_usage_sends_codex_auth_headers_and_normalizes_windows(monkeypatch
     assert requested["url"] == "https://chatgpt.com/backend-api/wham/usage"
     assert requested["headers"] == {
         "authorization": "Bearer access-token",
-        "user-agent": "ccswap",
+        "user-agent": USER_AGENT,
         "accept": "application/json",
         "chatgpt-account-id": "account-from-claim",
         "x-openai-fedramp": "true",
@@ -602,7 +602,7 @@ def test_refresh_auth_uses_codex_refresh_contract_and_rotates_tokens(monkeypatch
         "headers": {
             "content-type": "application/json",
             "accept": "application/json",
-            "user-agent": "ccswap",
+            "user-agent": USER_AGENT,
         },
         "body": {
             "client_id": codex_usage.CODEX_OAUTH_CLIENT_ID,
@@ -710,3 +710,7 @@ def test_reset_response_http_exceptions(monkeypatch):
         assert len(calls) == 1
         assert codex_usage.list_reset_credits(_auth(), base_url="https://example.test") == []
         assert len(calls) == 2
+
+
+def test_user_agent_names_ccswap_and_its_version():
+    assert USER_AGENT == f"ccswap/{__version__}"

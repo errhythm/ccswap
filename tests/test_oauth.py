@@ -13,7 +13,7 @@ from unittest.mock import MagicMock, patch
 
 import pytest
 
-from ccswap import oauth
+from ccswap import __version__, oauth
 
 
 class TestExtractAccessToken:
@@ -1632,6 +1632,7 @@ class TestSetupTokenHeaderProbe:
         assert probe.get_header("Authorization") == f"Bearer {self.TOKEN}"
         assert probe.get_header("Anthropic-beta") == oauth.OAUTH_BETA_HEADER
         assert probe.get_header("Anthropic-version") == "2023-06-01"
+        assert probe.get_header("User-agent") == f"ccswap/{__version__}"
         body = json.loads(probe.data)
         assert body["model"] == oauth.USAGE_PROBE_MODEL
         assert body["max_tokens"] == 1
