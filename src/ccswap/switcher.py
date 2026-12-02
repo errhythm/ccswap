@@ -5875,7 +5875,18 @@ class ClaudeAccountSwitcher:
                 == oauth.credential_fingerprint(backup)
             ):
                 return  # same lineage — nothing drifted
-            if self._ahead_unwritten.protects((account_num, email), (
+            if self._ahead_unwritten.unreadable():
+                key = (account_num, email, "ahead-unreadable")
+                if key not in self._provenance_warned:
+                    self._provenance_warned.add(key)
+                    self._logger.warning(
+                        "Can't read %s; account %s's backup won't be resynced "
+                        "until it is fixed or deleted.",
+                        self._ahead_unwritten.path, account_num,
+                    )
+                return
+            self._provenance_warned.discard((account_num, email, "ahead-unreadable"))
+            if self._ahead_unwritten.matches((account_num, email), (
                 oauth.credential_fingerprint(creds),
                 oauth.credential_fingerprint(backup),
             )):
