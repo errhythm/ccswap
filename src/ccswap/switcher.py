@@ -2518,19 +2518,21 @@ class ClaudeAccountSwitcher:
         if not self.sequence_file.exists():
             raise ConfigError("No accounts are managed yet")
         self._refuse_session_shell()
-        account_num, email, _ = self.resolve_account(identifier)
-        data = self._get_sequence_data() or {}
-        record = data.get("accounts", {}).get(account_num)
-        if not record:
-            raise AccountNotFoundError(f"Account-{account_num} does not exist")
-        if bool(record.get("standby")) != standby:
-            if standby:
-                record["standby"] = True
-            else:
-                record.pop("standby", None)
-            data["lastUpdated"] = get_timestamp()
-            self._write_json(self.sequence_file, data)
-            self._logger.info(f"Standby={standby} for account {account_num}: {email}")
+        # Under the roster lock, so a concurrent switch can't drop the flag or lose its own write.
+        with FileLock(self.lock_file):
+            account_num, email, _ = self.resolve_account(identifier)
+            data = self._get_sequence_data() or {}
+            record = data.get("accounts", {}).get(account_num)
+            if not record:
+                raise AccountNotFoundError(f"Account-{account_num} does not exist")
+            if bool(record.get("standby")) != standby:
+                if standby:
+                    record["standby"] = True
+                else:
+                    record.pop("standby", None)
+                data["lastUpdated"] = get_timestamp()
+                self._write_json(self.sequence_file, data)
+                self._logger.info(f"Standby={standby} for account {account_num}: {email}")
         return account_num, email
 
     def set_account_disabled(self, identifier: str, disabled: bool) -> None:
