@@ -494,6 +494,49 @@ def _oauth_login(text: str) -> dict | None:
 
 
 
+class _StrandedSuccessors:
+    """Refresh-ahead successors saved to the backup but not the live store, on
+    disk so every ccswap process sees them: (slot, email) -> (spent
+    fingerprint, successor fingerprint). Fingerprints are hashes, not tokens.
+    Read fresh on every lookup; a missing or unreadable file means none."""
+
+    def __init__(self, path: Path, write_json):
+        self.path = path
+        self._write_json = write_json
+
+    def _load(self) -> dict[tuple[str, str], tuple[str, str]]:
+        try:
+            raw = json.loads(self.path.read_text(encoding="utf-8"))
+            return {tuple(k.split("\n", 1)): tuple(v) for k, v in raw.items()}
+        except (OSError, ValueError, TypeError, AttributeError):
+            return {}
+
+    def _save(self, marks: dict) -> None:
+        if marks:
+            self._write_json(self.path, {"\n".join(k): list(v) for k, v in marks.items()})
+        else:
+            self.path.unlink(missing_ok=True)
+
+    def get(self, key, default=None):
+        return self._load().get(key, default)
+
+    def __setitem__(self, key, value) -> None:
+        marks = self._load()
+        marks[key] = tuple(value)
+        self._save(marks)
+
+    def pop(self, key, default=None):
+        marks = self._load()
+        if key not in marks:
+            return default
+        value = marks.pop(key)
+        self._save(marks)
+        return value
+
+    def __eq__(self, other) -> bool:
+        return self._load() == other
+
+
 class ClaudeAccountSwitcher:
     """Multi-account switcher for Claude Code."""
 
@@ -575,8 +618,11 @@ class ClaudeAccountSwitcher:
         # Refresh-ahead POSTs whose successor reached the backup but not the
         # live store: (slot, email) -> (spent fingerprint, successor
         # fingerprint). Licenses one no-POST restore while live still holds
-        # exactly the spent lineage.
-        self._ahead_unwritten: dict[tuple[str, str], tuple[str, str]] = {}
+        # exactly the spent lineage, and keeps every process from saving the
+        # spent pair over the successor.
+        self._ahead_unwritten = _StrandedSuccessors(
+            self.backup_dir / "ahead-unwritten.json", self._write_json
+        )
         # Refresh tokens refresh-ahead consumed but could save nowhere.
         self._ahead_spent: set[tuple[str, str, str]] = set()
 
@@ -5886,6 +5932,15 @@ class ClaudeAccountSwitcher:
                     and live_oauth.get("refreshToken")
                     and oauth.credential_fingerprint(live)
                     == oauth.credential_fingerprint(creds)
+                ):
+                    return
+                # Again under the lock: refresh-ahead may have stranded a
+                # successor in the backup since the check above.
+                if self._ahead_unwritten.get((account_num, email)) == (
+                    oauth.credential_fingerprint(live),
+                    oauth.credential_fingerprint(
+                        self._read_account_credentials(account_num, email) or ""
+                    ),
                 ):
                     return
                 self._write_account_credentials(account_num, email, live)

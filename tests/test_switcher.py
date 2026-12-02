@@ -4194,13 +4194,16 @@ class TestRefreshActiveAhead:
         assert written == json.loads(self._REFRESHED)["claudeAiOauth"]
         assert record.usage == {"five_hour": {}}
 
+    @pytest.mark.parametrize("process", ["same", "another"])
     def test_a_working_old_token_never_overwrites_the_stranded_successor(
-        self, temp_home: Path, mock_claude_config: Path, sample_sequence_data: dict
+        self, temp_home: Path, mock_claude_config: Path, sample_sequence_data: dict,
+        process,
     ):
         """The spent pair's access token still works, so usage succeeds; the
-        backup resync must not copy the spent pair over the saved successor."""
+        backup resync must not copy the spent pair over the saved successor,
+        in the process that stranded it or in any other."""
         live = self._strand(sample_sequence_data)
-        switcher = self.switcher
+        switcher = self.switcher if process == "same" else ClaudeAccountSwitcher()
         self.usage_fetch.side_effect = None
         self.usage_fetch.return_value = oauth.UsageOutcome({"five_hour": {}})
         with patch.object(switcher, "_read_credentials", return_value=live), \
