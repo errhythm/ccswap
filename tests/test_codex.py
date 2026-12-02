@@ -1261,6 +1261,11 @@ def test_a_regular_account_under_its_own_weekly_line_keeps_the_reserve_unused(st
     assert instance.current_account_number() == "1"
 
 
+def test_a_disabled_current_account_does_not_hold_back_the_reserve(strategy_accounts):
+    instance = strategy_accounts([50, 100, 10, 100], disabled=("1",), standby=("3",))
+    assert instance.switch(strategy="next-available", json_output=True)["to"]["number"] == 3
+
+
 @pytest.mark.parametrize("strategy", ["best", "next-available", "consume-first"])
 def test_strategy_lands_on_standby_when_current_and_regulars_are_spent(strategy_accounts, strategy):
     instance = strategy_accounts([100, 100, 10, 100], standby=("3",))

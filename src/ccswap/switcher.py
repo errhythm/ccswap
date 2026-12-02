@@ -7526,6 +7526,7 @@ class ClaudeAccountSwitcher:
             if (
                 tier and offset == 1
                 and not self._standby_from_data(data, str(current_num))
+                and not self._disabled_from_data(data, str(current_num))
                 and self._room_below_line(
                     str(current_num), models, usage, gate_thresholds(load_settings(self.backup_dir)))
             ):

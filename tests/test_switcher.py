@@ -15215,6 +15215,13 @@ class TestStandbyAccount:
         assert self._switch(s, "next-available", usage) == 1
         assert "standby accounts are skipped while a regular account has room" in capsys.readouterr().out
 
+    def test_next_available_leaves_a_disabled_current_account_for_standby(self, temp_home):
+        s = self._three(temp_home)
+        s.set_account_disabled("1", True)
+        s.set_account_disabled("2", True)
+        usage = {"1": self._usage(50), "2": self._usage(0), "3": self._usage(0)}
+        assert self._switch(s, "next-available", usage) == 3
+
     def test_status_json_active_row_carries_standby(self, temp_home):
         s = self._three(temp_home, standby="1")
         assert s._build_status_payload()["active"]["standby"] is True

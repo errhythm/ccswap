@@ -1024,7 +1024,7 @@ class CodexAccountSwitcher:
         if selection[0] is None and len(regular) < len(others):
             reserve = select(current, [a for a in others if a.standby])
             # Same rule as auto: a standby only when no regular account has room.
-            if not any(map(self._has_room, [a for a in (current, *regular) if not a.standby])):
+            if not any(map(self._has_room, [a for a in (current, *regular) if not (a.standby or a.disabled)])):
                 if reserve[0] is not None:
                     selection = reserve
             elif reserve[0] is not None:
