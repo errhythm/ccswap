@@ -1282,7 +1282,7 @@ class ClaudeAccountSwitcher:
 
         pruned = MappingStore(self.backup_dir).prune_account(email, org_uuid or "")
         if pruned:
-            print(dimmed(f"Removed {pruned} directory mapping(s) for this account"))
+            print(dimmed(f"Updated {pruned} directory mapping(s) that used this account"))
 
     def _read_account_config(self, account_num: str, email: str) -> str:
         """Read account config from backup."""
@@ -2074,22 +2074,36 @@ class ClaudeAccountSwitcher:
         directory, (None, email) when a mapping exists but its account was
         removed, and (slot, email) when the mapping resolves.
         """
-        from ccswap.mappings import MappingStore
+        from ccswap.mappings import MappingStore, entry_accounts
+        from ccswap.session import pick_mapped_slot
 
         match = MappingStore(self.backup_dir).resolve(directory)
         if match is None:
             return None, None
         _, entry = match
-        email = entry.get("email", "")
+        accounts = entry_accounts(entry)
         seq = self._get_sequence_data_migrated() or {}
-        slot = self._find_account_slot(
-            seq, email, entry.get("organizationUuid", "") or ""
-        )
-        return slot, email
+        found = [
+            (slot, email)
+            for email, org in accounts
+            if (slot := self._find_account_slot(seq, email, org))
+        ]
+        if not found:
+            return None, accounts[0][0]
+        try:
+            slot, why = pick_mapped_slot(self, [s for s, _ in found])
+        except Exception:  # a launch must not fail on the picker, as with run.autoPick
+            self._logger.debug("mapped-account picker failed", exc_info=True)
+            slot, why = found[0][0], None
+        if why is None and dict(found)[slot] != accounts[0][0]:
+            why = f"first mapped account {accounts[0][0]} is no longer saved, using account {slot}"
+        if why:
+            print(dimmed(f"ccswap run: {why}"))
+        return slot, dict(found)[slot]
 
     def list_mappings(self) -> None:
         """Print all directory → account mappings (for `cswap map`)."""
-        from ccswap.mappings import MappingStore
+        from ccswap.mappings import MappingStore, entry_accounts
 
         mappings = MappingStore(self.backup_dir).all()
         if not mappings:
@@ -2101,18 +2115,18 @@ class ClaudeAccountSwitcher:
         emails = [a.get("email", "") for a in seq.get("accounts", {}).values()]
         print(bolded("Directory mappings:"))
         for path in sorted(mappings):
-            entry = mappings[path]
-            email = entry.get("email", "")
-            org_uuid = entry.get("organizationUuid", "") or ""
-            slot = self._find_account_slot(seq, email, org_uuid)
-            if slot:
-                account = seq.get("accounts", {}).get(slot, {})
-                tag = self._tag_suffix(
-                    tag_mode, emails, email, account.get("organizationName", ""), org_uuid
-                )
-                print(f"  {path} {dimmed('→')} {slot}: {email}{tag}")
-            else:
-                print(f"  {path} {dimmed('→')} {email} {muted('(account removed)')}")
+            parts = []
+            for email, org_uuid in entry_accounts(mappings[path]):
+                slot = self._find_account_slot(seq, email, org_uuid)
+                if slot:
+                    account = seq.get("accounts", {}).get(slot, {})
+                    tag = self._tag_suffix(
+                        tag_mode, emails, email, account.get("organizationName", ""), org_uuid
+                    )
+                    parts.append(f"{slot}: {email}{tag}")
+                else:
+                    parts.append(f"{email} {muted('(account removed)')}")
+            print(f"  {path} {dimmed('→')} " + dimmed(", then ").join(parts))
 
     def read_account_credentials(self, account_num: str, email: str) -> str:
         """Public wrapper for session bootstrap. Empty string when missing."""

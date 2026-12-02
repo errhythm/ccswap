@@ -1972,6 +1972,30 @@ class TestMapCommand:
         store = MappingStore(ClaudeAccountSwitcher().backup_dir)
         assert store.get(cwd) is not None
 
+    def test_map_comma_list_and_add_and_list(self, temp_home, capsys):
+        from ccswap.mappings import MappingStore, entry_accounts
+        switcher = self._seeded_switcher_env(temp_home)
+        data = switcher._get_sequence_data()
+        data["accounts"]["4"] = {
+            "email": "home@co.com", "uuid": "u4", "organizationUuid": "",
+            "organizationName": "", "added": "2024-01-01T00:00:00Z",
+        }
+        data["sequence"] = [2, 4]
+        switcher._write_json(switcher.sequence_file, data)
+        target = temp_home / "proj"
+        target.mkdir()
+
+        with patch("os.geteuid", return_value=1000, create=True):
+            cli._map_command(["4,2", str(target)])
+            cli._map_command(["--add", "2", str(target)])  # duplicate: no-op
+            capsys.readouterr()
+            cli._map_command([])
+
+        entry = MappingStore(switcher.backup_dir).get(target)
+        assert entry_accounts(entry) == [("home@co.com", ""), ("work@co.com", "")]
+        out = capsys.readouterr().out
+        assert out.index("4: home@co.com") < out.index("2: work@co.com")
+
     def test_map_unknown_account_errors(self, temp_home, capsys):
         self._seeded_switcher_env(temp_home)
         with patch("os.geteuid", return_value=1000, create=True):
