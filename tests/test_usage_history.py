@@ -190,6 +190,14 @@ def _row(t, pct, resets="2027-01-20T00:00:00Z", account=1, provider="claude"):
             "windows": {"7d": {"pct": pct, "resets_at": resets}}}
 
 
+def test_render_says_unknown_for_a_missing_reset():
+    projection = {"provider": "codex", "account": 1, "window": "7d", "pct": 40.0,
+                  "readingAt": NOW, "resetsAt": None, "ratePctPerDay": None,
+                  "hitsFullAt": None, "hitsBeforeReset": None, "points": [[NOW, 40.0]]}
+    text = usage_history.render([projection], 7, NOW)
+    assert "reset unknown" in text and "reset passed" not in text
+
+
 def test_projection_math():
     # 20% -> 50% over 3 days = 10 %/day; the last 50% takes 5 days from the last reading.
     rows = [_row(NOW - 3 * DAY, 20), _row(NOW, 50)]
