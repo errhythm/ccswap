@@ -50,6 +50,10 @@ class AgyError(ClaudeSwitchError):
     """A fixed, secret-free diagnostic suitable for every interface."""
 
 
+class _NativeUnavailable(AgyError):
+    """The live Antigravity login can't be read safely; saved accounts still can (#56)."""
+
+
 class _RecoveryRequired(AgyError):
     def __init__(self, recovery: UsageRecovery, *, attempted: bool = True) -> None:
         self.recovery = recovery
@@ -426,7 +430,11 @@ class AgyAccountSwitcher:
         from ccswap.agy_autoswitch import gemini_windows  # it imports this module
         from ccswap.poll_policy import reset_sort_key
 
-        snapshot = self.accounts_snapshot()
+        error = None
+        try:
+            snapshot = self.accounts_snapshot()
+        except _NativeUnavailable as exc:
+            snapshot, error = self._cached_snapshot(), str(exc)
         accounts = list(snapshot.accounts)
         if sort:
             now = time.time()
@@ -444,13 +452,29 @@ class AgyAccountSwitcher:
                                   last_good_usage=account.usage.last_good,
                                   last_error=account.usage.last_error),
                               "error": account.usage.last_error}
-                             for account in accounts]}
+                             for account in accounts],
+                **({"error": error} if error else {})}
+
+    def _cached_snapshot(self) -> AccountsSnapshot:
+        """Saved accounts with their cached usage: no native read, no fetch, no write."""
+        with self._lock():
+            data = self._roster()
+            accounts = []
+            for number in sorted(data["accounts"], key=int):
+                entry = self._usage_entry(number, self._usage_cache(number), None, False, None)
+                accounts.append(AccountSnapshot(number, data["accounts"][number]["email"], "Antigravity", "",
+                                                False, "oauth", entry.recovery is None, entry))
+        return AccountsSnapshot(None, tuple(accounts), time.time())
 
     def list_accounts(self, json_output: bool = False, sort: str | None = None) -> dict:
         payload = self.list_payload(sort)
         if json_output:
             print(json.dumps(payload, indent=2))
-        elif not payload["accounts"]:
+            return payload
+        if payload.get("error"):
+            print(f"{payload['error']}. Showing saved accounts with cached usage; "
+                  "switching stays blocked until this is fixed (see docs/antigravity.md).")
+        if not payload["accounts"]:
             print("No managed Antigravity accounts")
         else:
             for account in payload["accounts"]:
@@ -777,7 +801,10 @@ class AgyAccountSwitcher:
         with self._lock():
             deadline = time.monotonic() + _USAGE_TIMEOUT
             data = self._roster()
-            login = self._native() if data["accounts"] else None
+            try:
+                login = self._native() if data["accounts"] else None
+            except AgyError as exc:
+                raise _NativeUnavailable(str(exc)) from None
             active = self._matching(data, login.credential) if login else None
             accounts = []
             caches = {number: self._usage_cache(number) for number in data["accounts"]}
