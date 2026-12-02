@@ -52,6 +52,7 @@ class TestConfigList:
             "autoswitch.threshold",
             "autoswitch.weeklyThreshold",
             "autoswitch.warmupFiveHour",
+            "autoswitch.codexWarmup",
             "autoswitch.intervalSeconds",
             "autoswitch.cooldownSeconds",
             "autoswitch.hysteresisPct",
@@ -82,7 +83,7 @@ class TestConfigList:
             "usage.requestLog",
         ):
             assert key in out
-        assert out.count("(default)") == 48
+        assert out.count("(default)") == 49
 
     def test_set_key_not_marked_default(self, temp_home, capsys):
         _run(["set", "autoswitch.cooldownSeconds", "600"], capsys)
@@ -109,8 +110,9 @@ class TestConfigList:
         assert payload["schemaVersion"] == 1
         assert payload["path"].endswith("settings.json")
         by_key = {entry["key"]: entry for entry in payload["settings"]}
-        assert len(by_key) == 48
+        assert len(by_key) == 49
         assert by_key["autoswitch.warmupFiveHour"]["value"] is False
+        assert by_key["autoswitch.codexWarmup"]["value"] is False
         assert by_key["ui.starPrompt"]["value"] is True
         assert by_key["ui.starPrompt"]["isSet"] is False
         assert by_key["ui.mask"]["value"] is False
