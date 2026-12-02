@@ -47,6 +47,7 @@ class Capabilities:
     switch: bool = True  # False = usage-only provider
     strategies: tuple[str, ...] = ()
     disable: bool = False
+    standby: bool = False  # `standby` verb: reserve accounts auto-switch uses last
     auto_switch: bool = False
     restart_after_switch: bool = False
     session_mode: bool = False  # `run` subcommand
@@ -98,6 +99,7 @@ PROVIDERS: dict[str, ProviderSpec] = {
         Capabilities(
             strategies=_STRATEGIES,
             disable=True,
+            standby=True,
             auto_switch=True,
             session_mode=True,
             warmup=True,
@@ -112,6 +114,7 @@ PROVIDERS: dict[str, ProviderSpec] = {
         Capabilities(
             strategies=_STRATEGIES,
             disable=True,
+            standby=True,
             auto_switch=True,
             restart_after_switch=True,
             session_mode=True,
@@ -122,7 +125,7 @@ PROVIDERS: dict[str, ProviderSpec] = {
     "agy": ProviderSpec(
         "agy",
         "Antigravity",
-        Capabilities(restart_after_switch=True),
+        Capabilities(restart_after_switch=True, standby=True),
         _agy,
     ),
 }

@@ -19,7 +19,7 @@ ccswap agy remove 2 --yes
 ccswap list --provider agy --json
 ```
 
-`ccswap list --json` includes an `agy` section alongside `claude` and `codex`. The terminal dashboard supports Antigravity views, adding the current login, manual switching and removal. Antigravity has no best-account strategy for manual `switch`, disable control or isolated `run` command, and the dashboard and menu bar do not run Antigravity auto-switching.
+`ccswap list --json` includes an `agy` section alongside `claude` and `codex`. The terminal dashboard supports Antigravity views, adding the current login, manual switching and removal. `ccswap agy standby 2` marks an account as a reserve that auto-switch uses only when no regular account has room (`--unset` undoes it, bare `standby` lists them; see [auto-switching](auto-switching.md)). Antigravity has no best-account strategy for manual `switch`, disable control or isolated `run` command, and the dashboard and menu bar do not run Antigravity auto-switching.
 
 ## Automatic switching
 
@@ -38,6 +38,7 @@ It uses the Claude settings: `autoswitch.threshold` (default 90% used), `thresho
 - At the threshold it moves to a saved account below the threshold by the hysteresis margin. With `consume-first` the candidate whose Gemini weekly window resets soonest wins; with `best` the one with the most room.
 - With `consume-first`, it also moves below the threshold to an account whose Gemini weekly window resets strictly sooner and that is itself below the threshold.
 - When every account is past the threshold it stays on the active account until that account's Gemini quota is exhausted, then moves to any account that still has room.
+- Accounts marked with `ccswap agy standby` rank behind every regular account: a standby account is a target only when no regular account has room, even at the at-limit escape where a regular account over its threshold still wins, and a below-the-threshold `consume-first` nudge never moves onto one.
 
 Each switch goes through `ccswap agy switch`, so the custody lock, outgoing-login capture and recovery checks all apply. An account with pending recovery is never a target. The Antigravity check runs in its own thread, so a slow `/usage` read never delays Claude switching. Log lines start with `Antigravity:`, and `--json` events carry `"provider": "agy"`. Restart existing Antigravity CLI, App or IDE sessions after a switch.
 

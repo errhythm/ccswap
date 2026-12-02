@@ -159,6 +159,7 @@ class AccountSnapshot:
     # unreadable; see oauth.login_expires_at_epoch. Feeds the "re-login in
     # 5d 12h" note every account view shows while the login is due.
     login_expires_at: float | None = None
+    standby: bool = False  # reserve: an auto-switch target only when no regular account qualifies
 
     @property
     def display_tag(self) -> str:

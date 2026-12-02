@@ -8804,6 +8804,144 @@ class TestNotifyHook:
         assert h._make_engine(dry_run=True)._notifier is None
 
 
+class TestStandbyAccounts:
+    """A standby account is a landing target only when no regular one qualifies."""
+
+    def _harness(self, temp_home: Path, **settings) -> EngineHarness:
+        h = EngineHarness(temp_home, **settings)
+        for num, email in ((1, "a@example.com"), (2, "b@example.com"), (3, "c@example.com")):
+            h.seed(num, email)
+        h.make_live("a@example.com", 1)
+        h.switcher.set_account_standby("3", True)
+        return h
+
+    def test_regular_account_beats_a_standby_with_more_room(self, temp_home):
+        h = self._harness(temp_home)
+        outcome = h.tick_with_usage({"1": _usage(95), "2": _usage(60), "3": _usage(5)})
+        assert outcome is TickOutcome.SWITCHED
+        assert h.active_number() == 2
+
+    def test_regular_account_beats_a_standby_that_resets_sooner(self, temp_home):
+        h = self._harness(temp_home, strategy="consume-first")
+        outcome = h.tick_with_usage({
+            "1": _usage7(95, 20, _R_LATEST),
+            "2": _usage7(60, 60, _R_LATER),
+            "3": _usage7(5, 5, _R_SOON),
+        })
+        assert outcome is TickOutcome.SWITCHED
+        assert h.active_number() == 2
+
+    @pytest.mark.parametrize("strategy", ["best", "consume-first"])
+    def test_standby_is_used_when_every_regular_account_is_over_its_line(
+        self, temp_home, strategy
+    ):
+        h = self._harness(temp_home, strategy=strategy)
+        outcome = h.tick_with_usage({
+            "1": _usage7(95, 20, _R_LATEST),
+            "2": _usage7(95, 20, _R_SOON),
+            "3": _usage7(20, 20, _R_LATER),
+        })
+        assert outcome is TickOutcome.SWITCHED
+        assert h.active_number() == 3
+
+    def test_standby_is_used_when_the_only_regular_peer_is_at_its_limit(self, temp_home):
+        h = self._harness(temp_home)
+        outcome = h.tick_with_usage({"1": _usage(100), "2": _usage(100), "3": _usage(40)})
+        assert outcome is TickOutcome.SWITCHED
+        assert h.active_number() == 3
+
+    def test_regular_account_with_room_beats_standby_at_the_limit_escape(self, temp_home):
+        h = self._harness(temp_home)
+        outcome = h.tick_with_usage({"1": _usage(100), "2": _usage(96), "3": _usage(30)})
+        assert outcome is TickOutcome.SWITCHED
+        assert h.active_number() == 2
+
+    # (active, 2, 3) as (5h pct, weekly reset), and main's pick per strategy.
+    _NO_STANDBY_CASES = {
+        "at-limit": (((100, _R_LATEST), (96, _R_SOON), (30, _R_LATER)), {"best": 3, "consume-first": 2}),
+        "proactive": (((96, _R_LATEST), (60, _R_LATER), (20, _R_LATEST)), {"best": 3, "consume-first": 2}),
+        "below-line": (((50, _R_LATEST), (40, _R_SOON), (10, _R_LATER)), {"best": 1, "consume-first": 2}),
+    }
+
+    @pytest.mark.parametrize("strategy", ["best", "consume-first"])
+    @pytest.mark.parametrize("case", sorted(_NO_STANDBY_CASES))
+    def test_no_standby_flags_pick_exactly_what_main_picks(self, temp_home, case, strategy):
+        h = self._harness(temp_home, strategy=strategy)
+        h.switcher.set_account_standby("3", False)
+        h.engine = h._make_engine()
+        rows, picks = self._NO_STANDBY_CASES[case]
+        h.tick_with_usage({str(n): _usage7(pct, 20, reset) for n, (pct, reset) in enumerate(rows, 1)})
+        assert h.active_number() == picks[strategy]
+
+    def test_below_line_consume_first_never_nudges_onto_standby(self, temp_home):
+        usage = {
+            "1": _usage7(20, 20, _R_LATER),
+            "2": _usage7(10, 10, _R_LATEST),
+            "3": _usage7(5, 5, _R_SOON),
+        }
+        h = self._harness(temp_home, strategy="consume-first")
+        assert h.tick_with_usage(usage) is TickOutcome.NO_ACTION
+        assert h.active_number() == 1
+        # Without the flag the same readings do move there.
+        h.switcher.set_account_standby("3", False)
+        h.engine = h._make_engine()
+        assert h.tick_with_usage(usage) is TickOutcome.SWITCHED
+        assert h.active_number() == 3
+
+    def test_consume_first_hold_with_only_standby_peers_is_not_a_block(self, temp_home):
+        h = self._harness(temp_home, strategy="consume-first")
+        h.switcher.set_account_standby("2", True)
+        outcome = h.tick_with_usage({
+            "1": _usage7(20, 20, _R_LATER),
+            "2": _usage7(5, 5, _R_SOON),
+            "3": _usage7(5, 5, _R_SOON),
+        })
+        assert outcome is TickOutcome.NO_ACTION
+        assert h.active_number() == 1
+        assert not any(getattr(e, "reason", "") == "no-comparison" for e in h.events)
+
+    def test_active_standby_below_its_line_stays_when_a_regular_recovers(self, temp_home):
+        h = self._harness(temp_home)
+        h.switcher.set_account_standby("1", True)
+        outcome = h.tick_with_usage({"1": _usage(50), "2": _usage(5), "3": _usage(5)})
+        assert outcome is TickOutcome.NO_ACTION
+        assert h.active_number() == 1
+
+    def test_active_standby_over_its_line_hands_back_to_a_regular_account(self, temp_home):
+        h = self._harness(temp_home)
+        h.switcher.set_account_standby("1", True)
+        outcome = h.tick_with_usage({"1": _usage(95), "2": _usage(60), "3": _usage(5)})
+        assert outcome is TickOutcome.SWITCHED
+        assert h.active_number() == 2
+
+    def test_flag_round_trips_through_cli_list_json_and_relogin(self, temp_home, capsys):
+        from ccswap import cli
+        from ccswap.json_output import account_row
+
+        h = self._harness(temp_home)
+        h.switcher.set_account_standby("3", False)
+        with patch("ccswap.cli.ClaudeAccountSwitcher", return_value=h.switcher):
+            cli._standby_command(["2"])
+            assert "on standby" in capsys.readouterr().out
+            cli._standby_command([])
+            listed = capsys.readouterr().out
+            assert "b@example.com" in listed and "a@example.com" not in listed
+            assert h.switcher.standby_accounts() == [("2", "b@example.com")]
+            # An in-place re-login rebuilds the record but keeps the flag.
+            record = h.switcher._get_sequence_data()["accounts"]["2"]
+            assert h.switcher._carried_settings(record) == {"standby": True}
+            cli._standby_command(["2", "--unset"])
+            cli._standby_command(["2", "--unset"])  # idempotent
+            capsys.readouterr()
+            assert h.switcher.standby_accounts() == []
+            with pytest.raises(SystemExit):
+                cli._standby_command(["--unset"])
+
+        for flag in (True, False):
+            assert account_row(1, "a@example.com", "", "", False, None, standby=flag)["standby"] is flag
+        assert account_row(1, "a@example.com", "", "", False, None)["standby"] is False
+
+
 class TestRefreshAhead:
     """`autoswitch.refreshAheadMinutes`: the engine refreshes the active
     login once, ahead of Claude Code's own buffer (upstream claude-swap#510)."""

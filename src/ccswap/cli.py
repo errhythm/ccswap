@@ -691,6 +691,55 @@ Examples:
         sys.exit(130)
 
 
+def _run_standby(switcher, label: str, account: str | None, unset: bool) -> None:
+    """Shared body of every ``standby [NUM|EMAIL] [--unset]`` command."""
+    if account is None:
+        rows = switcher.standby_accounts()
+        if not rows:
+            print(dimmed(f"No {label} accounts on standby"))
+            return
+        print(bolded(f"{label} standby accounts:"))
+        for num, email in rows:
+            print(f"  {num}: {email}")
+        return
+    num, email = switcher.set_account_standby(account, not unset)
+    verb = "is a regular account again" if unset else "is on standby"
+    print(f"{accent(f'{label} Account {num}')} ({email}) {verb}.")
+
+
+def _standby_parser(prog: str) -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(
+        prog=prog,
+        description=(
+            "Mark an account as standby: auto-switch and 'switch --strategy' "
+            "land on it only when no regular account qualifies. With no "
+            "account, list the standby accounts."
+        ),
+    )
+    parser.add_argument("account", nargs="?", metavar="NUM|EMAIL")
+    parser.add_argument("--unset", action="store_true", help="Make the account regular again")
+    return parser
+
+
+def _standby_command(argv: list[str]) -> None:
+    """Handle `cswap standby [NUM|EMAIL] [--unset]` (Claude accounts)."""
+    parser = _standby_parser(f"{_prog_name()} standby")
+    parser.add_argument("--debug", action="store_true", help="Enable debug logging")
+    args = parser.parse_args(argv)
+    if args.unset and args.account is None:
+        parser.error("NUM|EMAIL is required with --unset")
+    try:
+        switcher = ClaudeAccountSwitcher(debug=args.debug)
+        _guard_root(switcher)
+        _run_standby(switcher, "Claude", args.account, args.unset)
+    except ClaudeSwitchError as e:
+        error(f"Error: {e}")
+        sys.exit(1)
+    except KeyboardInterrupt:
+        print(f"\n{dimmed('Operation cancelled')}")
+        sys.exit(130)
+
+
 class _CodexRunParser(argparse.ArgumentParser):
     """Keep wrapper help on stderr and invalid arguments out of diagnostics."""
 
@@ -815,10 +864,16 @@ def _provider_command(spec, argv: list[str]) -> None:
     if caps.disable:
         for action in ("disable", "enable"):
             commands.add_parser(action).add_argument("account", metavar="NUM|EMAIL")
+    if caps.standby:
+        standby = commands.add_parser("standby")
+        standby.add_argument("account", nargs="?", metavar="NUM|EMAIL")
+        standby.add_argument("--unset", action="store_true")
     remove = commands.add_parser("remove")
     remove.add_argument("account", metavar="NUM|EMAIL")
     remove.add_argument("--yes", action="store_true")
     args = parser.parse_args(argv)
+    if args.action == "standby" and args.unset and args.account is None:
+        parser.error("NUM|EMAIL is required with --unset")
     if args.action == "switch" and args.account is None and not caps.strategies:
         parser.error("the following arguments are required: NUM|EMAIL")
     switcher = _new_provider(spec)
@@ -833,6 +888,8 @@ def _provider_command(spec, argv: list[str]) -> None:
             switcher.remove_account(args.account, assume_yes=args.yes)
         elif args.action in ("disable", "enable"):
             switcher.set_account_disabled(args.account, args.action == "disable")
+        elif args.action == "standby":
+            _run_standby(switcher, spec.label, args.account, args.unset)
         elif args.action == "switch":
             if args.account is None:
                 payload = switcher.switch(strategy=args.strategy, json_output=args.json)
@@ -915,6 +972,11 @@ def _codex_command(argv: list[str]) -> None:
     remove.add_argument("--yes", action="store_true", help="Skip confirmation")
     for verb, what in (("disable", "Skip a saved Codex account when switching"), ("enable", "Use a disabled Codex account again")):
         subcommands.add_parser(verb, help=what).add_argument("account", metavar="NUM|EMAIL")
+    standby = subcommands.add_parser(
+        "standby", help="Mark a Codex account as a reserve, or list the reserves"
+    )
+    standby.add_argument("account", nargs="?", metavar="NUM|EMAIL")
+    standby.add_argument("--unset", action="store_true", help="Make the account regular again")
     auto = subcommands.add_parser(
         "auto",
         help="Switch Codex accounts when the active quota nears its limit",
@@ -935,6 +997,8 @@ def _codex_command(argv: list[str]) -> None:
     codex_args = argv[boundary + 1:]
     if args.action == "switch" and args.account and args.strategy:
         parser.error("--strategy can only be used with bare 'switch'")
+    if args.action == "standby" and args.unset and args.account is None:
+        parser.error("NUM|EMAIL is required with --unset")
 
     if args.action == "redeem-reset" and args.json and not args.yes:
         parser.error("--json requires --yes")
@@ -965,6 +1029,8 @@ def _codex_command(argv: list[str]) -> None:
             switcher.remove_account(args.account, assume_yes=args.yes)
         elif args.action in ("disable", "enable"):
             switcher.set_account_disabled(args.account, args.action == "disable")
+        elif args.action == "standby":
+            _run_standby(switcher, "Codex", args.account, args.unset)
         elif args.action == "auto":
             import signal
             import time as _time
@@ -1862,6 +1928,9 @@ def main() -> None:
     if argv and argv[0] == "alias":
         _alias_command(argv[1:])
         return
+    if argv and argv[0] == "standby":
+        _standby_command(argv[1:])
+        return
     if argv and argv[0] == "swap":
         _swap_command(argv[1:])
         return
@@ -1898,6 +1967,9 @@ Commands:
   %(prog)s remove <num|email>         remove an account
   %(prog)s disable <num|email>        hold an account out of auto-rotation
   %(prog)s enable <num|email>         return a disabled account to rotation
+  %(prog)s standby <num|email>        use an account only when no regular one qualifies
+  %(prog)s standby <num|email> --unset  make it a regular account again
+  %(prog)s standby                    list standby accounts
   %(prog)s run <num|email> [-- ...]   run as an account, this terminal only
   %(prog)s run                        run the current dir's mapped account
   %(prog)s map <num|email> [path]     map a directory to an account
