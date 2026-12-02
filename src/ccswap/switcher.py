@@ -5800,6 +5800,13 @@ class ClaudeAccountSwitcher:
                 == oauth.credential_fingerprint(backup)
             ):
                 return  # same lineage — nothing drifted
+            if self._ahead_unwritten.get((account_num, email)) == (
+                oauth.credential_fingerprint(creds),
+                oauth.credential_fingerprint(backup),
+            ):
+                # Live still holds the pair refresh-ahead spent and the backup
+                # holds its only saved successor; refresh-ahead restores it.
+                return
             fp = oauth.credential_fingerprint(creds) or ""
             verdict = self._probe_verdicts.get(
                 self._lineage_key(account_num, email, fp)

@@ -4194,6 +4194,30 @@ class TestRefreshActiveAhead:
         assert written == json.loads(self._REFRESHED)["claudeAiOauth"]
         assert record.usage == {"five_hour": {}}
 
+    def test_a_working_old_token_never_overwrites_the_stranded_successor(
+        self, temp_home: Path, mock_claude_config: Path, sample_sequence_data: dict
+    ):
+        """The spent pair's access token still works, so usage succeeds; the
+        backup resync must not copy the spent pair over the saved successor."""
+        live = self._strand(sample_sequence_data)
+        switcher = self.switcher
+        self.usage_fetch.side_effect = None
+        self.usage_fetch.return_value = oauth.UsageOutcome({"five_hour": {}})
+        with patch.object(switcher, "_read_credentials", return_value=live), \
+             patch.object(switcher, "_read_account_credentials",
+                          return_value=self._REFRESHED), \
+             patch.object(switcher, "_write_credentials") as write_live, \
+             patch.object(switcher, "_write_account_credentials") as write_backup, \
+             patch("ccswap.oauth.fetch_oauth_profile", return_value={
+                 "uuid": "uuid-1", "email": "test@example.com", "organizationUuid": "",
+             }), \
+             patch("ccswap.oauth.try_refresh_oauth_credentials") as refresh:
+            record = switcher._fetch_active_usage("1", "test@example.com", live)
+        assert record.usage == {"five_hour": {}}
+        write_backup.assert_not_called()
+        refresh.assert_not_called()
+        write_live.assert_not_called()
+
     @pytest.mark.parametrize("moved", ["before-read", "under-lock"])
     def test_a_stranded_successor_is_not_restored_over_another_writer(
         self, temp_home: Path, mock_claude_config: Path,
