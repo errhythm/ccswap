@@ -4194,6 +4194,33 @@ class TestRefreshActiveAhead:
         assert written == json.loads(self._REFRESHED)["claudeAiOauth"]
         assert record.usage == {"five_hour": {}}
 
+    @pytest.mark.parametrize("process", ["same", "another"])
+    def test_a_working_old_token_never_overwrites_the_stranded_successor(
+        self, temp_home: Path, mock_claude_config: Path, sample_sequence_data: dict,
+        process,
+    ):
+        """The spent pair's access token still works, so usage succeeds; the
+        backup resync must not copy the spent pair over the saved successor,
+        in the process that stranded it or in any other."""
+        live = self._strand(sample_sequence_data)
+        switcher = self.switcher if process == "same" else ClaudeAccountSwitcher()
+        self.usage_fetch.side_effect = None
+        self.usage_fetch.return_value = oauth.UsageOutcome({"five_hour": {}})
+        with patch.object(switcher, "_read_credentials", return_value=live), \
+             patch.object(switcher, "_read_account_credentials",
+                          return_value=self._REFRESHED), \
+             patch.object(switcher, "_write_credentials") as write_live, \
+             patch.object(switcher, "_write_account_credentials") as write_backup, \
+             patch("ccswap.oauth.fetch_oauth_profile", return_value={
+                 "uuid": "uuid-1", "email": "test@example.com", "organizationUuid": "",
+             }), \
+             patch("ccswap.oauth.try_refresh_oauth_credentials") as refresh:
+            record = switcher._fetch_active_usage("1", "test@example.com", live)
+        assert record.usage == {"five_hour": {}}
+        write_backup.assert_not_called()
+        refresh.assert_not_called()
+        write_live.assert_not_called()
+
     @pytest.mark.parametrize("moved", ["before-read", "under-lock"])
     def test_a_stranded_successor_is_not_restored_over_another_writer(
         self, temp_home: Path, mock_claude_config: Path,
@@ -15346,6 +15373,42 @@ class TestBackupPreservesNewerSlotLogin:
         )
         assert json.loads(after)["claudeAiOauth"]["refreshToken"] == "rt-rotated"
 
+    def test_an_unreadable_refresh_ahead_record_stops_a_backup_writing_switch(
+        self, temp_home, mock_claude_config, sample_sequence_data,
+    ):
+        """Saving live could overwrite a stranded successor; skipping it could
+        lose this rotation. Neither is safe, so the switch stops."""
+        from ccswap.exceptions import SwitchError
+
+        path = ClaudeAccountSwitcher().backup_dir / "ahead-unwritten.json"
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text("{not json", encoding="utf-8")
+        with pytest.raises(SwitchError, match="ahead-unwritten.json"):
+            self._switch_with(
+                temp_home, sample_sequence_data,
+                slot=self._creds("rt-stored", 1_000_000_000_000),
+                live=self._creds("rt-rotated", 2_000_000_000_000),
+            )
+
+    def test_an_unreadable_record_is_not_proof_the_live_login_is_ours(
+        self, temp_home, mock_claude_config, sample_sequence_data,
+    ):
+        switcher, _creds_store, _configs = self._setup_two_accounts(
+            temp_home, sample_sequence_data,
+        )
+        switcher._ahead_unwritten.path.write_text("{not json", encoding="utf-8")
+        live = self._creds("rt-rotated", 2_000_000_000_000)
+        with patch.object(
+            switcher, "_read_account_credentials",
+            return_value=self._creds("rt-stored", 1_000_000_000_000),
+        ):
+            kind, _ = switcher._classify_outgoing_credential(
+                "1", "test@example.com", live,
+                {"live": live, "resolved": self._RESOLVER},
+                switcher._get_sequence_data(),
+            )
+        assert kind == "own-rotated"
+
     def test_same_family_deadline_resyncs(
         self, temp_home, mock_claude_config, sample_sequence_data,
     ):
@@ -15398,6 +15461,74 @@ class TestBackupPreservesNewerSlotLogin:
                 switcher._get_sequence_data(),
             )
         assert (kind, foreign) == ("own-superseded", None)
+
+    def test_switching_away_keeps_refresh_aheads_stranded_successor(
+        self, temp_home, mock_claude_config, sample_sequence_data,
+    ):
+        """Refresh-ahead saved the successor only to the backup; live still
+        holds the spent pair, whose access token resolves to this slot."""
+        switcher, _creds_store, _configs = self._setup_two_accounts(
+            temp_home, sample_sequence_data,
+        )
+        spent = self._creds("rt-spent", 1_000_000_000_000)
+        successor = self._creds("rt-successor", 1_000_000_000_000)
+        switcher._ahead_unwritten[("1", "test@example.com")] = (
+            oauth.credential_fingerprint(spent), oauth.credential_fingerprint(successor),
+        )
+        with patch.object(switcher, "_read_account_credentials", return_value=successor):
+            kind, foreign = switcher._classify_outgoing_credential(
+                "1", "test@example.com", spent,
+                {"live": spent, "resolved": self._RESOLVER},
+                switcher._get_sequence_data(),
+            )
+        assert (kind, foreign) == ("own-superseded", None)
+
+
+class TestStrandedSuccessors:
+    """The refresh-ahead record that keeps the old login off a saved successor."""
+
+    def _marks(self, tmp_path, write=None):
+        from ccswap.switcher import _StrandedSuccessors
+
+        def write_json(path, data):
+            path.write_text(json.dumps(data), encoding="utf-8")
+
+        return _StrandedSuccessors(tmp_path / "ahead-unwritten.json", write or write_json)
+
+    def test_round_trips_across_instances_and_clears_the_file(self, tmp_path):
+        marks = self._marks(tmp_path)
+        marks[("1", "a@x.com")] = ("spent", "next")
+        other = self._marks(tmp_path)
+        assert other.protects(("1", "a@x.com"), ("spent", "next"))
+        assert not other.protects(("1", "a@x.com"), ("other", "next"))
+        assert other.pop(("1", "a@x.com")) == ("spent", "next")
+        assert not (tmp_path / "ahead-unwritten.json").exists()
+
+    def test_a_failed_save_still_protects_this_process(self, tmp_path):
+        def fail(path, data):
+            raise OSError("disk full")
+
+        marks = self._marks(tmp_path, write=fail)
+        marks[("1", "a@x.com")] = ("spent", "next")
+        assert marks.protects(("1", "a@x.com"), ("spent", "next"))
+        assert marks.get(("1", "a@x.com")) == ("spent", "next")
+        marks.pop(("1", "a@x.com"))
+        assert marks == {}
+
+    def test_an_older_own_record_never_hides_a_newer_one_on_disk(self, tmp_path):
+        a = self._marks(tmp_path)
+        a[("1", "a@x.com")] = ("spent-1", "next-1")
+        b = self._marks(tmp_path)
+        b.pop(("1", "a@x.com"))
+        b[("1", "a@x.com")] = ("spent-2", "next-2")
+        assert a.protects(("1", "a@x.com"), ("spent-2", "next-2"))
+        assert a.matches(("1", "a@x.com"), ("spent-2", "next-2"))
+
+    def test_an_unreadable_file_protects_but_licenses_no_restore(self, tmp_path):
+        (tmp_path / "ahead-unwritten.json").write_text("{not json", encoding="utf-8")
+        marks = self._marks(tmp_path)
+        assert marks.protects(("1", "a@x.com"), ("spent", "next"))
+        assert marks.get(("1", "a@x.com")) is None
 
 
 class TestStandbyAccount:

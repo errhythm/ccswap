@@ -274,7 +274,8 @@ def render(projections: list[dict], days: int, now: float) -> str:
         who = f"{p['provider']} #{p['account']}" + (
             "" if p["window"] == "7d" else f" {p['window'][:-3]}")
         reset_ts = _resets_at_ts(p["resetsAt"])
-        reset = f"resets in {_span(reset_ts - now)}" if reset_ts and reset_ts > now else "reset passed"
+        reset = ("reset unknown" if reset_ts is None
+                 else f"resets in {_span(reset_ts - now)}" if reset_ts > now else "reset passed")
         if p["pct"] >= 100:
             outlook = "full"
         elif p["ratePctPerDay"] is None:

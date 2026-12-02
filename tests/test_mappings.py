@@ -271,6 +271,13 @@ class TestPickMappedSlot:
         sw = self._sw(tmp_path, {"4": USAGE_TOKEN_EXPIRED, "1": self._u(5)})
         assert pick_mapped_slot(sw, ["4", "1"]) == ("4", None)  # expired still refreshes
 
+    def test_skips_an_api_key_account_that_run_would_refuse(self, tmp_path):
+        from ccswap.session import pick_mapped_slot
+
+        sw = self._sw(tmp_path, {"4": self._u(99), "2": self._u(5)}, switchable=("1", "2", "4"))
+        sw.account_kind_for.side_effect = lambda n: "api_key" if n == "1" else "oauth"
+        assert pick_mapped_slot(sw, ["4", "1", "2"])[0] == "2"
+
     def test_falls_back_when_first_is_over(self, tmp_path):
         from ccswap.session import pick_mapped_slot
 

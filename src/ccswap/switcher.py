@@ -494,6 +494,76 @@ def _oauth_login(text: str) -> dict | None:
 
 
 
+class _StrandedSuccessors:
+    """Refresh-ahead successors saved to the backup but not the live store, on
+    disk so every ccswap process sees them: (slot, email) -> (spent
+    fingerprint, successor fingerprint). Fingerprints are hashes, not tokens.
+    Read fresh on every lookup and merged with this process's own records, so
+    a failed file write still protects the process that made the record."""
+
+    def __init__(self, path: Path, write_json):
+        self.path = path
+        self._write_json = write_json
+        self._own: dict[tuple[str, str], tuple[str, str]] = {}
+
+    def _load(self) -> dict[tuple[str, str], tuple[str, str]] | None:
+        """The file's records; ``{}`` when absent, None when unreadable."""
+        try:
+            raw = json.loads(self.path.read_text(encoding="utf-8"))
+            return {tuple(k.split("\n", 1)): tuple(v) for k, v in raw.items()}
+        except FileNotFoundError:
+            return {}
+        except (OSError, ValueError, TypeError, AttributeError):
+            return None
+
+    def _marks(self) -> dict[tuple[str, str], tuple[str, str]]:
+        return {**self._own, **(self._load() or {})}
+
+    def _save(self, marks: dict) -> None:
+        try:
+            if marks:
+                self._write_json(self.path, {"\n".join(k): list(v) for k, v in marks.items()})
+            else:
+                self.path.unlink(missing_ok=True)
+        except Exception:
+            logging.getLogger("ccswap").warning(
+                "Could not update %s; this process still remembers it.", self.path.name
+            )
+
+    def get(self, key, default=None):
+        return self._marks().get(key, default)
+
+    def unreadable(self) -> bool:
+        return self._load() is None
+
+    def matches(self, key, value) -> bool:
+        """A record on disk or in this process names exactly this pair; an
+        older record of either kind never hides a newer one of the other."""
+        value = tuple(value)
+        return (self._load() or {}).get(key) == value or self._own.get(key) == value
+
+    def protects(self, key, value) -> bool:
+        """Whether writing over the backup must wait: a record matches, or
+        the file can't be read and might hold one."""
+        return self.unreadable() or self.matches(key, value)
+
+    def __setitem__(self, key, value) -> None:
+        self._own[key] = tuple(value)
+        self._save({**(self._load() or {}), key: tuple(value)})
+
+    def pop(self, key, default=None):
+        own = self._own.pop(key, None)
+        disk = self._load()
+        if disk is not None and key in disk:
+            value = disk.pop(key)
+            self._save(disk)
+            return value
+        return default if own is None else own
+
+    def __eq__(self, other) -> bool:
+        return self._marks() == other
+
+
 class ClaudeAccountSwitcher:
     """Multi-account switcher for Claude Code."""
 
@@ -575,8 +645,11 @@ class ClaudeAccountSwitcher:
         # Refresh-ahead POSTs whose successor reached the backup but not the
         # live store: (slot, email) -> (spent fingerprint, successor
         # fingerprint). Licenses one no-POST restore while live still holds
-        # exactly the spent lineage.
-        self._ahead_unwritten: dict[tuple[str, str], tuple[str, str]] = {}
+        # exactly the spent lineage, and keeps every process from saving the
+        # spent pair over the successor.
+        self._ahead_unwritten = _StrandedSuccessors(
+            self.backup_dir / "ahead-unwritten.json", self._write_json
+        )
         # Refresh tokens refresh-ahead consumed but could save nowhere.
         self._ahead_spent: set[tuple[str, str, str]] = set()
 
@@ -2518,19 +2591,21 @@ class ClaudeAccountSwitcher:
         if not self.sequence_file.exists():
             raise ConfigError("No accounts are managed yet")
         self._refuse_session_shell()
-        account_num, email, _ = self.resolve_account(identifier)
-        data = self._get_sequence_data() or {}
-        record = data.get("accounts", {}).get(account_num)
-        if not record:
-            raise AccountNotFoundError(f"Account-{account_num} does not exist")
-        if bool(record.get("standby")) != standby:
-            if standby:
-                record["standby"] = True
-            else:
-                record.pop("standby", None)
-            data["lastUpdated"] = get_timestamp()
-            self._write_json(self.sequence_file, data)
-            self._logger.info(f"Standby={standby} for account {account_num}: {email}")
+        # Under the roster lock, so a concurrent switch can't drop the flag or lose its own write.
+        with FileLock(self.lock_file):
+            account_num, email, _ = self.resolve_account(identifier)
+            data = self._get_sequence_data() or {}
+            record = data.get("accounts", {}).get(account_num)
+            if not record:
+                raise AccountNotFoundError(f"Account-{account_num} does not exist")
+            if bool(record.get("standby")) != standby:
+                if standby:
+                    record["standby"] = True
+                else:
+                    record.pop("standby", None)
+                data["lastUpdated"] = get_timestamp()
+                self._write_json(self.sequence_file, data)
+                self._logger.info(f"Standby={standby} for account {account_num}: {email}")
         return account_num, email
 
     def set_account_disabled(self, identifier: str, disabled: bool) -> None:
@@ -5285,9 +5360,9 @@ class ClaudeAccountSwitcher:
         )
         # Our own refresh-ahead POST left its successor only in the backup
         # and live still holds the spent pair: restore it, never POST again.
-        own_unwritten = self._ahead_unwritten.get((account_num, email)) == (
+        own_unwritten = self._ahead_unwritten.matches((account_num, email), (
             oauth.credential_fingerprint(creds), backup_fp
-        )
+        ))
         restore_only = lead_ms is not None and own_unwritten
         if lead_ms is not None and {
             (account_num, email, oauth.credential_fingerprint(creds)),
@@ -5800,6 +5875,24 @@ class ClaudeAccountSwitcher:
                 == oauth.credential_fingerprint(backup)
             ):
                 return  # same lineage — nothing drifted
+            if self._ahead_unwritten.unreadable():
+                key = (account_num, email, "ahead-unreadable")
+                if key not in self._provenance_warned:
+                    self._provenance_warned.add(key)
+                    self._logger.warning(
+                        "Can't read %s; account %s's backup won't be resynced "
+                        "until it is fixed or deleted.",
+                        self._ahead_unwritten.path, account_num,
+                    )
+                return
+            self._provenance_warned.discard((account_num, email, "ahead-unreadable"))
+            if self._ahead_unwritten.matches((account_num, email), (
+                oauth.credential_fingerprint(creds),
+                oauth.credential_fingerprint(backup),
+            )):
+                # Live still holds the pair refresh-ahead spent and the backup
+                # holds its only saved successor; refresh-ahead restores it.
+                return
             fp = oauth.credential_fingerprint(creds) or ""
             verdict = self._probe_verdicts.get(
                 self._lineage_key(account_num, email, fp)
@@ -5878,6 +5971,15 @@ class ClaudeAccountSwitcher:
                     and oauth.credential_fingerprint(live)
                     == oauth.credential_fingerprint(creds)
                 ):
+                    return
+                # Again under the lock: refresh-ahead may have stranded a
+                # successor in the backup since the check above.
+                if self._ahead_unwritten.protects((account_num, email), (
+                    oauth.credential_fingerprint(live),
+                    oauth.credential_fingerprint(
+                        self._read_account_credentials(account_num, email) or ""
+                    ),
+                )):
                     return
                 self._write_account_credentials(account_num, email, live)
                 self._logger.info(
@@ -8145,6 +8247,15 @@ class ClaudeAccountSwitcher:
             return ("api-key-mismatch", None)
         return (kind, foreign_slot)
 
+    def _ahead_unreadable_message(self) -> str:
+        # Saving the live login could overwrite a refresh-ahead successor, and
+        # not saving it could lose a newer login, so stop until it's readable.
+        return (
+            f"Can't read {self._ahead_unwritten.path}, which records logins "
+            "refresh-ahead saved only to an account backup. Switching now "
+            "could overwrite one. Fix or delete that file, then switch again."
+        )
+
     def _attribute_live_credential(
         self,
         current_account: str,
@@ -8164,6 +8275,13 @@ class ClaudeAccountSwitcher:
             == oauth.credential_fingerprint(original_creds)
         ):
             return ("own-family", None)
+        if backup and self._ahead_unwritten.matches((current_account, current_email), (
+            oauth.credential_fingerprint(original_creds),
+            oauth.credential_fingerprint(backup),
+        )):
+            # Live holds the pair refresh-ahead spent; the backup holds its
+            # only saved successor. Keep the backup.
+            return ("own-superseded", None)
         live_oauth = oauth.extract_oauth_data(original_creds)
         if live_oauth is not None and not (
             live_oauth.get("accessToken") or live_oauth.get("refreshToken")
@@ -8956,6 +9074,8 @@ class ClaudeAccountSwitcher:
                         warning(msg)
                     else:
                         warnings_out.append(msg)
+                elif kind == "unresolved" and self._ahead_unwritten.unreadable():
+                    raise SwitchError(self._ahead_unreadable_message())
                 elif kind == "unresolved":
                     # Ownership could not be established (offline, endpoint
                     # failure, malformed response, non-OAuth blob). Fail
@@ -9009,6 +9129,8 @@ class ClaudeAccountSwitcher:
                         "credentials unchanged)"
                     )
                 else:  # own-family / own-rotated
+                    if kind == "own-rotated" and self._ahead_unwritten.unreadable():
+                        raise SwitchError(self._ahead_unreadable_message())
                     self._write_account_credentials(
                         current_account, current_email, outgoing_creds
                     )
