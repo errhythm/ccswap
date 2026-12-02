@@ -1080,3 +1080,30 @@ class TestLocalOverlay:
         with pytest.raises(ConfigError, match="not valid JSON"):
             set_setting(tmp_path, "autoswitch.cooldownSeconds", "600")
         assert _local(tmp_path).read_text() == "{not json"
+
+
+class TestRefreshAheadMinutes:
+    """`refresh_ahead_minutes`: off unless set; 10 to 240 minutes."""
+
+    def test_defaults_to_off(self, tmp_path: Path):
+        assert AutoSwitchSettings().refresh_ahead_minutes is None
+        assert load_settings(tmp_path).refresh_ahead_minutes is None
+
+    @pytest.mark.parametrize(
+        "raw,expected",
+        [("30", 30.0), ("5", 10.0), ("999", 240.0), ("0", None), ("-3", None),
+         ('"banana"', None), ("null", None)],
+    )
+    def test_load_clamps_and_zero_means_off(self, tmp_path: Path, raw, expected):
+        settings_path(tmp_path).write_text(
+            '{"autoswitch": {"refreshAheadMinutes": %s}}' % raw
+        )
+        assert load_settings(tmp_path).refresh_ahead_minutes == expected
+
+    def test_set_validates_and_unset_clears(self, tmp_path: Path):
+        with pytest.raises(ConfigError, match="between 10 and 240"):
+            set_setting(tmp_path, "autoswitch.refreshAheadMinutes", "5")
+        assert set_setting(tmp_path, "autoswitch.refreshAheadMinutes", "30") == 30.0
+        assert load_settings(tmp_path).refresh_ahead_minutes == 30.0
+        assert unset_setting(tmp_path, "autoswitch.refreshAheadMinutes") is True
+        assert load_settings(tmp_path).refresh_ahead_minutes is None

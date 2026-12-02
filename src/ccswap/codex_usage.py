@@ -10,6 +10,8 @@ import urllib.request
 from datetime import datetime, timezone
 from typing import Any
 
+from ccswap import USER_AGENT
+
 DEFAULT_CHATGPT_BASE_URL = "https://chatgpt.com/backend-api"
 DEFAULT_REFRESH_TOKEN_URL = "https://auth.openai.com/oauth/token"
 # Codex CLI's public OAuth client identifier. Keep this aligned with Codex's
@@ -81,7 +83,7 @@ def _headers(auth: dict[str, Any]) -> dict[str, str]:
         raise CodexUsageError("saved login has no ChatGPT access token")
     headers = {
         "Authorization": f"Bearer {access_token}",
-        "User-Agent": "ccswap",
+        "User-Agent": USER_AGENT,
         "Accept": "application/json",
     }
     account_id = tokens.get("account_id")
@@ -487,7 +489,7 @@ def refresh_codex_auth(
         headers={
             "Content-Type": "application/json",
             "Accept": "application/json",
-            "User-Agent": "ccswap",
+            "User-Agent": USER_AGENT,
         },
         method="POST",
     )

@@ -13,6 +13,7 @@ import tempfile
 import time
 from dataclasses import dataclass
 from datetime import datetime
+from collections.abc import Callable
 from pathlib import Path
 
 from ccswap import macos_keychain, paths, spawn, usage_history
@@ -29,6 +30,7 @@ _AUTH_METHOD = "consumer"
 _RELATIVE_AUTH = Path(".gemini/antigravity-cli/antigravity-oauth-token")
 _SSH_KEYS = ("SSH_TTY", "SSH_CLIENT", "SSH_CONNECTION")
 _USAGE_TIMEOUT = 45
+_USAGE_PROMPT = "/usage"
 _POLL_SECONDS = 60
 _CLI_MISSING = (
     "Antigravity CLI is not installed. Install it from "
@@ -48,6 +50,10 @@ _USAGE_ERRORS = (
 
 class AgyError(ClaudeSwitchError):
     """A fixed, secret-free diagnostic suitable for every interface."""
+
+
+class _NativeUnavailable(AgyError):
+    """The live Antigravity login can't be read safely; saved accounts still can (#56)."""
 
 
 class _RecoveryRequired(AgyError):
@@ -426,7 +432,11 @@ class AgyAccountSwitcher:
         from ccswap.agy_autoswitch import gemini_windows  # it imports this module
         from ccswap.poll_policy import reset_sort_key
 
-        snapshot = self.accounts_snapshot()
+        error = None
+        try:
+            snapshot = self.accounts_snapshot()
+        except _NativeUnavailable as exc:
+            snapshot, error = self._cached_snapshot(), str(exc)
         accounts = list(snapshot.accounts)
         if sort:
             now = time.time()
@@ -444,13 +454,29 @@ class AgyAccountSwitcher:
                                   last_good_usage=account.usage.last_good,
                                   last_error=account.usage.last_error),
                               "error": account.usage.last_error}
-                             for account in accounts]}
+                             for account in accounts],
+                **({"error": error} if error else {})}
+
+    def _cached_snapshot(self) -> AccountsSnapshot:
+        """Saved accounts with their cached usage: no native read, no fetch, no write."""
+        with self._lock():
+            data = self._roster()
+            accounts = []
+            for number in sorted(data["accounts"], key=int):
+                entry = self._usage_entry(number, self._usage_cache(number), None, False, None)
+                accounts.append(AccountSnapshot(number, data["accounts"][number]["email"], "Antigravity", "",
+                                                False, "oauth", entry.recovery is None, entry))
+        return AccountsSnapshot(None, tuple(accounts), time.time())
 
     def list_accounts(self, json_output: bool = False, sort: str | None = None) -> dict:
         payload = self.list_payload(sort)
         if json_output:
             print(json.dumps(payload, indent=2))
-        elif not payload["accounts"]:
+            return payload
+        if payload.get("error"):
+            print(f"{payload['error']}. Showing saved accounts with cached usage; "
+                  "switching stays blocked until this is fixed (see docs/antigravity.md).")
+        if not payload["accounts"]:
             print("No managed Antigravity accounts")
         else:
             for account in payload["accounts"]:
@@ -515,7 +541,8 @@ class AgyAccountSwitcher:
 
     def _invoke_usage(self, number: str, credential: Credential, active: bool,
                       timeout: float = _USAGE_TIMEOUT, *, deadline: float | None = None,
-                      native_login: NativeLogin | None = None) -> dict:
+                      native_login: NativeLogin | None = None,
+                      prompt: str = _USAGE_PROMPT) -> dict:
         if deadline is None:
             deadline = time.monotonic() + timeout
         cached = self._usage_cache(number)
@@ -563,7 +590,9 @@ class AgyAccountSwitcher:
             result = None
             failure = None
             try:
-                result = spawn.run([binary, "-p", "/usage", "--output-format", "json"],
+                # A warm-up turn needs no slash commands; /usage is one.
+                extra = [] if prompt == _USAGE_PROMPT else ["--sandbox", "--disable-slash-commands"]
+                result = spawn.run([binary, "-p", prompt, "--output-format", "json", *extra],
                                    cwd=home, env=env, capture_output=True, text=True,
                                    stdin=subprocess.DEVNULL, timeout=timeout)
             except (OSError, subprocess.SubprocessError):
@@ -595,6 +624,8 @@ class AgyAccountSwitcher:
                 raise AgyError(failure)
             if result is None or result.returncode != 0:
                 raise AgyError("Antigravity usage command failed")
+            if prompt != _USAGE_PROMPT:
+                return {}
             try:
                 document = json.loads(result.stdout)
             except (ValueError, TypeError):
@@ -607,6 +638,31 @@ class AgyAccountSwitcher:
                 except OSError:
                     # Saved auth or a durable conflict copy already owns custody.
                     pass
+
+    def warm_up(self, number: str, email: str, prompt: str,
+                claim: Callable[[dict], bool]) -> bool:
+        """Send ``prompt`` as an inactive saved account through the usage custody path.
+
+        ``claim`` sees the account's usage cache under the custody lock and
+        returns True once it has recorded its own guard; only then does the child
+        start. A rotated token, a conflict or a crash takes the ``/usage`` route.
+        """
+        with self._lock():
+            deadline = time.monotonic() + _USAGE_TIMEOUT  # the roster and Keychain reads count too
+            data = self._roster()
+            if data["accounts"].get(number, {}).get("email") != email:
+                return False
+            # A rotation here would write the live Keychain login while agy sessions may refresh it too.
+            if self._matching(data, self._native().credential) == number:
+                return False
+            cached = self._usage_cache(number)
+            if cached["recovery"] is not None:
+                return False
+            saved = self._saved(number, data)
+            if not claim(cached):
+                return False
+            self._invoke_usage(number, saved, False, deadline=deadline, prompt=prompt)
+            return True
 
     def _usage_cache(self, number: str) -> dict:
         path = self.backup_dir / f"usage-{number}.json"
@@ -784,7 +840,10 @@ class AgyAccountSwitcher:
         with self._lock():
             deadline = time.monotonic() + _USAGE_TIMEOUT
             data = self._roster()
-            login = self._native() if data["accounts"] else None
+            try:
+                login = self._native() if data["accounts"] else None
+            except AgyError as exc:
+                raise _NativeUnavailable(str(exc)) from None
             active = self._matching(data, login.credential) if login else None
             accounts = []
             caches = {number: self._usage_cache(number) for number in data["accounts"]}

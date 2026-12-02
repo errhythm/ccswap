@@ -343,10 +343,10 @@ def _person_at_terminal(args: argparse.Namespace) -> bool:
 
 
 def _map_command(argv: list[str]) -> None:
-    """Handle `cswap map [NUM|EMAIL] [PATH]`.
+    """Handle `cswap map [NUM|EMAIL[,NUM|EMAIL...]] [PATH]`.
 
-    With no NUM|EMAIL, lists all mappings. Otherwise maps PATH (default: the
-    current directory) to the given account. Pre-dispatched before the main
+    With no account, lists all mappings. Otherwise maps PATH (default: the
+    current directory) to the given account(s), in fallback order. Pre-dispatched before the main
     parser for the same reason as `run` (the main parser's required
     mutually-exclusive group can't hold a positional subcommand).
     """
@@ -361,6 +361,8 @@ def _map_command(argv: list[str]) -> None:
         epilog="""
 Examples:
   ccswap map 2 ~/work/client-app
+  ccswap map 4,1 ~/work/client-app     # prefer 4, fall back to 1 when it is at its limit
+  ccswap map --add 3 ~/work/client-app # append a fallback to an existing mapping
   ccswap map user@example.com          # map the current directory
   ccswap map                           # list all mappings
         """,
@@ -368,14 +370,19 @@ Examples:
     parser.add_argument(
         "account",
         nargs="?",
-        metavar="NUM|EMAIL",
-        help="Account to map (number or email). Omit to list mappings.",
+        metavar="NUM|EMAIL[,...]",
+        help="Account(s) to map, comma-separated in fallback order. Omit to list mappings.",
     )
     parser.add_argument(
         "path",
         nargs="?",
         metavar="PATH",
         help="Directory to map (default: current directory)",
+    )
+    parser.add_argument(
+        "--add",
+        action="store_true",
+        help="Append the account(s) to the path's existing mapping instead of replacing it",
     )
     parser.add_argument("--debug", action="store_true", help="Enable debug logging")
     args = parser.parse_args(argv)
@@ -388,25 +395,31 @@ Examples:
             switcher.list_mappings()
             return
 
-        from ccswap.mappings import MappingStore, normalize_path
+        from ccswap.mappings import MappingStore, entry_accounts, normalize_path
 
         store = MappingStore(switcher.backup_dir)
-        account_num, email, org_uuid = switcher.resolve_account(args.account)
+        resolved = [
+            switcher.resolve_account(a.strip()) for a in args.account.split(",")
+        ]
         target = args.path or os.getcwd()
         if not os.path.isdir(target):
             warning(f"Warning: {target} is not an existing directory (mapping it anyway)")
         previous = store.get(target)
-        store.set(target, email, org_uuid)
+        prev_accounts = entry_accounts(previous) if previous else []
+        new = [(e, o or "") for _, e, o in resolved]
+        store.set_accounts(target, (prev_accounts if args.add else []) + new)
 
         shown = normalize_path(target)
-        if previous and previous.get("email") != email:
-            prev_email = previous.get("email")
-            print(
-                f"{accent('Mapped')} {shown} → Account-{account_num} ({email}) "
-                f"{muted(f'(was {prev_email})')}"
-            )
+        final = entry_accounts(store.get(target))
+        nums = {(e, o or ""): n for n, e, o in resolved}
+        label = ", ".join(
+            f"Account-{nums[a]} ({a[0]})" if a in nums else a[0] for a in final
+        )
+        if previous and not args.add and prev_accounts != final:
+            was = ", ".join(e for e, _ in prev_accounts)
+            print(f"{accent('Mapped')} {shown} → {label} {muted(f'(was {was})')}")
         else:
-            print(f"{accent('Mapped')} {shown} → Account-{account_num} ({email})")
+            print(f"{accent('Mapped')} {shown} → {label}")
     except ClaudeSwitchError as e:
         error(f"Error: {e}")
         sys.exit(1)
@@ -1930,6 +1943,7 @@ Commands:
   %(prog)s run <num|email> [-- ...]   run as an account, this terminal only
   %(prog)s run                        run the current dir's mapped account
   %(prog)s map <num|email> [path]     map a directory to an account
+  %(prog)s map 4,1 [path]             prefer 4, fall back to 1 (--add appends)
   %(prog)s map                        list directory mappings
   %(prog)s unmap [path]               remove a directory mapping
   %(prog)s alias <num|email> <name>   set a short alias for an account

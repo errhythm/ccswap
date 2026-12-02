@@ -64,6 +64,7 @@ class TestConfigList:
             "autoswitch.threshold7d",
             "autoswitch.modelThresholds",
             "autoswitch.antigravity",
+            "autoswitch.antigravityWarmup",
             "autoswitch.homeAccount",
             "ui.theme",
             "ui.orgTag",
