@@ -36,6 +36,7 @@ if TYPE_CHECKING:
 INTERVAL_S = 60.0
 RETRY_S = 600.0
 TIMEOUT_S = 60.0
+READ_WAIT_S = 10.0
 WINDOW_S = 5 * 60 * 60
 MAX_USAGE_AGE_S = 120.0
 EXPIRY_MARGIN_S = 60.0
@@ -124,12 +125,14 @@ def _send(auth: dict, base_url: str) -> int | None:
         responses_url(base_url), data=json.dumps(build_payload()).encode("utf-8"),
         headers=headers, method="POST",
     )
-    # The socket timeout bounds each wait; this bounds a stream that keeps sending.
+    # The socket timeout bounds each wait; the deadline bounds a stream that
+    # keeps sending. read1 returns per chunk, so the deadline is checked
+    # between chunks (read(n) would block until n bytes arrive).
     deadline = time.monotonic() + TIMEOUT_S
     try:
-        with urllib.request.urlopen(request, timeout=TIMEOUT_S) as response:
+        with urllib.request.urlopen(request, timeout=READ_WAIT_S) as response:
             # Let the turn finish; the body is never logged.
-            while response.read(65536) and time.monotonic() < deadline:
+            while response.read1(65536) and time.monotonic() < deadline:
                 pass
             return response.status
     except urllib.error.HTTPError as exc:

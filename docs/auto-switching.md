@@ -93,7 +93,7 @@ a hash of the ChatGPT workspace, user and email, and written before the
 request. Timeouts and other failures keep it for five hours plus the
 one-minute timeout, and so does a 403 (often a challenge page or a plan
 without Codex). Only a 401, which spends nothing, releases it. A response
-stream is read for at most one minute in total.
+stream is read for about one minute in total (each wait for data gives up after 10 seconds).
 A corrupt guard file stops warming rather than allowing a send. Response
 bodies are never logged.
 

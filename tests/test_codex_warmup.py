@@ -6,6 +6,7 @@ import base64
 import dataclasses
 import json
 import urllib.error
+import urllib.request
 from datetime import datetime, timezone
 from pathlib import Path
 
@@ -134,7 +135,7 @@ class FakeResponse:
     def __exit__(self, *exc):
         return False
 
-    def read(self, size=-1):
+    def read1(self, size=-1):
         return next(self.chunks, b"")
 
 
@@ -176,7 +177,7 @@ def test_sends_one_request_with_expected_shape(tmp_path, http):
     request, timeout, _ = calls[0]
     assert request.full_url == "https://chatgpt.com/backend-api/codex/responses"
     assert request.get_method() == "POST"
-    assert timeout == codex_warmup.TIMEOUT_S
+    assert timeout == codex_warmup.READ_WAIT_S
     headers = {k.lower(): v for k, v in request.header_items()}
     assert headers["authorization"].startswith("Bearer ")
     assert headers["chatgpt-account-id"] == "workspace-1"
@@ -340,6 +341,53 @@ def test_endless_stream_stops_at_deadline(monkeypatch):
     monkeypatch.setattr(codex_warmup.urllib.request, "urlopen", lambda *a, **k: endless)
     assert codex_warmup._send(_auth(), "https://chatgpt.com/backend-api") == 200
     assert next(clock) <= codex_warmup.TIMEOUT_S + 20
+
+
+def test_trickling_stream_stops_at_deadline(monkeypatch):
+    """A real chunked stream sending one byte every 50 ms over loopback: read(n)
+    would wait for n bytes and run past the deadline."""
+    import http.server
+    import threading
+    import time
+
+    stop = threading.Event()
+
+    class Trickle(http.server.BaseHTTPRequestHandler):
+        protocol_version = "HTTP/1.1"
+
+        def do_POST(self):
+            self.rfile.read(int(self.headers["Content-Length"]))
+            self.send_response(200)
+            self.send_header("Transfer-Encoding", "chunked")
+            self.end_headers()
+            # Ends after 3 s so a regression fails the test instead of hanging it.
+            ends = time.monotonic() + 3
+            while not stop.is_set() and time.monotonic() < ends:
+                self.wfile.write(b"1\r\nx\r\n")
+                self.wfile.flush()
+                time.sleep(0.05)
+            self.wfile.write(b"0\r\n\r\n")
+
+        def log_message(self, *args):
+            pass
+
+    server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Trickle)
+    server.daemon_threads = True
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    monkeypatch.setattr(codex_warmup, "TIMEOUT_S", 0.5)
+    # conftest blocks urlopen; a no-proxy opener reaches only this loopback server.
+    direct = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+    monkeypatch.setattr(codex_warmup.urllib.request, "urlopen", direct.open)
+    try:
+        started = time.monotonic()
+        status = codex_warmup._send(_auth(), f"http://127.0.0.1:{server.server_port}")
+        elapsed = time.monotonic() - started
+    finally:
+        stop.set()
+        server.shutdown()
+        server.server_close()
+    assert status == 200
+    assert elapsed < 2.0
 
 
 def test_http_error_response_is_closed(monkeypatch):
