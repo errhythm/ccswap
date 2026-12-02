@@ -189,6 +189,22 @@ class TestAliasTransfer:
                 assert seq["accounts"]["1"]["alias"] == "dev"
                 assert "alias" not in seq["accounts"]["2"]
 
+    def test_standby_round_trips_and_survives_force_import(self, temp_home: Path):
+        src = _linux_switcher(temp_home)
+        _seed_account(src, 1, "alice@example.com")
+        _seed_account(src, 2, "bob@example.com")
+        src.set_account_standby("1", True)
+
+        out_file = temp_home / "backup.cswap"
+        export_accounts(src, str(out_file))
+        by_email = {a["email"]: a for a in json.loads(out_file.read_text())["accounts"]}
+        assert by_email["alice@example.com"]["standby"] is True
+        assert "standby" not in by_email["bob@example.com"]
+
+        # --force over the same slots rebuilds each record from the export.
+        import_accounts(src, str(out_file), force=True)
+        assert src.standby_accounts() == [("1", "alice@example.com")]
+
     def test_import_alias_collision_with_local_drops_and_warns(self, temp_home: Path):
         dst_home = temp_home.parent / "dst"
         dst_home.mkdir()

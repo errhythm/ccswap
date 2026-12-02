@@ -4,10 +4,11 @@ from __future__ import annotations
 
 import base64
 import json
+from unittest.mock import patch
 
 import pytest
 
-from ccswap import codex
+from ccswap import cli, codex
 from ccswap.codex_usage import CodexUsageError
 from ccswap.exceptions import ConfigError, SwitchError
 
@@ -78,6 +79,19 @@ def test_add_refreshes_existing_account_in_place(switcher):
     listed = instance.list_accounts()
     assert [account["number"] for account in listed["accounts"]] == [1]
     assert json.loads((instance.credentials_dir / "account-1.json").read_text()) == refreshed
+
+
+def test_readd_of_the_same_login_keeps_its_standby_flag(switcher):
+    instance, home = switcher
+    _write_live(home, _auth("one@example.com", "account-one"))
+    instance.add_account(assume_yes=True)
+    instance.set_account_standby("1", True)
+    instance.add_account(assume_yes=True)
+    assert instance.standby_accounts() == [("1", "one@example.com")]
+    # A different login taking the slot does not inherit the flag.
+    _write_live(home, _auth("two@example.com", "account-two"))
+    instance.add_account(slot=1, assume_yes=True)
+    assert instance.standby_accounts() == []
 
 
 def test_switch_saves_the_currently_refreshed_auth_before_activating_target(switcher):
@@ -589,7 +603,7 @@ def strategy_accounts(switcher, monkeypatch):
 
     def configure(
         pcts, *, disabled=(), api_key=(), sentinel=(), resets=None,
-        active="1", unswitchable=(),
+        active="1", unswitchable=(), standby=(),
     ):
         accounts = []
         for account, pct in zip(base.accounts, pcts):
@@ -604,6 +618,7 @@ def strategy_accounts(switcher, monkeypatch):
                 account,
                 kind="api_key" if account.number in api_key else "oauth",
                 disabled=account.number in disabled,
+                standby=account.number in standby,
                 switchable=account.number not in unswitchable,
                 usage=entry,
             ))
@@ -1186,3 +1201,76 @@ def test_switch_log_goes_to_its_own_root_not_a_stale_handler(tmp_path, monkeypat
     assert not (tmp_path / "other").exists()
     assert (tmp_path / "mine" / "claude-swap.log").read_text().rstrip().endswith(
         "Switched codex from account 1 to 2")
+
+
+def test_standby_flag_round_trips_through_cli_list_and_json(switcher, capsys):
+    instance, home = switcher
+    for name in ("one", "two"):
+        _write_live(home, _auth(f"{name}@example.com", f"account-{name}"))
+        instance.add_account(assume_yes=True)
+    capsys.readouterr()
+
+    with patch("ccswap.cli.CodexAccountSwitcher", return_value=instance):
+        cli._codex_command(["standby", "2"])
+        assert "on standby" in capsys.readouterr().out
+        cli._codex_command(["standby"])
+        assert "two@example.com" in capsys.readouterr().out
+        cli._codex_command(["list", "--json"])
+        rows = json.loads(capsys.readouterr().out)["accounts"]
+        assert [row["standby"] for row in rows] == [False, True]
+        cli._codex_command(["list"])
+        assert capsys.readouterr().out.count("(standby)") == 1
+        assert instance.accounts_snapshot(fetch=set()).accounts[1].standby
+        assert instance.current_account_number() == "2"
+        assert instance.status(json_output=True)["standby"] is True
+        instance.status()
+        assert "(active) (standby)" in capsys.readouterr().out
+
+        cli._codex_command(["standby", "2", "--unset"])
+        capsys.readouterr()
+        cli._codex_command(["list", "--json"])
+        rows = json.loads(capsys.readouterr().out)["accounts"]
+        assert [row["standby"] for row in rows] == [False, False]
+        with pytest.raises(SystemExit):
+            cli._codex_command(["standby", "--unset"])
+
+
+def test_strategy_best_prefers_regular_over_standby_with_more_headroom(strategy_accounts):
+    instance = strategy_accounts([50, 30, 0, 90], standby=("3",))
+    result = instance.switch(strategy="best", json_output=True)
+    assert result["to"]["number"] == 2
+
+
+def test_strategy_stays_on_a_regular_account_with_room_instead_of_a_reserve(strategy_accounts):
+    instance = strategy_accounts([50, 60, 0, 70], standby=("3",))
+    result = instance.switch(strategy="best", json_output=True)
+    assert not result["switched"]
+    assert "standby accounts are skipped" in result["message"].lower()
+    assert instance.current_account_number() == "1"
+
+
+def test_strategy_takes_standby_once_no_regular_account_is_under_the_threshold(strategy_accounts):
+    # Default threshold 90: every regular account has room left but is over it.
+    instance = strategy_accounts([92, 95, 10, 96], standby=("3",))
+    assert instance.switch(strategy="best", json_output=True)["to"]["number"] == 3
+
+
+def test_a_regular_account_under_its_own_weekly_line_keeps_the_reserve_unused(strategy_accounts):
+    # threshold 90 but threshold7d 95: 92% weekly is still under its line.
+    instance = strategy_accounts([92, 95, 10, 96], standby=("3",))
+    from ccswap.settings import set_setting
+
+    set_setting(instance.backup_dir, "autoswitch.threshold7d", "95")
+    assert not instance.switch(strategy="best", json_output=True)["switched"]
+    assert instance.current_account_number() == "1"
+
+
+def test_a_disabled_current_account_does_not_hold_back_the_reserve(strategy_accounts):
+    instance = strategy_accounts([50, 100, 10, 100], disabled=("1",), standby=("3",))
+    assert instance.switch(strategy="next-available", json_output=True)["to"]["number"] == 3
+
+
+@pytest.mark.parametrize("strategy", ["best", "next-available", "consume-first"])
+def test_strategy_lands_on_standby_when_current_and_regulars_are_spent(strategy_accounts, strategy):
+    instance = strategy_accounts([100, 100, 10, 100], standby=("3",))
+    assert instance.switch(strategy=strategy, json_output=True)["to"]["number"] == 3

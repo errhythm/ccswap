@@ -99,6 +99,9 @@ ccswap add --alias dev           # Add account and give it a short alias
 ccswap remove 2                  # Remove an account
 ccswap disable 2                 # Hold an account out of auto-rotation (keeps its login)
 ccswap enable 2                  # Return a disabled account to rotation
+ccswap standby 3                 # Use account 3 only when no regular account qualifies
+ccswap standby 3 --unset         # Make it a regular account again
+ccswap standby                   # List standby accounts (ccswap codex standby / ccswap agy standby for the others)
 ccswap alias 2 dev               # Give an account a short alias (usable anywhere NUM|EMAIL is)
 ccswap alias 2 --unset           # Remove an account's alias
 ccswap alias                     # List all aliases

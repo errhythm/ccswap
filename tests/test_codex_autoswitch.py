@@ -445,3 +445,112 @@ def test_engine_notifies_with_its_provider(tmp_path, engine_cls, provider):
     engine._emit(ErrorEvent(message="boom"))
     assert sent == [(provider, provider)]
     assert engine_cls(switcher, AutoSwitchSettings(), lambda _e: None, dry_run=True)._notifier is None
+
+
+def _standby(account: AccountSnapshot) -> AccountSnapshot:
+    return replace(account, standby=True)
+
+
+def _tick(tmp_path, accounts, monkeypatch, **settings):
+    monkeypatch.setattr("ccswap.codex.is_codex_running", lambda: False)
+    switcher = FakeCodexSwitcher(tmp_path, accounts)
+    events = []
+    engine = CodexAutoSwitchEngine(
+        switcher, AutoSwitchSettings(**settings), events.append, clock=lambda: 1000
+    )
+    return engine.tick(), switcher, events
+
+
+def test_standby_loses_to_a_regular_account_that_has_more_room(tmp_path, monkeypatch):
+    outcome, switcher, _ = _tick(tmp_path, (
+        _account("1", 95, active=True), _account("2", 60), _standby(_account("3", 5)),
+    ), monkeypatch)
+    assert outcome is TickOutcome.SWITCHED
+    assert switcher.switched_to == ["2"]
+
+
+def test_standby_loses_under_consume_first_even_when_it_resets_sooner(tmp_path, monkeypatch):
+    outcome, switcher, _ = _tick(tmp_path, (
+        _weekly_account("1", 95, 4000, active=True),
+        _weekly_account("2", 60, 3000),
+        _standby(_weekly_account("3", 5, 2000)),
+    ), monkeypatch, strategy="consume-first")
+    assert outcome is TickOutcome.SWITCHED
+    assert switcher.switched_to == ["2"]
+
+
+def test_standby_is_chosen_when_every_regular_account_is_over_its_line(tmp_path, monkeypatch):
+    for strategy in ("best", "consume-first"):
+        (tmp_path / strategy).mkdir()  # own state file, so no cooldown carries over
+        outcome, switcher, _ = _tick(tmp_path / strategy, (
+            _weekly_account("1", 95, 4000, active=True),
+            _weekly_account("2", 95, 3000),
+            _standby(_weekly_account("3", 20, 5000)),
+        ), monkeypatch, strategy=strategy)
+        assert outcome is TickOutcome.SWITCHED
+        assert switcher.switched_to == ["3"]
+
+
+def test_regular_account_with_room_beats_standby_at_the_limit_escape(tmp_path, monkeypatch):
+    # A regular account over its line but with room still outranks a healthier standby.
+    outcome, switcher, _ = _tick(tmp_path, (
+        _account("1", 100, active=True), _account("2", 96), _standby(_account("3", 30)),
+    ), monkeypatch)
+    assert outcome is TickOutcome.SWITCHED
+    assert switcher.switched_to == ["2"]
+
+
+# (active, 2, 3) as (pct, weekly reset) at clock 1000, and main's pick per strategy.
+_NO_STANDBY_CASES = {
+    "at-limit": (((100, 4000), (96, 2000), (30, 5000)), {"best": "3", "consume-first": "2"}),
+    "proactive": (((96, 4000), (60, 3000), (20, 5000)), {"best": "3", "consume-first": "2"}),
+    "below-line": (((50, 4000), (40, 2000), (10, 5000)), {"best": None, "consume-first": "2"}),
+}
+
+
+@pytest.mark.parametrize("strategy", ["best", "consume-first"])
+@pytest.mark.parametrize("case", sorted(_NO_STANDBY_CASES))
+def test_no_standby_flags_pick_exactly_what_main_picks(tmp_path, monkeypatch, case, strategy):
+    from tests.test_agy_autoswitch import FakeAgySwitcher, NOW, _account as agy_account, _usage, _engine
+
+    rows, picks = _NO_STANDBY_CASES[case]
+    expected = [picks[strategy]] if picks[strategy] else []
+    _, switcher, _ = _tick(tmp_path, tuple(
+        _weekly_account(str(n), pct, reset, active=n == 1) for n, (pct, reset) in enumerate(rows, 1)
+    ), monkeypatch, strategy=strategy)
+    assert switcher.switched_to == expected
+    agy = FakeAgySwitcher(tmp_path / "agy", tuple(
+        agy_account(str(n), _usage(pct, weekly_reset=NOW + reset), active=n == 1)
+        for n, (pct, reset) in enumerate(rows, 1)
+    ))
+    _engine(agy, [], strategy=strategy).tick()
+    assert agy.switched_to == expected
+
+
+def test_consume_first_never_nudges_a_healthy_regular_account_onto_standby(tmp_path, monkeypatch):
+    outcome, switcher, events = _tick(tmp_path, (
+        _weekly_account("1", 20, 4000, active=True),
+        _standby(_weekly_account("2", 5, 2000)),
+    ), monkeypatch, strategy="consume-first")
+    assert outcome is not TickOutcome.SWITCHED
+    assert not switcher.switched_to
+
+
+def test_active_standby_is_not_pushed_back_while_below_its_line(tmp_path, monkeypatch):
+    outcome, switcher, _ = _tick(tmp_path, (
+        _standby(_account("1", 50, active=True)), _account("2", 5),
+    ), monkeypatch)
+    assert outcome is TickOutcome.NO_ACTION
+    assert not switcher.switched_to
+
+
+def test_agy_engine_shares_the_standby_ordering(tmp_path):
+    from tests.test_agy_autoswitch import FakeAgySwitcher, _account as agy_account, _usage, _engine
+
+    switcher = FakeAgySwitcher(tmp_path, (
+        agy_account("1", _usage(99.8, 12), active=True),
+        replace(agy_account("2", _usage(1, 1)), standby=True),
+        agy_account("3", _usage(60, 1)),
+    ))
+    assert _engine(switcher, [], strategy="best").tick() is TickOutcome.SWITCHED
+    assert switcher.switched_to == ["3"]

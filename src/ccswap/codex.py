@@ -48,6 +48,7 @@ from ccswap.oauth import account_headroom, format_reset, relevant_windows
 from ccswap.paths import get_backup_root
 from ccswap.poll_policy import parse_reset_ts, reset_sort_key
 from ccswap.reset_credit_display import reset_credit_display
+from ccswap.settings import gate_thresholds, load_settings
 from ccswap.printer import accent, dimmed, warning
 from ccswap.process_detection import is_codex_running
 from ccswap.usage_store import SERVE_TTL_S, UsageEntry
@@ -584,6 +585,8 @@ class CodexAccountSwitcher:
                     raise SwitchError("Codex login changed; retry")
                 remove_usage_locked(self.provider_dir, number)
                 self._write_json(self._credential_path(number), live_auth)
+            # Re-adding the same saved login keeps its standby flag, as Claude's add does.
+            standby = {"standby": True} if occupant and number == existing and occupant.get("standby") else {}
             data["accounts"][number] = {
                 "email": email,
                 "accountId": account_id,
@@ -591,6 +594,7 @@ class CodexAccountSwitcher:
                 "planType": plan_type,
                 "added": _timestamp(),
                 "usageGeneration": uuid.uuid4().hex,
+                **standby,
             }
             data["activeAccountNumber"] = int(number)
             self._write_sequence(data)
@@ -1010,8 +1014,35 @@ class CodexAccountSwitcher:
                 "No active managed ChatGPT login to compare; staying put.",
             )
         else:
-            selection = selectors[strategy](current, others)
+            selection = self._select_regular_first(selectors[strategy], current, others)
         return self._finish_strategy_switch(current, strategy, selection, json_output)
+
+    def _select_regular_first(self, select, current: AccountSnapshot, others: list) -> tuple:
+        """Run a strategy selector over regular accounts first, standby ones only behind them."""
+        regular = [a for a in others if not a.standby]
+        selection = select(current, regular)
+        if selection[0] is None and len(regular) < len(others):
+            reserve = select(current, [a for a in others if a.standby])
+            # Same rule as auto: a standby only when no regular account has room.
+            if not any(map(self._has_room, [a for a in (current, *regular) if not (a.standby or a.disabled)])):
+                if reserve[0] is not None:
+                    selection = reserve
+            elif reserve[0] is not None:
+                selection = (
+                    None, "already-best",
+                    "Standby accounts are skipped while a regular account has room; staying put.",
+                )
+        return selection
+
+    def _has_room(self, account: AccountSnapshot) -> bool:
+        """Headroom left, and each window under its own threshold (Weekly takes the 7d line)."""
+        usage = self._strategy_usage(account)
+        headroom = account_headroom(usage)
+        if headroom is None or headroom <= 0:
+            return False
+        gates = gate_thresholds(load_settings(self.backup_dir))
+        return all(pct < gates.for_label("7d" if label == "Weekly" else label)
+                   for label, pct, _ in relevant_windows(usage))
 
     def _finish_strategy_switch(
         self,
@@ -1079,6 +1110,29 @@ class CodexAccountSwitcher:
                 record.pop("disabled", None)
             self._write_sequence(data)
         print(f"{verb.capitalize()} Codex Account {number} ({email}).")
+
+    def set_account_standby(self, identifier: str, standby: bool) -> tuple[str, str]:
+        """Flag a Codex account as a reserve, or make it regular again.
+
+        A standby account is an auto-switch and ``switch --strategy`` target
+        only when no regular account qualifies. Idempotent; returns
+        ``(number, email)``.
+        """
+        with FileLock(self.lock_file):
+            data = self._read_sequence()
+            number = self._resolve(identifier, data)
+            record = data["accounts"][number]
+            if bool(record.get("standby")) != standby:
+                if standby:
+                    record["standby"] = True
+                else:
+                    record.pop("standby", None)
+                self._write_sequence(data)
+            return number, record.get("email", "")
+
+    def standby_accounts(self) -> list[tuple[str, str]]:
+        accounts = self._read_sequence()["accounts"]
+        return [(n, accounts[n].get("email", "")) for n in sorted(accounts, key=int) if accounts[n].get("standby")]
 
     def clear_poll_policy_inputs(self) -> None:
         """No-op: Codex usage polling has no persisted poll plan to pin.
@@ -1154,6 +1208,7 @@ class CodexAccountSwitcher:
             "email": account.get("email") if account else None,
             "planType": plan_type,
             "label": codex_org_label(plan_type),
+            "standby": bool(account and account.get("standby")),
         }
         payload["sessions"] = [{"number": int(n), "session": self._session_status(n)}
                                for n in sorted(data["accounts"], key=int)]
@@ -1161,7 +1216,8 @@ class CodexAccountSwitcher:
             print(json.dumps(payload, indent=2))
         elif account:
             tag = f" [{codex_org_label(plan_type)}]" if plan_type else ""
-            print(f"Codex Account {number}: {account['email']}{tag} (active)")
+            standby = " (standby)" if payload["standby"] else ""
+            print(f"Codex Account {number}: {account['email']}{tag} (active){standby}")
         else:
             print("No managed Codex account is currently active")
         if not json_output:
@@ -1195,6 +1251,7 @@ class CodexAccountSwitcher:
                     "label": codex_org_label(plan),
                     "active": number == active,
                     "disabled": bool(account.get("disabled")),
+                    "standby": bool(account.get("standby")),
                     "session": self._session_status(number),
                     **usage_row_fields(
                         entry.decision_value(), usage_fetched_at=entry.fetched_at,
@@ -1227,6 +1284,7 @@ class CodexAccountSwitcher:
             for account in accounts:
                 marker = " ● active" if account["active"] else ""
                 marker += " (disabled)" if account["disabled"] else ""
+                marker += " (standby)" if account["standby"] else ""
                 marker += " (capture pending)" if account["session"]["capturePending"] else ""
                 # Prefer the plan label (e.g. "Codex Team"); fall back to the
                 # auth mode for API-key logins or backups added before planType
@@ -1566,6 +1624,7 @@ class CodexAccountSwitcher:
                             and effective[number]["custody"] in ("none", "quiescent")),
                 usage=entries[number],
                 disabled=bool(account.get("disabled")),
+                standby=bool(account.get("standby")),
             )
             for number, account in sorted(data["accounts"].items(), key=lambda item: int(item[0]))
         )

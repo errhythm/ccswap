@@ -61,14 +61,14 @@ def rank_target(
             if strategy == "consume-first"
             else switcher._select_best_switchable
         )
-        return select(active.number, models, usage)[0]
+        return switcher._select_with_standby(select, active.number, models, usage)[0]
     # Codex: the same candidate filter as CodexAccountSwitcher._switch_with_strategy.
     others = [
         a for a in sorted(snap.accounts, key=lambda a: int(a.number))
         if a.number != active.number and a.switchable and not a.disabled and a.kind == "oauth"
     ]
     select = switcher._select_consume_first if strategy == "consume-first" else switcher._select_best
-    return select(active, others)[0]
+    return switcher._select_regular_first(select, active, others)[0]
 
 
 def _eta(raw: dict, fetched_at: float | None) -> float | None:

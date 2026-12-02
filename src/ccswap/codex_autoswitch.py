@@ -269,6 +269,8 @@ class CodexAutoSwitchEngine:
             ):
                 continue
             if trigger == "consume-first":
+                if account.standby:
+                    continue  # a reserve is never a below-the-line nudge target
                 reset = resets[account.number]
                 if (
                     candidate_pct >= self.settings.threshold
@@ -282,6 +284,10 @@ class CodexAutoSwitchEngine:
             qualifying.sort(
                 key=lambda item: resets[item[1]] or float("inf")
             )
+
+        # Any regular account with room outranks every standby one; stable, so
+        # without standby accounts the order above is untouched.
+        qualifying.sort(key=lambda item: accounts[item[1]].standby)
 
         if not qualifying:
             if below_threshold:
