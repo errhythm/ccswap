@@ -57,6 +57,7 @@ class TestCheckForUpdate:
         assert result is not None
         assert "0.4.0" in result
         assert "0.3.2" in result
+        assert mock_urlopen.call_args.args[0].get_header("User-agent").startswith("ccswap/")
 
     @patch("ccswap.update_check.urllib.request.urlopen")
     def test_already_on_latest(self, mock_urlopen, tmp_path, monkeypatch):

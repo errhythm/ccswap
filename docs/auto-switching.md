@@ -26,6 +26,8 @@ ccswap auto                     # keep running for automatic warming
 Disable it with `ccswap config set autoswitch.warmupFiveHour false`. Restart
 an already running auto process after changing this setting. It is **off by
 default**, applies only to Claude, and sends real subscription requests.
+Antigravity has its own switch, `autoswitch.antigravityWarmup`; see
+[Antigravity accounts](antigravity.md#five-hour-warm-up).
 The fixed prompt is `Reply OK.`, using the `haiku` model alias and one turn;
 Claude Code's normal request overhead still applies. It does not create
 additional quota or promise that every model-specific window will start.

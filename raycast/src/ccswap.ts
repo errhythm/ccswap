@@ -73,7 +73,8 @@ export function parseList(stdout: string): ProviderData[] {
       label: e.label ?? e.id,
       strategies: e.capabilities?.strategies ?? [],
       restartAfterSwitch: e.capabilities?.restartAfterSwitch ?? false,
-      accounts: e.error ? [] : rows(e),
+      // A degraded provider can still list its saved accounts beside the warning.
+      accounts: rows(e),
       error: e.error ?? undefined,
     }));
   }
