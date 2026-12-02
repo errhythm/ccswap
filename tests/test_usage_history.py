@@ -63,6 +63,17 @@ def test_reset_jitter_is_not_a_change_and_keeps_one_cycle(tmp_path):
     assert p["ratePctPerDay"] == pytest.approx(12 / (4 / 24))
 
 
+def test_reset_jitter_across_a_minute_boundary_is_one_window(tmp_path):
+    # Codex resets land on any second; a few seconds of jitter can cross :30 and round apart.
+    for i, (pct, reset) in enumerate(((10.0, "29.8"), (10.0, "30.3"), (16.0, "29.9"), (22.0, "30.4"))):
+        jittered = {"seven_day": {"pct": pct, "resets_at": f"2027-01-20T00:00:{reset}Z"}}
+        _record(tmp_path, jittered, now=NOW + i * 3600, prev=None)
+    rows = _rows(tmp_path / "history")
+    assert [r["windows"]["7d"]["pct"] for r in rows] == [10.0, 16.0, 22.0]
+    (p,) = usage_history.project(rows, NOW + 3 * 3600)
+    assert p["ratePctPerDay"] == pytest.approx(12 / (3 / 24))
+
+
 def test_each_account_has_its_own_last_row(tmp_path):
     assert _record(tmp_path, ident="a", number=1)
     assert _record(tmp_path, ident="b", number=2)

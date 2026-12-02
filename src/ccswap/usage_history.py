@@ -54,6 +54,19 @@ def _minute(resets_at: object) -> object:
     return datetime.fromtimestamp(round(ts / 60) * 60, timezone.utc).isoformat()
 
 
+# Same tolerance as statusline.RESET_MATCH_S: resets this close are one window.
+RESET_MATCH_S = 120.0
+
+
+def _same_reset(a: object, b: object) -> bool:
+    """Whether two ``resets_at`` values name the same window, despite jitter."""
+    if a == b:
+        return True
+    ta = _resets_at_ts(a) if isinstance(a, str) else None
+    tb = _resets_at_ts(b) if isinstance(b, str) else None
+    return ta is not None and tb is not None and abs(ta - tb) <= RESET_MATCH_S
+
+
 def _windows(provider: str, usage: dict) -> dict[str, dict]:
     """Label -> ``{"pct", "resets_at"}`` for the 5h and weekly windows only."""
     found: dict[str, dict] = {}
@@ -131,6 +144,14 @@ def record(
         directory.mkdir(mode=0o700, exist_ok=True)
         path = directory / _month_file(now)
         last = _last_row(path, provider, number, ident)
+        if last is not None and isinstance(last.get("windows"), dict):
+            # Keep the stored reset when the new one is the same window, jittered
+            # across a minute boundary, so it neither counts as a change nor splits a cycle.
+            for label, window in windows.items():
+                before = last["windows"].get(label)
+                if isinstance(before, dict) and _same_reset(
+                        before.get("resets_at"), window["resets_at"]):
+                    window["resets_at"] = before.get("resets_at")
         if (last is not None and last.get("windows") == windows
                 and now - float(last.get("t") or 0) < HEARTBEAT_S):
             return False
@@ -204,7 +225,7 @@ def project(rows: list[dict], now: float) -> list[dict]:
         points.sort(key=lambda p: p[0])
         t_last, pct_last, resets_at, account = points[-1]
         ident = who if isinstance(who, str) else None
-        cycle = [p for p in points if p[2] == resets_at]
+        cycle = [p for p in points if _same_reset(p[2], resets_at)]
         span = cycle[-1][0] - cycle[0][0]
         rate = (cycle[-1][1] - cycle[0][1]) / (span / 86400) if span >= 3600 else None
         reset_ts = _resets_at_ts(resets_at)
