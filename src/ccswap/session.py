@@ -684,7 +684,7 @@ def pick_mapped_slot(
     if len(slots) == 1:
         return slots[0], None
     switchable = set(switcher.switchable_account_numbers())
-    # `run` refuses API-key accounts, so only the first mapped one is ever launched as-is.
+    # `run` refuses API-key accounts, so never pick one over a later OAuth account.
     cands = [s for s in slots if s in switchable and switcher.account_kind_for(s) != "api_key"]
     if not cands:  # an explicit mapping to a disabled account still runs
         return slots[0], None
