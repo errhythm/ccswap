@@ -8173,6 +8173,13 @@ class ClaudeAccountSwitcher:
             == oauth.credential_fingerprint(original_creds)
         ):
             return ("own-family", None)
+        if backup and self._ahead_unwritten.get((current_account, current_email)) == (
+            oauth.credential_fingerprint(original_creds),
+            oauth.credential_fingerprint(backup),
+        ):
+            # Live holds the pair refresh-ahead spent; the backup holds its
+            # only saved successor. Keep the backup.
+            return ("own-superseded", None)
         live_oauth = oauth.extract_oauth_data(original_creds)
         if live_oauth is not None and not (
             live_oauth.get("accessToken") or live_oauth.get("refreshToken")

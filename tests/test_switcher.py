@@ -15423,6 +15423,27 @@ class TestBackupPreservesNewerSlotLogin:
             )
         assert (kind, foreign) == ("own-superseded", None)
 
+    def test_switching_away_keeps_refresh_aheads_stranded_successor(
+        self, temp_home, mock_claude_config, sample_sequence_data,
+    ):
+        """Refresh-ahead saved the successor only to the backup; live still
+        holds the spent pair, whose access token resolves to this slot."""
+        switcher, _creds_store, _configs = self._setup_two_accounts(
+            temp_home, sample_sequence_data,
+        )
+        spent = self._creds("rt-spent", 1_000_000_000_000)
+        successor = self._creds("rt-successor", 1_000_000_000_000)
+        switcher._ahead_unwritten[("1", "test@example.com")] = (
+            oauth.credential_fingerprint(spent), oauth.credential_fingerprint(successor),
+        )
+        with patch.object(switcher, "_read_account_credentials", return_value=successor):
+            kind, foreign = switcher._classify_outgoing_credential(
+                "1", "test@example.com", spent,
+                {"live": spent, "resolved": self._RESOLVER},
+                switcher._get_sequence_data(),
+            )
+        assert (kind, foreign) == ("own-superseded", None)
+
 
 class TestStandbyAccount:
     """`standby` flag: list display, `switch --strategy`, flag persistence."""
