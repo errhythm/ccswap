@@ -577,6 +577,8 @@ class ClaudeAccountSwitcher:
         # fingerprint). Licenses one no-POST restore while live still holds
         # exactly the spent lineage.
         self._ahead_unwritten: dict[tuple[str, str], tuple[str, str]] = {}
+        # Refresh tokens refresh-ahead consumed but could save nowhere.
+        self._ahead_spent: set[tuple[str, str, str]] = set()
 
         # Definitive ownership verdicts for credential lineages, keyed by
         # _lineage_key (slot, caller email, stored email, org, uuid,
@@ -5227,6 +5229,13 @@ class ClaudeAccountSwitcher:
             oauth.credential_fingerprint(creds), backup_fp
         )
         restore_only = lead_ms is not None and own_unwritten
+        if lead_ms is not None and {
+            (account_num, email, oauth.credential_fingerprint(creds)),
+            (account_num, email, backup_fp),
+        } & self._ahead_spent:
+            # Both stores still hold a pair we already POSTed; sending it
+            # again could revoke the lineage. Leave it to the expiry path.
+            return _defer(None)
         if lead_ms is not None and not attributable and not restore_only:
             # The live token still works for every running session; restoring
             # the backup over it, or POSTing a lineage we can't attribute, is
@@ -5640,6 +5649,13 @@ class ClaudeAccountSwitcher:
                                     oauth.credential_fingerprint(live),
                                     oauth.credential_fingerprint(working),
                                 )
+                            elif posted:
+                                # Nothing to restore from: no quick retry.
+                                self._ahead_spent.add((
+                                    account_num, email,
+                                    oauth.credential_fingerprint(refresh_input),
+                                ))
+                                return FetchRecord(error="unpersisted")
                             return FetchRecord(error="live-write-failed")
                         # Live still holds the dead token — don't serve
                         # usage for a credential CC can't currently use.

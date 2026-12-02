@@ -3982,7 +3982,8 @@ class TestRefreshActiveAhead:
             yield
 
     def _run(self, sample_sequence_data, live, *, under_lock=None, backup=None,
-             degraded=False, refresh=None, write_live_effect=None, switcher=None):
+             degraded=False, refresh=None, write_live_effect=None, switcher=None,
+             write_backup_effect=None):
         if switcher is None:
             sample_sequence_data["accounts"]["1"]["email"] = "test@example.com"
             switcher = ClaudeAccountSwitcher()
@@ -4001,7 +4002,8 @@ class TestRefreshActiveAhead:
                           return_value=live if backup is None else backup), \
              patch.object(switcher, "_write_credentials",
                           side_effect=write_live_effect) as write_live, \
-             patch.object(switcher, "_write_account_credentials") as write_backup, \
+             patch.object(switcher, "_write_account_credentials",
+                          side_effect=write_backup_effect) as write_backup, \
              patch("ccswap.oauth.try_refresh_oauth_credentials", refresh):
             status = switcher.refresh_active_ahead(
                 "1", "test@example.com", self._LEAD_MS
@@ -4128,6 +4130,27 @@ class TestRefreshActiveAhead:
         write_backup.assert_called_once_with("1", "test@example.com", self._REFRESHED)
         assert write_live.call_count == 3
         return live
+
+    def test_a_successor_saved_nowhere_is_never_posted_again(
+        self, temp_home: Path, mock_claude_config: Path, sample_sequence_data: dict
+    ):
+        """POST succeeds but both stores refuse the write: both still hold
+        the spent pair, so later passes defer instead of sending it again."""
+        live = self._creds(20)
+        (status, _), refresh, write_live, _ = self._run(
+            sample_sequence_data, live, write_live_effect=TimeoutError("keychain"),
+            write_backup_effect=OSError("disk"),
+        )
+        assert status == "unpersisted"
+        refresh.assert_called_once()
+        assert self.switcher._ahead_unwritten == {}
+        (status, _), refresh, write_live, write_backup = self._run(
+            sample_sequence_data, live, switcher=self.switcher,
+        )
+        assert status == "deferred"
+        refresh.assert_not_called()
+        write_live.assert_not_called()
+        write_backup.assert_not_called()
 
     def test_a_stranded_successor_is_restored_without_a_post(
         self, temp_home: Path, mock_claude_config: Path, sample_sequence_data: dict

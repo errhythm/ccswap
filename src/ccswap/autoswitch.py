@@ -1030,6 +1030,7 @@ class AutoSwitchEngine:
         elif status in ("busy", "live-write-failed"):
             # No POST behind a busy lock; an unwritten successor retries as a
             # no-POST restore. Neither should wait out the lead time.
+            # ("unpersisted" has nothing to restore and falls through.)
             self._ahead_wake_at = now + (60.0 if status == "busy" else 30.0)
             self._ahead_next_at[number] = (self._ahead_wake_at, True)
             log = _logger.info if status == "busy" else _logger.warning
