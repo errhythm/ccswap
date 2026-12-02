@@ -439,7 +439,8 @@ class AgyAccountSwitcher:
         for number, account in sorted(data["accounts"].items(), key=lambda pair: int(pair[0])):
             self._saved(number, data)
             accounts.append({"number": int(number), "email": account["email"],
-                             "authMode": _AUTH_METHOD, "active": number == active})
+                             "authMode": _AUTH_METHOD, "active": number == active,
+                             "standby": bool(account.get("standby"))})
         return {"provider": "agy", "activeAccountNumber": int(active) if active else None, "accounts": accounts}
 
     def list_payload(self, sort: str | None = None) -> dict:
@@ -492,11 +493,13 @@ class AgyAccountSwitcher:
             listing = self._list(self._roster())
         active = next((account for account in listing["accounts"] if account["active"]), None)
         payload = {"provider": "agy", "activeAccountNumber": listing["activeAccountNumber"],
-                   "email": active["email"] if active else None}
+                   "email": active["email"] if active else None,
+                   "standby": bool(active and active["standby"])}
         if json_output:
             print(json.dumps(payload, indent=2))
         else:
-            print(f"Active Antigravity: {active['email']}" if active else "No managed Antigravity account is active")
+            standby = " (standby)" if payload["standby"] else ""
+            print(f"Active Antigravity: {active['email']}{standby}" if active else "No managed Antigravity account is active")
         return payload
 
     def _persist_refresh(self, number: str, baseline: Credential, refreshed: Credential) -> None:

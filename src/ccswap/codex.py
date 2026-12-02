@@ -1208,6 +1208,7 @@ class CodexAccountSwitcher:
             "email": account.get("email") if account else None,
             "planType": plan_type,
             "label": codex_org_label(plan_type),
+            "standby": bool(account and account.get("standby")),
         }
         payload["sessions"] = [{"number": int(n), "session": self._session_status(n)}
                                for n in sorted(data["accounts"], key=int)]
@@ -1215,7 +1216,8 @@ class CodexAccountSwitcher:
             print(json.dumps(payload, indent=2))
         elif account:
             tag = f" [{codex_org_label(plan_type)}]" if plan_type else ""
-            print(f"Codex Account {number}: {account['email']}{tag} (active)")
+            standby = " (standby)" if payload["standby"] else ""
+            print(f"Codex Account {number}: {account['email']}{tag} (active){standby}")
         else:
             print("No managed Codex account is currently active")
         if not json_output:

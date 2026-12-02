@@ -1221,6 +1221,10 @@ def test_standby_flag_round_trips_through_cli_list_and_json(switcher, capsys):
         cli._codex_command(["list"])
         assert capsys.readouterr().out.count("(standby)") == 1
         assert instance.accounts_snapshot(fetch=set()).accounts[1].standby
+        assert instance.current_account_number() == "2"
+        assert instance.status(json_output=True)["standby"] is True
+        instance.status()
+        assert "(active) (standby)" in capsys.readouterr().out
 
         cli._codex_command(["standby", "2", "--unset"])
         capsys.readouterr()

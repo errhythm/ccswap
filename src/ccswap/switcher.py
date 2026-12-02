@@ -7105,6 +7105,7 @@ class ClaudeAccountSwitcher:
             print(
                 f"{bolded('Status:')} {accent(f'Account-{account_num}')} "
                 f"({current_email}{tag})"
+                + (dimmed(" (standby)") if self._standby_from_data(data, account_num) else "")
             )
             print(f"  {dimmed(f'Total managed accounts: {total}')}")
             entry, login_expires_at = self._active_account_usage(

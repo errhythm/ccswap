@@ -1732,6 +1732,9 @@ def test_standby_round_trips_through_cli_list_and_json(provider, capsys):
     assert [row["standby"] for row in rows] == [False, True]
     provider.list_accounts()
     assert capsys.readouterr().out.count("(standby)") == 1
+    assert provider.status(json_output=True)["standby"] is True  # account 2 is the native login
+    provider.status()
+    assert "(standby)" in capsys.readouterr().out
 
     cli._provider_command(spec, ["standby", "2", "--unset"])
     assert "regular account again" in capsys.readouterr().out

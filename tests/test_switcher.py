@@ -15193,6 +15193,12 @@ class TestStandbyAccount:
         usage = {"1": self._usage(92), "2": self._usage(95), "3": self._usage(10)}
         assert self._switch(s, strategy, usage) == 3
 
+    def test_a_regular_account_over_its_line_but_not_spent_still_beats_standby(self, temp_home):
+        # Documented in auto-switching.md: the reserve waits until regulars are spent or tied.
+        s = self._three(temp_home)
+        usage = {"1": self._usage(97), "2": self._usage(93), "3": self._usage(20)}
+        assert self._switch(s, "best", usage) == 2
+
     @pytest.mark.parametrize("strategy", ["best", "consume-first", "next-available"])
     def test_strategy_lands_on_standby_when_current_and_regulars_are_at_the_limit(
         self, temp_home, strategy
@@ -15227,6 +15233,18 @@ class TestStandbyAccount:
         assert s._build_status_payload()["active"]["standby"] is True
         s.set_account_standby("1", False)
         assert s._build_status_payload()["active"]["standby"] is False
+
+    def test_status_text_marks_a_standby_active_account(self, temp_home, capsys):
+        s = self._three(temp_home, standby="1")
+        capsys.readouterr()
+        with patch.object(s, "_active_account_usage", return_value=(None, None)), \
+             patch("ccswap.switcher._usage_entry_lines", return_value=[]):
+            s.status()
+            assert "(standby)" in capsys.readouterr().out
+            s.set_account_standby("1", False)
+            capsys.readouterr()
+            s.status()
+        assert "(standby)" not in capsys.readouterr().out
 
     def test_flag_survives_an_in_place_relogin_record(self, temp_home):
         s = self._three(temp_home)
