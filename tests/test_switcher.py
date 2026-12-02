@@ -15448,6 +15448,44 @@ class TestBackupPreservesNewerSlotLogin:
         assert (kind, foreign) == ("own-superseded", None)
 
 
+class TestStrandedSuccessors:
+    """The refresh-ahead record that keeps the old login off a saved successor."""
+
+    def _marks(self, tmp_path, write=None):
+        from ccswap.switcher import _StrandedSuccessors
+
+        def write_json(path, data):
+            path.write_text(json.dumps(data), encoding="utf-8")
+
+        return _StrandedSuccessors(tmp_path / "ahead-unwritten.json", write or write_json)
+
+    def test_round_trips_across_instances_and_clears_the_file(self, tmp_path):
+        marks = self._marks(tmp_path)
+        marks[("1", "a@x.com")] = ("spent", "next")
+        other = self._marks(tmp_path)
+        assert other.protects(("1", "a@x.com"), ("spent", "next"))
+        assert not other.protects(("1", "a@x.com"), ("other", "next"))
+        assert other.pop(("1", "a@x.com")) == ("spent", "next")
+        assert not (tmp_path / "ahead-unwritten.json").exists()
+
+    def test_a_failed_save_still_protects_this_process(self, tmp_path):
+        def fail(path, data):
+            raise OSError("disk full")
+
+        marks = self._marks(tmp_path, write=fail)
+        marks[("1", "a@x.com")] = ("spent", "next")
+        assert marks.protects(("1", "a@x.com"), ("spent", "next"))
+        assert marks.get(("1", "a@x.com")) == ("spent", "next")
+        marks.pop(("1", "a@x.com"))
+        assert marks == {}
+
+    def test_an_unreadable_file_protects_but_licenses_no_restore(self, tmp_path):
+        (tmp_path / "ahead-unwritten.json").write_text("{not json", encoding="utf-8")
+        marks = self._marks(tmp_path)
+        assert marks.protects(("1", "a@x.com"), ("spent", "next"))
+        assert marks.get(("1", "a@x.com")) is None
+
+
 class TestStandbyAccount:
     """`standby` flag: list display, `switch --strategy`, flag persistence."""
 

@@ -498,43 +498,61 @@ class _StrandedSuccessors:
     """Refresh-ahead successors saved to the backup but not the live store, on
     disk so every ccswap process sees them: (slot, email) -> (spent
     fingerprint, successor fingerprint). Fingerprints are hashes, not tokens.
-    Read fresh on every lookup; a missing or unreadable file means none."""
+    Read fresh on every lookup and merged with this process's own records, so
+    a failed file write still protects the process that made the record."""
 
     def __init__(self, path: Path, write_json):
         self.path = path
         self._write_json = write_json
+        self._own: dict[tuple[str, str], tuple[str, str]] = {}
 
-    def _load(self) -> dict[tuple[str, str], tuple[str, str]]:
+    def _load(self) -> dict[tuple[str, str], tuple[str, str]] | None:
+        """The file's records; ``{}`` when absent, None when unreadable."""
         try:
             raw = json.loads(self.path.read_text(encoding="utf-8"))
             return {tuple(k.split("\n", 1)): tuple(v) for k, v in raw.items()}
-        except (OSError, ValueError, TypeError, AttributeError):
+        except FileNotFoundError:
             return {}
+        except (OSError, ValueError, TypeError, AttributeError):
+            return None
+
+    def _marks(self) -> dict[tuple[str, str], tuple[str, str]]:
+        return {**(self._load() or {}), **self._own}
 
     def _save(self, marks: dict) -> None:
-        if marks:
-            self._write_json(self.path, {"\n".join(k): list(v) for k, v in marks.items()})
-        else:
-            self.path.unlink(missing_ok=True)
+        try:
+            if marks:
+                self._write_json(self.path, {"\n".join(k): list(v) for k, v in marks.items()})
+            else:
+                self.path.unlink(missing_ok=True)
+        except Exception:
+            logging.getLogger("ccswap").warning(
+                "Could not update %s; this process still remembers it.", self.path.name
+            )
 
     def get(self, key, default=None):
-        return self._load().get(key, default)
+        return self._marks().get(key, default)
+
+    def protects(self, key, value) -> bool:
+        """Whether writing over the backup must wait: the record matches, or
+        the file can't be read and might hold one."""
+        return self._load() is None or self._marks().get(key) == tuple(value)
 
     def __setitem__(self, key, value) -> None:
-        marks = self._load()
-        marks[key] = tuple(value)
-        self._save(marks)
+        self._own[key] = tuple(value)
+        self._save({**(self._load() or {}), key: tuple(value)})
 
     def pop(self, key, default=None):
-        marks = self._load()
-        if key not in marks:
-            return default
-        value = marks.pop(key)
-        self._save(marks)
-        return value
+        own = self._own.pop(key, None)
+        disk = self._load()
+        if disk is not None and key in disk:
+            value = disk.pop(key)
+            self._save(disk)
+            return value
+        return default if own is None else own
 
     def __eq__(self, other) -> bool:
-        return self._load() == other
+        return self._marks() == other
 
 
 class ClaudeAccountSwitcher:
@@ -5848,10 +5866,10 @@ class ClaudeAccountSwitcher:
                 == oauth.credential_fingerprint(backup)
             ):
                 return  # same lineage — nothing drifted
-            if self._ahead_unwritten.get((account_num, email)) == (
+            if self._ahead_unwritten.protects((account_num, email), (
                 oauth.credential_fingerprint(creds),
                 oauth.credential_fingerprint(backup),
-            ):
+            )):
                 # Live still holds the pair refresh-ahead spent and the backup
                 # holds its only saved successor; refresh-ahead restores it.
                 return
@@ -5936,12 +5954,12 @@ class ClaudeAccountSwitcher:
                     return
                 # Again under the lock: refresh-ahead may have stranded a
                 # successor in the backup since the check above.
-                if self._ahead_unwritten.get((account_num, email)) == (
+                if self._ahead_unwritten.protects((account_num, email), (
                     oauth.credential_fingerprint(live),
                     oauth.credential_fingerprint(
                         self._read_account_credentials(account_num, email) or ""
                     ),
-                ):
+                )):
                     return
                 self._write_account_credentials(account_num, email, live)
                 self._logger.info(
@@ -8228,10 +8246,10 @@ class ClaudeAccountSwitcher:
             == oauth.credential_fingerprint(original_creds)
         ):
             return ("own-family", None)
-        if backup and self._ahead_unwritten.get((current_account, current_email)) == (
+        if backup and self._ahead_unwritten.protects((current_account, current_email), (
             oauth.credential_fingerprint(original_creds),
             oauth.credential_fingerprint(backup),
-        ):
+        )):
             # Live holds the pair refresh-ahead spent; the backup holds its
             # only saved successor. Keep the backup.
             return ("own-superseded", None)
