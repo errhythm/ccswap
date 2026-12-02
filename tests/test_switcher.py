@@ -15373,6 +15373,42 @@ class TestBackupPreservesNewerSlotLogin:
         )
         assert json.loads(after)["claudeAiOauth"]["refreshToken"] == "rt-rotated"
 
+    def test_an_unreadable_refresh_ahead_record_stops_a_backup_writing_switch(
+        self, temp_home, mock_claude_config, sample_sequence_data,
+    ):
+        """Saving live could overwrite a stranded successor; skipping it could
+        lose this rotation. Neither is safe, so the switch stops."""
+        from ccswap.exceptions import SwitchError
+
+        path = ClaudeAccountSwitcher().backup_dir / "ahead-unwritten.json"
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text("{not json", encoding="utf-8")
+        with pytest.raises(SwitchError, match="ahead-unwritten.json"):
+            self._switch_with(
+                temp_home, sample_sequence_data,
+                slot=self._creds("rt-stored", 1_000_000_000_000),
+                live=self._creds("rt-rotated", 2_000_000_000_000),
+            )
+
+    def test_an_unreadable_record_is_not_proof_the_live_login_is_ours(
+        self, temp_home, mock_claude_config, sample_sequence_data,
+    ):
+        switcher, _creds_store, _configs = self._setup_two_accounts(
+            temp_home, sample_sequence_data,
+        )
+        switcher._ahead_unwritten.path.write_text("{not json", encoding="utf-8")
+        live = self._creds("rt-rotated", 2_000_000_000_000)
+        with patch.object(
+            switcher, "_read_account_credentials",
+            return_value=self._creds("rt-stored", 1_000_000_000_000),
+        ):
+            kind, _ = switcher._classify_outgoing_credential(
+                "1", "test@example.com", live,
+                {"live": live, "resolved": self._RESOLVER},
+                switcher._get_sequence_data(),
+            )
+        assert kind == "own-rotated"
+
     def test_same_family_deadline_resyncs(
         self, temp_home, mock_claude_config, sample_sequence_data,
     ):
@@ -15478,6 +15514,15 @@ class TestStrandedSuccessors:
         assert marks.get(("1", "a@x.com")) == ("spent", "next")
         marks.pop(("1", "a@x.com"))
         assert marks == {}
+
+    def test_an_older_own_record_never_hides_a_newer_one_on_disk(self, tmp_path):
+        a = self._marks(tmp_path)
+        a[("1", "a@x.com")] = ("spent-1", "next-1")
+        b = self._marks(tmp_path)
+        b.pop(("1", "a@x.com"))
+        b[("1", "a@x.com")] = ("spent-2", "next-2")
+        assert a.protects(("1", "a@x.com"), ("spent-2", "next-2"))
+        assert a.matches(("1", "a@x.com"), ("spent-2", "next-2"))
 
     def test_an_unreadable_file_protects_but_licenses_no_restore(self, tmp_path):
         (tmp_path / "ahead-unwritten.json").write_text("{not json", encoding="utf-8")

@@ -517,7 +517,7 @@ class _StrandedSuccessors:
             return None
 
     def _marks(self) -> dict[tuple[str, str], tuple[str, str]]:
-        return {**(self._load() or {}), **self._own}
+        return {**self._own, **(self._load() or {})}
 
     def _save(self, marks: dict) -> None:
         try:
@@ -533,10 +533,19 @@ class _StrandedSuccessors:
     def get(self, key, default=None):
         return self._marks().get(key, default)
 
+    def unreadable(self) -> bool:
+        return self._load() is None
+
+    def matches(self, key, value) -> bool:
+        """A record on disk or in this process names exactly this pair; an
+        older record of either kind never hides a newer one of the other."""
+        value = tuple(value)
+        return (self._load() or {}).get(key) == value or self._own.get(key) == value
+
     def protects(self, key, value) -> bool:
-        """Whether writing over the backup must wait: the record matches, or
+        """Whether writing over the backup must wait: a record matches, or
         the file can't be read and might hold one."""
-        return self._load() is None or self._marks().get(key) == tuple(value)
+        return self.unreadable() or self.matches(key, value)
 
     def __setitem__(self, key, value) -> None:
         self._own[key] = tuple(value)
@@ -5351,9 +5360,9 @@ class ClaudeAccountSwitcher:
         )
         # Our own refresh-ahead POST left its successor only in the backup
         # and live still holds the spent pair: restore it, never POST again.
-        own_unwritten = self._ahead_unwritten.get((account_num, email)) == (
+        own_unwritten = self._ahead_unwritten.matches((account_num, email), (
             oauth.credential_fingerprint(creds), backup_fp
-        )
+        ))
         restore_only = lead_ms is not None and own_unwritten
         if lead_ms is not None and {
             (account_num, email, oauth.credential_fingerprint(creds)),
@@ -8227,6 +8236,15 @@ class ClaudeAccountSwitcher:
             return ("api-key-mismatch", None)
         return (kind, foreign_slot)
 
+    def _ahead_unreadable_message(self) -> str:
+        # Saving the live login could overwrite a refresh-ahead successor, and
+        # not saving it could lose a newer login, so stop until it's readable.
+        return (
+            f"Can't read {self._ahead_unwritten.path}, which records logins "
+            "refresh-ahead saved only to an account backup. Switching now "
+            "could overwrite one. Fix or delete that file, then switch again."
+        )
+
     def _attribute_live_credential(
         self,
         current_account: str,
@@ -8246,7 +8264,7 @@ class ClaudeAccountSwitcher:
             == oauth.credential_fingerprint(original_creds)
         ):
             return ("own-family", None)
-        if backup and self._ahead_unwritten.protects((current_account, current_email), (
+        if backup and self._ahead_unwritten.matches((current_account, current_email), (
             oauth.credential_fingerprint(original_creds),
             oauth.credential_fingerprint(backup),
         )):
@@ -9045,6 +9063,8 @@ class ClaudeAccountSwitcher:
                         warning(msg)
                     else:
                         warnings_out.append(msg)
+                elif kind == "unresolved" and self._ahead_unwritten.unreadable():
+                    raise SwitchError(self._ahead_unreadable_message())
                 elif kind == "unresolved":
                     # Ownership could not be established (offline, endpoint
                     # failure, malformed response, non-OAuth blob). Fail
@@ -9098,6 +9118,8 @@ class ClaudeAccountSwitcher:
                         "credentials unchanged)"
                     )
                 else:  # own-family / own-rotated
+                    if kind == "own-rotated" and self._ahead_unwritten.unreadable():
+                        raise SwitchError(self._ahead_unreadable_message())
                     self._write_account_credentials(
                         current_account, current_email, outgoing_creds
                     )
