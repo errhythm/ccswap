@@ -20,6 +20,7 @@ from __future__ import annotations
 from pathlib import Path
 
 from ccswap.agy import SWITCH_NOTE
+from ccswap.autoswitch import TickOutcome, WarmupEvent
 from ccswap.codex_autoswitch import CodexAutoSwitchEngine
 from ccswap.poll_policy import parse_reset_ts
 
@@ -80,6 +81,22 @@ class AgyAutoSwitchEngine(CodexAutoSwitchEngine):
 
     def _settings_root(self) -> Path:
         return self.switcher.backup_dir.parent  # backup_dir is <root>/agy
+
+    def tick(self) -> TickOutcome:
+        outcome = super().tick()
+        if self.settings.antigravity_warmup and not self._stop.is_set():
+            from ccswap import agy_warmup
+
+            try:
+                agy_warmup.tick(
+                    self.switcher, self.clock,
+                    lambda message: self._emit(WarmupEvent(message=message)),
+                    lambda: self.settings.antigravity_warmup and not self._stop.is_set(),
+                    dry_run=self.dry_run,
+                )
+            except Exception:
+                self._emit(WarmupEvent(message="Warmup unavailable; switching continues"))
+        return outcome
 
     def _decision_usage(self, account) -> dict | None:
         entry = account.usage

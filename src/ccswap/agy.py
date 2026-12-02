@@ -13,6 +13,7 @@ import tempfile
 import time
 from dataclasses import dataclass
 from datetime import datetime
+from collections.abc import Callable
 from pathlib import Path
 
 from ccswap import macos_keychain, paths, spawn
@@ -29,6 +30,7 @@ _AUTH_METHOD = "consumer"
 _RELATIVE_AUTH = Path(".gemini/antigravity-cli/antigravity-oauth-token")
 _SSH_KEYS = ("SSH_TTY", "SSH_CLIENT", "SSH_CONNECTION")
 _USAGE_TIMEOUT = 45
+_USAGE_PROMPT = "/usage"
 _POLL_SECONDS = 60
 _CLI_MISSING = (
     "Antigravity CLI is not installed. Install it from "
@@ -539,7 +541,8 @@ class AgyAccountSwitcher:
 
     def _invoke_usage(self, number: str, credential: Credential, active: bool,
                       timeout: float = _USAGE_TIMEOUT, *, deadline: float | None = None,
-                      native_login: NativeLogin | None = None) -> dict:
+                      native_login: NativeLogin | None = None,
+                      prompt: str = _USAGE_PROMPT) -> dict:
         if deadline is None:
             deadline = time.monotonic() + timeout
         cached = self._usage_cache(number)
@@ -587,7 +590,9 @@ class AgyAccountSwitcher:
             result = None
             failure = None
             try:
-                result = spawn.run([binary, "-p", "/usage", "--output-format", "json"],
+                # A warm-up turn needs no slash commands; /usage is one.
+                extra = [] if prompt == _USAGE_PROMPT else ["--sandbox", "--disable-slash-commands"]
+                result = spawn.run([binary, "-p", prompt, "--output-format", "json", *extra],
                                    cwd=home, env=env, capture_output=True, text=True,
                                    stdin=subprocess.DEVNULL, timeout=timeout)
             except (OSError, subprocess.SubprocessError):
@@ -619,6 +624,8 @@ class AgyAccountSwitcher:
                 raise AgyError(failure)
             if result is None or result.returncode != 0:
                 raise AgyError("Antigravity usage command failed")
+            if prompt != _USAGE_PROMPT:
+                return {}
             try:
                 document = json.loads(result.stdout)
             except (ValueError, TypeError):
@@ -631,6 +638,31 @@ class AgyAccountSwitcher:
                 except OSError:
                     # Saved auth or a durable conflict copy already owns custody.
                     pass
+
+    def warm_up(self, number: str, email: str, prompt: str,
+                claim: Callable[[dict], bool]) -> bool:
+        """Send ``prompt`` as an inactive saved account through the usage custody path.
+
+        ``claim`` sees the account's usage cache under the custody lock and
+        returns True once it has recorded its own guard; only then does the child
+        start. A rotated token, a conflict or a crash takes the ``/usage`` route.
+        """
+        with self._lock():
+            deadline = time.monotonic() + _USAGE_TIMEOUT  # the roster and Keychain reads count too
+            data = self._roster()
+            if data["accounts"].get(number, {}).get("email") != email:
+                return False
+            # A rotation here would write the live Keychain login while agy sessions may refresh it too.
+            if self._matching(data, self._native().credential) == number:
+                return False
+            cached = self._usage_cache(number)
+            if cached["recovery"] is not None:
+                return False
+            saved = self._saved(number, data)
+            if not claim(cached):
+                return False
+            self._invoke_usage(number, saved, False, deadline=deadline, prompt=prompt)
+            return True
 
     def _usage_cache(self, number: str) -> dict:
         path = self.backup_dir / f"usage-{number}.json"
