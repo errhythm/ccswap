@@ -9,6 +9,7 @@ from typing import TYPE_CHECKING, Any
 
 from ccswap.codex_usage import _iso_timestamp, _number
 from ccswap.exceptions import ConfigError, LockError
+from ccswap import usage_history
 from ccswap.fsutil import atomic_write_text
 from ccswap.locking import FileLock
 from ccswap.usage_store import UsageEntry
@@ -154,6 +155,7 @@ def write_usage(
     """
     if account is None or not account.get("usageGeneration"):
         return
+    recorded: tuple[dict[str, Any], float, float | None] | None = None
     try:
         with FileLock(switcher.provider_dir / ".usage.lock", timeout=0):
             if switcher._read_sequence()["accounts"].get(number) != account:
@@ -180,6 +182,7 @@ def write_usage(
                 fetched_at = _attempt_timestamp(entry.fetched_at, published_at)
                 if fetched_at is not None and (previous_at is None or fetched_at >= previous_at):
                     measurement = _snapshot(entry, published_at)
+                    recorded = (entry.last_good or {}, fetched_at, previous_at)
                 if error_at is None or attempted_at >= error_at:
                     last_error = None
             elif (previous_at is None or attempted_at > previous_at) and (
@@ -199,7 +202,14 @@ def write_usage(
                               follow_symlinks=False)
     except (OSError, LockError, ConfigError):
         # Quota collection remains usable on read-only disks or a busy cache.
-        pass
+        return
+    if recorded is not None:
+        usage_history.record(switcher.provider_dir, "codex", number, history_id(account), *recorded)
+
+
+def history_id(account: dict[str, Any]) -> str:
+    """Usage-history id: seats in one workspace share accountId, so the login is in it too."""
+    return usage_history.hashed_id(f"{account.get('email') or ''}\n{account.get('accountId') or ''}")
 
 
 def remove_usage_locked(provider_dir: Path, number: str) -> None:

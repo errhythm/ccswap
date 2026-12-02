@@ -32,6 +32,8 @@ Session-mode profiles (`ccswap run`) live under the backup directory in `session
 
 Codex saves sanitized quota snapshots in `codex/usage-N.json` beside its account roster. These contain the slot and public labels, last successful fetch time, quota windows, credits, allowance, banked resets and the last error class/attempt time. File-only consumers can read them without credentials; failed attempts preserve the last good measurement. See [Codex usage snapshots](codex.md#usage-snapshots-on-disk) for the schema and freshness rules.
 
+Usage history rows live in `history/usage-YYYY-MM.jsonl` (Claude, in the backup directory root), `codex/history/` and `agy/history/`: one JSON line per changed reading, owner-only, no emails or tokens. See [Usage history](commands.md#usage-history).
+
 On Linux/WSL, set `XDG_DATA_HOME` to override the default location.
 
 The log file, `claude-swap.log`, is in the backup directory too. Add `--debug` to a command (`ccswap list --debug`) to record debug detail and print it to the terminal.

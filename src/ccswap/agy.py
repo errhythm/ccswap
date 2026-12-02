@@ -16,7 +16,7 @@ from datetime import datetime
 from collections.abc import Callable
 from pathlib import Path
 
-from ccswap import macos_keychain, paths, spawn
+from ccswap import macos_keychain, paths, spawn, usage_history
 from ccswap.exceptions import ClaudeSwitchError
 from ccswap.fsutil import atomic_write_text
 from ccswap.json_output import SCHEMA_VERSION, usage_row_fields
@@ -777,6 +777,7 @@ class AgyAccountSwitcher:
                      native_login: NativeLogin | None = None) -> UsageEntry:
         now = time.time()
         fetched = cached.get("fetchedAt")
+        previous_fetch = fetched
         attempted = cached.get("attemptedAt")
         diagnostic = cached.get("error")
         if (credential is not None and cached["recovery"] is None and deadline is not None
@@ -807,6 +808,12 @@ class AgyAccountSwitcher:
             except (AgyError, OSError):
                 if cached["recovery"] is None:
                     raise
+            else:
+                if cached.get("fetchedAt") == now and diagnostic is None:
+                    usage_history.record(
+                        self.backup_dir, "agy", number, usage_history.hashed_id(credential.email),
+                        cached["lastGood"], now, previous_fetch,
+                    )
             fetched = cached.get("fetchedAt")
         recovery = UsageRecovery(**cached["recovery"]) if cached["recovery"] is not None else None
         if recovery is not None:

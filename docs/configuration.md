@@ -35,6 +35,8 @@ ccswap config set usage.wasteWarningPct 40  # and only when at least this pct is
 ccswap config set usage.headerProbe true    # opt-in: setup-token usage via a 1-token request (see add-token)
 ccswap config set usage.fableProbe true     # opt-in: also their Fable weekly limit, via a 1-token Fable request
 ccswap config set usage.requestLog true    # opt-in: log one line per usage request (slot, token tag, request id, cf-ray)
+ccswap config set history.enabled off      # stop recording usage history (on by default; see commands.md)
+ccswap config set history.retentionDays 400  # delete monthly history files older than this (1 to 3650)
 ccswap config set notify.command 'notify-send "$CCSWAP_TITLE" "$CCSWAP_MESSAGE"'  # run on auto-switch events (see auto-switching.md)
 ccswap config set notify.events switch,error  # which events run it; default switch,account-quarantined,all-exhausted,error
 ccswap config unset autoswitch.threshold   # back to the default

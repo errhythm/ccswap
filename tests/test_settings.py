@@ -26,6 +26,7 @@ from ccswap.settings import (
     UnrecognizedKey,
     TelemetrySettings,
     UpdateSettings,
+    HistorySettings,
     NotifySettings,
     UsageSettings,
     _read_raw,
@@ -420,6 +421,7 @@ class TestSettingSpecs:
             "menubar": MenuBarConfig(),
             "telemetry": TelemetrySettings(),
             "notify": NotifySettings(),
+            "history": HistorySettings(),
         }
         for spec in SETTING_SPECS.values():
             assert spec.default == getattr(sources[spec.section], spec.field)
