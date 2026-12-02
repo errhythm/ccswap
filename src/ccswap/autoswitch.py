@@ -890,6 +890,11 @@ class AutoSwitchEngine:
         # ``_idle_hold_slow`` is per-tick like ``_blocked_wait_long``.
         self._idle_hold_since: float | None = None
         self._idle_hold_slow = False
+        # Refresh-ahead: per slot, the earliest clock() at which to read the
+        # active credential again and whether that is the window opening
+        # (worth waking for); plus this tick's wake time for the active slot.
+        self._ahead_next_at: dict[str, tuple[float, bool]] = {}
+        self._ahead_wake_at: float | None = None
         # One-shot typo guard for ``autoswitch.model``: resolved (and possibly
         # warned) on the first tick where every relevant account has readable
         # usage — adaptive polling legitimately leaves gaps before that.
@@ -975,6 +980,69 @@ class AutoSwitchEngine:
         return state
 
     # -- freshening -----------------------------------------------------------
+
+    def _refresh_ahead(self, number: str, email: str) -> str:
+        """Refresh the active Claude login ``refreshAheadMinutes`` before it
+        expires, so one long-lived process rotates it instead of every
+        Claude Code session racing in its own 5-minute buffer (upstream
+        claude-swap#510). Each running session takes one 401 on the old
+        access token and adopts the new one from the store without a POST.
+
+        At most one attempt per slot per lead time, whatever the outcome: a
+        POST that timed out may already have rotated the grant, and sending
+        the old refresh token again could revoke the lineage. Anything that
+        isn't refreshed here falls back to today's expiry path. Returns a
+        status string and never changes the tick outcome.
+        """
+        self._ahead_wake_at = None
+        minutes = self.settings.refresh_ahead_minutes
+        if not minutes or self.dry_run:
+            return "off"
+        now = self.clock()
+        next_at, wake = self._ahead_next_at.get(number, (0.0, False))
+        if now < next_at:
+            self._ahead_wake_at = next_at if wake else None
+            return "waiting"
+        lead_s = minutes * 60
+        try:
+            if self.switcher.account_kind_for(number) == "api_key":
+                return "api-key"
+            if not self.switcher.session_profile_quiescent_for(number, email):
+                # One lineage in two config dirs, or a record we can't read; leave it.
+                return "live-session"
+            status, expires_at = self.switcher.refresh_active_ahead(
+                number, email, int(lead_s * 1000)
+            )
+        except Exception:
+            _logger.warning(
+                "Refresh-ahead for account %s failed unexpectedly.", number,
+                exc_info=True,
+            )
+            status, expires_at = "error", None
+        if status == "not-due":
+            # No keychain read until the token enters the window.
+            self._ahead_wake_at = expires_at / 1000 - lead_s
+            self._ahead_next_at[number] = (self._ahead_wake_at, True)
+        elif status in ("no-oauth", "in-buffer"):
+            # Nothing to do until Claude Code or a re-login replaces it; look
+            # again in five minutes rather than read the keychain every tick.
+            self._ahead_next_at[number] = (now + 300.0, False)
+        elif status in ("busy", "live-write-failed"):
+            # No POST behind a busy lock; an unwritten successor retries as a
+            # no-POST restore. Neither should wait out the lead time.
+            # ("unpersisted" has nothing to restore and falls through.)
+            self._ahead_wake_at = now + (60.0 if status == "busy" else 30.0)
+            self._ahead_next_at[number] = (self._ahead_wake_at, True)
+            log = _logger.info if status == "busy" else _logger.warning
+            log("Refresh-ahead for account %s: %s.", number, status)
+        else:
+            self._ahead_next_at[number] = (now + lead_s, False)
+            log = (
+                _logger.info if status in ("refreshed", "deferred")
+                else _logger.warning
+            )
+            log("Refresh-ahead for account %s: %s.", number, status)
+        return status
 
     def _freshen_target(self, number: str, email: str) -> str:
         """Ensure a candidate's stored token outlives Claude Code's 5-min
@@ -1270,6 +1338,7 @@ class AutoSwitchEngine:
 
     def _tick_inner(self) -> TickOutcome:
         self._sleep_until_ts = None
+        self._ahead_wake_at = None
         self._blocked_wait_long = False
         self._idle_hold_slow = False
         settings = self.settings
@@ -1330,6 +1399,8 @@ class AutoSwitchEngine:
             "email": "",
         }
 
+        if current not in quarantined:
+            self._refresh_ahead(current, current_email)
         entries, usage, headroom = self._collect_scheduled_usage(
             current, quarantined, threshold=settings.threshold
         )
@@ -3419,6 +3490,10 @@ class AutoSwitchEngine:
                 )
                 outcome = TickOutcome.ERROR
             delay = self._next_delay(outcome)
+            if self._ahead_wake_at is not None:
+                # Land a tick inside the refresh-ahead window even when the
+                # interval or a long blocked sleep would step over it.
+                delay = min(delay, max(self._ahead_wake_at - self.clock(), 1.0))
             if delay > self.settings.interval_seconds * 1.5:
                 until = datetime.now(timezone.utc) + timedelta(seconds=delay)
                 self._emit(

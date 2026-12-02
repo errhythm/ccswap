@@ -12,6 +12,7 @@ import urllib.request
 from pathlib import Path
 from typing import Any, NamedTuple
 
+from ccswap import USER_AGENT
 from ccswap.cache import CACHE_DIR, MISSING, read_cache, write_cache
 
 CACHE_PATH = CACHE_DIR / "update_check.json"
@@ -207,7 +208,7 @@ def _uv_latest_version(current_version: str, cooldown: _Cooldown | None) -> str 
 def _pypi_latest_version() -> str | None:
     """PyPI's latest release, for installs that uv does not manage."""
     try:
-        req = urllib.request.Request(PYPI_URL)
+        req = urllib.request.Request(PYPI_URL, headers={"User-Agent": USER_AGENT})
         with urllib.request.urlopen(req, timeout=2) as resp:
             data = json.loads(resp.read().decode())
         return data["info"]["version"]
