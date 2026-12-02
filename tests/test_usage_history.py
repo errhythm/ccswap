@@ -161,9 +161,11 @@ def test_codex_store_records(switcher, monkeypatch):  # noqa: F811
     account = instance._read_sequence()["accounts"]["1"]
     usage = {"weekly": {"pct": 42.0, "resets_at": "2027-01-22T08:00:00Z"},
              "five_hour": {"pct": 12.5, "resets_at": "2027-01-15T13:00:00Z"}}
-    entry = codex_usage_store.UsageEntry(last_good=usage, fetched_at=NOW)
+    # Measured before a sleep, published after it: the row keeps the measurement time.
+    entry = codex_usage_store.UsageEntry(last_good=usage, fetched_at=NOW - 600)
     codex_usage_store.write_usage(instance, "1", account, entry, NOW)
     (row,) = _rows(instance.provider_dir / "history")
+    assert row["t"] == NOW - 600
     assert row["provider"] == "codex" and len(row["id"]) == 16
     assert row["id"] == codex_usage_store.history_id(account)
     # A second seat in the same workspace gets its own id.

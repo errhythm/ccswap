@@ -182,7 +182,7 @@ def write_usage(
                 fetched_at = _attempt_timestamp(entry.fetched_at, published_at)
                 if fetched_at is not None and (previous_at is None or fetched_at >= previous_at):
                     measurement = _snapshot(entry, published_at)
-                    recorded = (entry.last_good or {}, published_at, previous_at)
+                    recorded = (entry.last_good or {}, fetched_at, previous_at)
                 if error_at is None or attempted_at >= error_at:
                     last_error = None
             elif (previous_at is None or attempted_at > previous_at) and (
