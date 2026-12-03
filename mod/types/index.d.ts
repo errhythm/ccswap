@@ -22,6 +22,7 @@ export type CcswapAccount = {
 }
 
 export type CcswapSnapshot = {
+  showRemaining?: boolean
   active: number | null
   threshold: number
   gates: CcswapGates

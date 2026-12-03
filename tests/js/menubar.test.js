@@ -361,3 +361,21 @@ test("an unknown reading shows ? in a neutral colour, never a green 0%", () => {
   assert.ok(five, "the null window is marked unknown");
   assert.ok(five.textContent.includes("?") && !five.textContent.includes("0%"));
 });
+
+test("remaining quota reverses fills while the tightest window still carries its warning", () => {
+  const p = payload();
+  p.settings.quotaDisplay = "remaining";
+  const windows = p.providers[0].accounts[0].windows;
+  windows[0].pct = null;
+  windows[1].pct = 95;
+  boot(p);
+  const ring = tabBtn("Claude Code").querySelector(".tring");
+  assert.ok(ring.classList.contains("bad"));
+  assert.equal(ring.querySelector(".a").getAttribute("stroke-dasharray"), "5 100");
+  open("Claude Code");
+  assert.match($(".hero .pct").textContent, /5% left/);
+  assert.equal($(".win.unknown .bar i").style.width, "0%");
+  click($("#f-settings"));
+  click(btn("Used"));
+  assert.deepEqual(lastPost(), { action: "setQuotaDisplay", value: "used" });
+});

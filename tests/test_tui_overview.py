@@ -17,6 +17,7 @@ from unittest.mock import patch
 import pytest
 
 from ccswap.models import AccountSnapshot
+from ccswap.quota_display import QuotaDisplay
 from ccswap.tui import overview
 from ccswap.tui.theme import Palette
 from ccswap.usage_store import UsageEntry
@@ -337,6 +338,17 @@ def _passed_entry() -> UsageEntry:
         seven_day=_win(22, 3 * 86400),
         scoped=[{"name": "Fable", "pct": 100.0, "resets_at": _iso(-(3 * 3600 + 330))}],
     )
+
+
+def test_remaining_gauge_and_window_labels():
+    mode = QuotaDisplay.REMAINING
+    gauge = overview.gauge(95, 10, Palette.DARK, tick=80, mode=mode)
+    assert gauge.plain == "╸─┃───────"
+    assert gauge.spans[0].style == Palette.DARK.sev_crit
+    acc = _acc(1, "a@x.com", _passed_entry(), active=True)
+    for render in (overview.account_block, overview.compact_block):
+        text = render(acc, "claude", width=132, now=FROZEN, palette=Palette.DARK, mode=mode).plain
+        assert "78% left" in text and "81% left" not in text
 
 
 def test_window_past_its_reset_is_a_row_drawn_as_unknown():

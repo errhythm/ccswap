@@ -5,6 +5,7 @@ import sys
 from types import SimpleNamespace
 
 from ccswap import menubar_classic as mc
+from ccswap.quota_display import QuotaDisplay
 from ccswap.providers import PROVIDERS, Capabilities, ProviderSpec
 
 
@@ -18,6 +19,7 @@ def _state(*accs):
 
 class Fake:
     def __init__(self):
+        self.quota_display = QuotaDisplay.USED
         self.settings = SimpleNamespace(
             title_provider="codex", title_pct="both", show_account_name=True,
             title_scoped=False, refresh_interval=60,

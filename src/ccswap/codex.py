@@ -48,7 +48,7 @@ from ccswap.oauth import account_headroom, format_reset, relevant_windows
 from ccswap.paths import get_backup_root
 from ccswap.poll_policy import parse_reset_ts, reset_sort_key
 from ccswap.reset_credit_display import reset_credit_display
-from ccswap.settings import gate_thresholds, load_settings
+from ccswap.settings import gate_thresholds, load_settings, load_ui_settings
 from ccswap.printer import accent, dimmed, warning
 from ccswap.process_detection import is_codex_running
 from ccswap.usage_store import SERVE_TTL_S, UsageEntry
@@ -1314,6 +1314,7 @@ class CodexAccountSwitcher:
         if not accounts:
             print("No managed Codex accounts")
             return payload
+        mode = load_ui_settings(self.backup_dir).effective_quota_display
         for account in accounts:
             marker = " (active)" if account["active"] else ""
             print(f"Codex Account {account['number']}: {account['email']}{marker}")
@@ -1331,7 +1332,7 @@ class CodexAccountSwitcher:
                 ):
                     window = account["usage"].get(key)
                     if isinstance(window, dict):
-                        line = f"  {label}: {window.get('pct', 0):.0f}% used"
+                        line = f"  {label}: {mode.label(window.get('pct'), show_used=True)}"
                         resets_at = window.get("resets_at")
                         if isinstance(resets_at, str) and resets_at:
                             countdown, clock = format_reset(resets_at)
@@ -1476,13 +1477,13 @@ class CodexAccountSwitcher:
         write_usage(self, number, account, UsageEntry(last_good=usage, fetched_at=now), now)
         return usage
 
-    @staticmethod
-    def _print_redeem_usage(usage: dict[str, Any]) -> None:
+    def _print_redeem_usage(self, usage: dict[str, Any]) -> None:
         """Print available quota windows and banked resets with countdowns."""
+        mode = load_ui_settings(self.backup_dir).effective_quota_display
         for key, label in (("five_hour", "5h"), ("weekly", "Weekly")):
             window = usage.get(key)
             if isinstance(window, dict):
-                line = f"  {label}: {window.get('pct', 0):.0f}% used"
+                line = f"  {label}: {mode.label(window.get('pct'), show_used=True)}"
                 resets_at = window.get("resets_at")
                 if isinstance(resets_at, str) and resets_at:
                     countdown, clock = format_reset(resets_at)

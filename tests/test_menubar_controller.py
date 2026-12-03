@@ -8,7 +8,7 @@ from types import SimpleNamespace
 
 import pytest
 
-from ccswap import json_output, menubar, menubar_controller as mc
+from ccswap import json_output, menubar, menubar_controller as mc, settings
 from ccswap.exceptions import ClaudeSwitchError
 from ccswap.menubar import EngineStoppedEvent, MenuBarSettings
 from ccswap.models import AccountSnapshot, AccountsSnapshot
@@ -414,7 +414,7 @@ def test_payload_keys_and_provider_entries(env):
     assert set(p["health"]) == {"label", "attention"}
     assert set(p["title"]) == {"setting", "resolved", "text"}
     assert set(p["settings"]) == {
-        "style", "titleProvider", "titlePct", "showAccountName", "titleScoped",
+        "style", "titleProvider", "titlePct", "quotaDisplay", "showAccountName", "titleScoped",
         "refreshInterval", "threshold", "strategy", "claudeIntegrations",
     }
     assert p["settings"]["claudeIntegrations"] == {"statusline": False, "mod": False}
@@ -478,6 +478,18 @@ def test_title_provider_follows_setting_including_auto(env):
     assert ctl.payload()["title"]["resolved"] == "codex"
     ctl.settings.title_provider = "claude"
     assert ctl.title_label() == "Claude Code"
+
+
+def test_quota_display_applies_to_the_title_and_saves_the_default(env):
+    ctl = refreshed(env)
+    ctl.states["claude"].adapted.update(
+        active_email="a@example.com",
+        active_usage={"five_hour": {"pct": 95}, "seven_day": {"pct": 101}},
+    )
+    assert ctl.set_quota_display("remaining")
+    assert "5% left · 0% left" in ctl.title()
+    assert ctl.payload()["settings"]["quotaDisplay"] == "remaining"
+    assert settings.load_ui_settings(ctl.backup_root).quota_display == "remaining"
 
 
 def test_set_display_rejects_bogus_and_persists(env):

@@ -1772,8 +1772,9 @@ def _iso_ahead(**delta) -> str:
 class TestListAccountsUsage:
     """Test list_accounts shows usage info."""
 
+    @pytest.mark.parametrize("mode, five_hour", [("used", "10%"), ("remaining", "90% left")])
     def test_list_shows_usage(
-        self, temp_home: Path, mock_claude_config: Path, sample_sequence_data: dict, capsys
+        self, temp_home: Path, mock_claude_config: Path, sample_sequence_data: dict, capsys, mode, five_hour
     ):
         sample_sequence_data["accounts"]["1"]["email"] = "test@example.com"
         active_creds = json.dumps({"claudeAiOauth": {"accessToken": "sk-active"}})
@@ -1792,18 +1793,21 @@ class TestListAccountsUsage:
         switcher._setup_directories()
         switcher._write_json(switcher.sequence_file, sample_sequence_data)
 
-        with patch.object(switcher, "_read_credentials", return_value=active_creds), \
+        with patch.object(switcher, "_read_active_credentials", return_value=ActiveCredentials(active_creds, False)), \
              patch.object(switcher, "_read_account_credentials", return_value=backup_creds), \
              patch("ccswap.oauth.urllib.request.urlopen", return_value=mock_response):
+            set_setting(switcher.backup_dir, "ui.quotaDisplay", mode)
             switcher.list_accounts()
+            payload = switcher.list_accounts(json_output=True)
 
         output = capsys.readouterr().out
         assert "test@example.com (active)" in output
         assert "account2@example.com" in output
         assert "├ 5h:" in output
         assert "└ 7d:" in output
-        assert "10%" in output
+        assert five_hour in output
         assert "50%" in output
+        assert payload["accounts"][0]["usage"]["fiveHour"]["pct"] == 10.0
 
     @pytest.mark.parametrize(
         "mode, tagged",

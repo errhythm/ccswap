@@ -25,6 +25,7 @@ from pathlib import Path
 
 from ccswap import oauth, paths
 from ccswap.locking import FileLock
+from ccswap.quota_display import QuotaDisplay
 from ccswap.settings import atomic_write_json, load_ui_settings
 from ccswap.tui.data import present_alias, present_email
 from ccswap.usage_store import LIVE_WINDOWS, UsageStore
@@ -67,8 +68,8 @@ def _c(hex_color: str, text: str) -> str:
     return f"\033[38;2;{r};{g};{b}m{text}{_RESET}"
 
 
-def _bar(pct: float, p: _Palette) -> str:
-    cells = min(max(pct, 0.0), 100.0) / 100.0 * _BAR_WIDTH
+def _bar(pct: float, p: _Palette, mode: QuotaDisplay = QuotaDisplay.USED) -> str:
+    cells = min(max(mode.percent(pct), 0.0), 100.0) / 100.0 * _BAR_WIDTH
     full = int(cells)
     half = (cells - full) >= 0.5 and full < _BAR_WIDTH
     color = p.severity(pct)
@@ -198,8 +199,8 @@ def _worst_pct(usage: dict) -> float | None:
     return max(pcts) if pcts else None
 
 
-def _rate_line(label: str, pct: float, reset: float | None, with_date: bool, p: _Palette) -> str:
-    line = f"{_c(p.fg, label)} {_bar(pct, p)} {_c(p.severity(pct), f'{pct:3.0f}%')}"
+def _rate_line(label: str, pct: float, reset: float | None, with_date: bool, p: _Palette, mode: QuotaDisplay) -> str:
+    line = f"{_c(p.fg, label)} {_bar(pct, p, mode)} {_c(p.severity(pct), mode.label(pct, width=3))}"
     if reset:
         line += f" {_c(p.muted, '⟳')} {_c(p.fg, _clock(reset, with_date))}"
     return line
@@ -243,7 +244,8 @@ def _spend_line(live: object, cached: object, p: _Palette) -> str | None:
 
 
 def render(
-    data: dict, p: _Palette = DARK, backup_root: Path | None = None, mask: bool = False
+    data: dict, p: _Palette = DARK, backup_root: Path | None = None, mask: bool = False,
+    mode: QuotaDisplay = QuotaDisplay.USED,
 ) -> str:
     """The full statusline text for one stdin snapshot."""
     sep = f" {_c(p.muted, '│')} "
@@ -278,7 +280,7 @@ def render(
         acct_parts.append(_c(p.accent, f"#{active.num}") + " " + _c(p.fg, active.label))
     if best and (pct := _worst_pct(best.usage or {})) is not None:
         acct_parts.append(
-            _c(p.muted, "next: ") + _c(p.fg, f"#{best.num}") + " " + _c(p.severity(pct), f"{pct:.0f}%")
+            _c(p.muted, "next: ") + _c(p.fg, f"#{best.num}") + " " + _c(p.severity(pct), mode.label(pct))
         )
     if acct_parts:
         lines.append(sep.join(acct_parts))
@@ -297,7 +299,7 @@ def render(
                 bars.append(_passed_line(label, reset, True, p))
                 continue
         if pct is not None:
-            bars.append(_rate_line(label, pct, reset, with_date, p))
+            bars.append(_rate_line(label, pct, reset, with_date, p, mode))
     if line := _spend_line(rates.get("spend_limit"), cached.get("spend"), p):
         bars.append(line)
     if bars:
@@ -423,7 +425,7 @@ def main() -> int:
         data = parsed
         ui = load_ui_settings(paths.get_backup_root())
         # `auto` can't probe the terminal from a pipe: default to dark.
-        text = render(data, LIGHT if ui.theme == "light" else DARK, mask=ui.mask)
+        text = render(data, LIGHT if ui.theme == "light" else DARK, mask=ui.mask, mode=ui.effective_quota_display)
     except Exception:
         model = (data.get("model") or {}) if isinstance(data, dict) else {}
         name = model.get("display_name") if isinstance(model, dict) else None

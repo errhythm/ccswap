@@ -24,6 +24,7 @@ from ccswap.printer import (
     muted,
     warning,
 )
+from ccswap.quota_display import QuotaDisplay, quota_display_override
 from ccswap.settings import load_ui_settings, load_update_settings
 from ccswap.switcher import ClaudeAccountSwitcher
 
@@ -261,11 +262,12 @@ def _run_launch(args: argparse.Namespace, tail: list[str]) -> None:
                 return  # only reachable in tests
             if picked is not None:
                 num, pick_email, count, used = picked
+                mode = load_ui_settings(switcher.backup_dir).effective_quota_display
                 print(
                     dimmed(
                         f"ccswap run: picked account {num} ({pick_email}), "
                         f"{count} live session{'' if count == 1 else 's'}, "
-                        + (f"{used:.0f}% used" if used is not None else "usage unknown")
+                        + (mode.label(used, show_used=True) if used is not None else "usage unknown")
                     )
                 )
                 _refuse_session_in_file_backend(switcher)
@@ -1906,15 +1908,27 @@ def _print_service_status(result: dict, name: str, install_cmd: str) -> int:
 
 def main() -> None:
     """Main entry point for the CLI."""
+    argv = sys.argv[1:]
+    # A prefix works with every subcommand without consuming options forwarded to a child.
+    if argv and argv[0] in ("--remaining", "--used"):
+        mode = QuotaDisplay.REMAINING if argv[0] == "--remaining" else QuotaDisplay.USED
+        token = quota_display_override.set(mode)
+        try:
+            return _main(argv[1:])
+        finally:
+            quota_display_override.reset(token)
+    return _main(argv)
+
+
+def _main(argv: list[str]) -> None:
     # Claude Code's statusLine command: local reads only, so it runs before
     # TLS setup, theme probing, and anything else that could print or block.
-    if sys.argv[1:2] == ["statusline"]:
+    if argv[:1] == ["statusline"]:
         from ccswap.statusline import main as statusline_main
 
         sys.exit(statusline_main())
     force_utf8_output()
     _use_native_tls()
-    argv = sys.argv[1:]
     try:
         from ccswap.appearance import cli_should_probe, cli_theme
         # `run` execs a child that takes over the terminal, and `--json`
@@ -1995,7 +2009,7 @@ def main() -> None:
 
     parser = argparse.ArgumentParser(
         prog=_prog_name(),
-        usage="%(prog)s <command> [args] [options]",
+        usage="%(prog)s [--remaining | --used] <command> [args] [options]",
         description="""Multi-Account Switcher for Claude Code, Codex and Antigravity
 
 Commands:
@@ -2043,7 +2057,11 @@ Commands:
 
 Aliases: ls=list  rm=remove  update=upgrade""",
         formatter_class=argparse.RawDescriptionHelpFormatter,
-        epilog="""Flags combine with subcommands:
+        epilog="""Display quota for one invocation:
+  %(prog)s --remaining watch                # show quota left
+  %(prog)s --used list                      # show quota used
+
+Flags combine with subcommands:
   %(prog)s switch --strategy best           # pick the account with most quota left
   %(prog)s switch --strategy next-available # rotate, skipping rate-limited accounts
   %(prog)s switch --strategy consume-first  # use the soonest-resetting weekly quota first

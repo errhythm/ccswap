@@ -15,6 +15,7 @@ import sys
 
 from dataclasses import dataclass
 
+from ccswap.quota_display import QuotaDisplay
 from ccswap import menubar
 from ccswap.providers import PROVIDERS
 from ccswap.settings import TITLE_PCT_CHOICES
@@ -42,7 +43,7 @@ class MenuRow:
 _SEP = MenuRow("", separator=True)
 
 
-def _account_rows(pid, spec, state) -> list[MenuRow]:
+def _account_rows(pid, spec, state, mode) -> list[MenuRow]:
     adapted = getattr(state, "adapted", None)
     if state is not None and getattr(state, "error", None) and not adapted:
         return [MenuRow(f"{spec.label} unavailable", tooltip=str(state.error))]
@@ -55,7 +56,7 @@ def _account_rows(pid, spec, state) -> list[MenuRow]:
         rows.append(MenuRow(
             menubar.format_account_label(
                 num, email, display, alias=alias, disabled=disabled, fetched_at=fetched_at,
-                login_expires_at=login_exp, quarantined=quar,
+                login_expires_at=login_exp, quarantined=quar, mode=mode,
             ),
             action="switch_to" if spec.capabilities.switch else None,
             args=(pid, num),
@@ -109,6 +110,11 @@ def _settings_menu(controller, payload) -> MenuRow:
             MenuRow(label, action="set_display", args=("title_provider", value),
                     state=s.title_provider == value)
             for value, label in (("auto", "Auto"), *((p, sp.label) for p, sp in PROVIDERS.items()))
+        )),
+        MenuRow("Quota display", children=tuple(
+            MenuRow(mode.value.capitalize(), action="set_quota_display", args=(mode.value,),
+                    state=controller.quota_display == mode)
+            for mode in QuotaDisplay
         )),
         MenuRow("Title percentage", children=tuple(
             MenuRow(_TITLE_PCT_LABELS[m], action="set_display", args=("title_pct", m),
@@ -170,7 +176,7 @@ def menu_spec(controller) -> list[MenuRow]:
             a = auto.get(pid) or {}
             header += "  ·  auto " + ("on" if a.get("running") else "failed" if a.get("enabled") else "off")
         rows.append(MenuRow(header))
-        rows += _account_rows(pid, spec, state)
+        rows += _account_rows(pid, spec, state, controller.quota_display)
         if caps.strategies:
             rows.append(MenuRow("Rotate to next", action="rotate", args=(pid, None)))
             rows += [
@@ -286,10 +292,10 @@ def _paint_glyph(app, controller, has_text: bool) -> bool:
     """Set the status item's button image to the live glyph; False to fall back to text."""
     try:
         from ccswap import brand
-        from ccswap.menubar_popover import tightest_used_pct
+        from ccswap.menubar_popover import title_ring_pct
 
         button = app._nsapp.nsstatusitem.button()
-        pct = tightest_used_pct(controller.payload())
+        pct = title_ring_pct(controller.payload())
         key = (None if pct is None else round(pct), controller.title_provider())
         cache = app.__dict__.setdefault("_glyphs", {})  # one image per whole percent and provider
         if key not in cache:

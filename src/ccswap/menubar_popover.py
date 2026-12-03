@@ -16,12 +16,13 @@ import sys
 from pathlib import Path
 
 from ccswap.menubar_controller import STYLE_LATER
+from ccswap.quota_display import QuotaDisplay
 
 # Messages the page may post; anything else is dropped.
 BRIDGE_ACTIONS = frozenset({
     "ready", "refresh", "switch", "rotate", "toggleAuto", "restartEngine",
     "toggleDisabled", "remove", "addLogin", "addToken", "setTitleProvider",
-    "setTitlePct", "setInterval", "setThreshold", "toggleName", "toggleScoped",
+    "setTitlePct", "setQuotaDisplay", "setInterval", "setThreshold", "toggleName", "toggleScoped",
     "setStyle", "toggleIntegration", "refreshCreds", "openLog", "upgrade", "quit",
 })
 
@@ -141,6 +142,10 @@ def dispatch(controller, body, confirm=None) -> dict | None:
             if not isinstance(value, str) or value not in ("auto", *PROVIDERS):
                 return bad()
             reply["ok"] = bool(controller.set_display("title_provider", value))
+        elif action == "setQuotaDisplay":
+            if value not in tuple(QuotaDisplay):
+                return bad()
+            reply["ok"] = bool(controller.set_quota_display(value))
         elif action == "setTitlePct":
             if not isinstance(value, str) or value not in TITLE_PCT_CHOICES:
                 return bad()
@@ -317,6 +322,12 @@ def tightest_used_pct(payload: dict) -> float | None:
     return None
 
 
+def title_ring_pct(payload: dict) -> float | None:
+    used = tightest_used_pct(payload)
+    mode = QuotaDisplay(payload.get("settings", {}).get("quotaDisplay", "used"))
+    return None if used is None else mode.percent(used)
+
+
 def _ring_image(used_pct: float | None):
     from AppKit import NSBezierPath, NSColor, NSImage
 
@@ -416,13 +427,13 @@ def _make_shell_class():
             button.setTitle_(f" {title}" if title else "")
             button.setToolTip_(f"ccswap: {self.controller.title_label()}")  # the title itself carries no provider tag
             payload = payload or self.controller.payload()
-            used = tightest_used_pct(payload)
+            fill = title_ring_pct(payload)
             try:
                 from ccswap.brand import status_image
 
-                image = status_image(used, self.controller.title_provider())
+                image = status_image(fill, self.controller.title_provider())
             except Exception:  # brand glyph not available yet: keep the ring
-                image = _ring_image(used)
+                image = _ring_image(fill)
             button.setImage_(image)
             button.setImagePosition_(2 if title else 1)  # NSImageLeft / NSImageOnly
             return payload

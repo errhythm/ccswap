@@ -66,7 +66,8 @@ from ccswap.menubar import (
     resolve_title_provider,
     should_surface_engine_error,
 )
-from ccswap.settings import TITLE_PCT_CHOICES, load_settings, parse_model_names, set_setting
+from ccswap.quota_display import QuotaDisplay
+from ccswap.settings import TITLE_PCT_CHOICES, load_settings, load_ui_settings, parse_model_names, set_setting
 from ccswap.snapshot_source import SnapshotSource
 from ccswap.switcher import SENTINEL_NOTES, USAGE_RELOGIN_REQUIRED
 
@@ -199,6 +200,7 @@ class MenuBarController:
         self.last_switch_changed = True  # False when the last rotate kept the same account
         self._logger = getattr(claude_switcher, "_logger", None) or logging.getLogger("ccswap")
         self.settings = MenuBarSettings.load(backup_root)
+        self.quota_display = load_ui_settings(backup_root).effective_quota_display
         self.states: dict[str, ProviderState] = {}
         self._sources: dict[str, SnapshotSource] = {}
         self._watch: dict[str, tuple] = {}  # pid -> (path, changed(adapted), last mtime)
@@ -447,6 +449,7 @@ class MenuBarController:
             alias=adapted.get("active_alias"),
             attention=self.health()[1],
             icon=icon,
+            mode=self.quota_display,
         )
 
     def title_label(self) -> str:
@@ -851,6 +854,16 @@ class MenuBarController:
         self._restart_running_engines()  # the shared setting applies immediately
         return True
 
+    def set_quota_display(self, value: str) -> bool:
+        try:
+            mode = QuotaDisplay(value)
+            set_setting(self.backup_root, "ui.quotaDisplay", mode.value)
+        except (ValueError, ClaudeSwitchError, OSError) as exc:
+            self.alert(APP, f"Couldn't save quota display: {exc}")
+            return False
+        self.quota_display = mode
+        return True
+
     def set_display(self, field: str, value) -> bool:
         """title_pct, show_account_name, title_scoped, refresh_interval, title_provider, style."""
         is_int = isinstance(value, int) and not isinstance(value, bool)
@@ -995,6 +1008,7 @@ def build_payload(controller: MenuBarController) -> dict:
             "style": settings.style,
             "titleProvider": settings.title_provider,
             "titlePct": settings.title_pct,
+            "quotaDisplay": controller.quota_display.value,
             "showAccountName": settings.show_account_name,
             "titleScoped": settings.title_scoped,
             "refreshInterval": settings.refresh_interval,

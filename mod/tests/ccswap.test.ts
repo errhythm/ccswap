@@ -113,6 +113,19 @@ test('ui.mask hides emails in the list and switch output', async ($, on) => {
   expect(best.text).toContain('Switched to Account-1 (o•e@e•••.com)')
 })
 
+test('remaining quota counts down while the switch threshold stays in percent used', async ($, on) => {
+  on('process.run', ($, e) => {
+    const [, verb, , key] = e.argv
+    const stdout = verb === 'list' ? listJson(2, TWO)
+      : JSON.stringify({ key, value: key === 'ui.quotaDisplay' ? 'remaining' : key === 'autoswitch.threshold' ? 90 : null })
+    return { value: { exitCode: 0, stdout, stderr: '', isStdoutTruncated: false, isStderrTruncated: false } }
+  })
+  const out = await slash($, '')
+  expect(out.text).toContain('78% left')
+  expect(out.text).toContain('100% left')
+  expect(out.text).toContain('switch threshold 90%')
+})
+
 test('maskEmail matches the TUI mask', () => {
   expect(maskEmail('alice@acme.com')).toBe('a•••e@a•••.com')
   expect(maskEmail('ab@x')).toBe('a•@•')

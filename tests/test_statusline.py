@@ -8,7 +8,8 @@ from unittest.mock import patch
 
 import pytest
 
-from ccswap import statusline
+from ccswap import cli, statusline
+from ccswap.settings import set_setting
 
 ANSI = re.compile(r"\x1b\[[0-9;]*m")
 NOW = time.time()
@@ -74,6 +75,26 @@ def test_render_dark_with_rate_limits(backup):
     assert "38;2;215;135;95mOpus" in out  # dark accent on the model
     assert "38;2;215;95;95m" in out  # 95% weekly is critical
     assert "$5.00/$20.00" in text  # extra usage comes from the cache
+
+
+def test_cli_quota_override_and_saved_default(backup, capsys, monkeypatch):
+    monkeypatch.setattr("ccswap.paths.get_backup_root", lambda: backup)
+
+    def read(*flags):
+        monkeypatch.setattr("sys.argv", ["ccswap", *flags, "statusline"])
+        monkeypatch.setattr("sys.stdin", io.StringIO(json.dumps(SAMPLE)))
+        with pytest.raises(SystemExit) as result:
+            cli.main()
+        assert result.value.code == 0
+        return plain(capsys.readouterr().out)
+
+    assert "5% left" in read("--remaining")
+    assert "95%" in read()
+    set_setting(backup, "ui.quotaDisplay", "remaining")
+    assert "95%" in read("--used")
+    remaining = read()
+    assert "5% left" in remaining and "next: #1 88% left" in remaining
+    assert "$5.00/$20.00" in remaining and "40%" in remaining
 
 
 def test_mask_hides_the_active_email(backup):

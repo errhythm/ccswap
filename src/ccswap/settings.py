@@ -36,6 +36,7 @@ from pathlib import Path
 from ccswap.exceptions import ConfigError
 from ccswap.fsutil import atomic_write_text, publish_target
 from ccswap.locking import FileLock
+from ccswap.quota_display import QuotaDisplay, quota_display_override
 
 SETTINGS_SCHEMA_VERSION = 1
 SETTINGS_FILENAME = "settings.json"
@@ -128,6 +129,11 @@ class UiSettings:
     mask: bool = False
     star_prompt: bool = True
     org_tag: str = "auto"
+    quota_display: QuotaDisplay = QuotaDisplay.USED
+
+    @property
+    def effective_quota_display(self) -> QuotaDisplay:
+        return quota_display_override.get() or self.quota_display
 
 
 @dataclass(frozen=True)
@@ -425,6 +431,10 @@ SETTING_SPECS: dict[str, SettingSpec] = {
         SettingSpec(
             "ui", "theme", "theme", "choice", choices=("dark", "light", "auto"),
             help="Color theme; auto follows the terminal background",
+        ),
+        SettingSpec(
+            "ui", "quotaDisplay", "quota_display", "choice", choices=tuple(QuotaDisplay),
+            help="Show live quota as percent used or remaining",
         ),
         SettingSpec(
             "ui", "orgTag", "org_tag", "choice", choices=("auto", "on", "off"),
@@ -1068,9 +1078,13 @@ def load_ui_settings(backup_root: Path) -> UiSettings:
             org_tag, default.org_tag,
         )
         org_tag = default.org_tag
+    quota_display = section.get("quotaDisplay", default.quota_display)
+    if quota_display not in SETTING_SPECS["ui.quotaDisplay"].choices:
+        _logger.warning("settings.json: unsupported ui.quotaDisplay %r; using used", quota_display)
+        quota_display = default.quota_display
     return UiSettings(
         theme=theme, view=view, mask=mask, star_prompt=star_prompt,
-        org_tag=org_tag,
+        org_tag=org_tag, quota_display=QuotaDisplay(quota_display),
     )
 
 

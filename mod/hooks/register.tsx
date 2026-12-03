@@ -148,7 +148,7 @@ async function loadMask($: $): Promise<void> {
   masking = (await readConfig($, 'ui.mask'))?.value === true
 }
 
-function toSnapshot(data: any, gates: CcswapGates): CcswapSnapshot {
+function toSnapshot(data: any, gates: CcswapGates, showRemaining: boolean): CcswapSnapshot {
   const accounts: CcswapAccount[] = (Array.isArray(data?.accounts) ? data.accounts : []).map((a: any) => ({
     number: Number(a.number),
     email: shown(String(a.email ?? '')),
@@ -159,7 +159,7 @@ function toSnapshot(data: any, gates: CcswapGates): CcswapSnapshot {
     scoped: toScoped(a.usage?.scoped),
   }))
   const active = typeof data?.activeAccountNumber === 'number' ? data.activeAccountNumber : null
-  return { active, threshold: gates.threshold, gates, accounts, error: null }
+  return { active, threshold: gates.threshold, gates, accounts, showRemaining, error: null }
 }
 
 function parseModels(value: unknown): string[] {
@@ -285,9 +285,10 @@ let applied = 0
 
 async function poll($: $): Promise<CcswapSnapshot> {
   const gen = ++issued
-  const [list, gates] = await Promise.all([
+  const [list, gates, display] = await Promise.all([
     ccswap($, ['list', '--provider', 'claude', '--json']),
     loadGates($),
+    readConfig($, 'ui.quotaDisplay'),
     loadMask($),
   ])
   const threshold = gates.threshold
@@ -303,7 +304,7 @@ async function poll($: $): Promise<CcswapSnapshot> {
     }
     applied = gen
     snap = list.ok
-      ? toSnapshot(list.data, gates)
+      ? toSnapshot(list.data, gates, display?.value === 'remaining')
       : { active: p?.active ?? null, threshold, gates, accounts: [], error: list.error }
     return snap
   })
@@ -313,7 +314,7 @@ async function poll($: $): Promise<CcswapSnapshot> {
 
   if (was && was.active !== null && now.active !== null && was.active !== now.active) {
     const acct = now.accounts.find(a => a.number === now.active)
-    const five = acct?.fiveHour ? ` (5h ${acct.fiveHour.pct}%)` : ''
+    const five = acct?.fiveHour ? ` (5h ${quotaLabel(acct.fiveHour.pct, now.showRemaining)})` : ''
     $.ui.toast(`ccswap: now on #${now.active} ${acct?.email ?? ''}${five}`)
   }
   return now
@@ -441,9 +442,17 @@ async function readTone($: $): Promise<CcswapTone> {
   return 'theme'
 }
 
-function cell(w: CcswapWindow | null): string {
+function displayPct(used: number, remaining = false): number {
+  return remaining ? Math.max(0, Math.min(100, 100 - used)) : used
+}
+
+function quotaLabel(used: number, remaining = false, width = 0): string {
+  return `${String(Math.round(displayPct(used, remaining))).padStart(width)}%${remaining ? ' left' : ''}`
+}
+
+function cell(w: CcswapWindow | null, remaining = false): string {
   if (w === null) return '  -'
-  return `${String(w.pct).padStart(3)}%${w.countdown ? ` (${w.countdown})` : ''}`
+  return `${quotaLabel(w.pct, remaining, 3)}${w.countdown ? ` (${w.countdown})` : ''}`
 }
 
 function listText(snap: CcswapSnapshot): string {
@@ -452,7 +461,7 @@ function listText(snap: CcswapSnapshot): string {
   const width = Math.max(...snap.accounts.map(a => a.email.length))
   const rows = snap.accounts.map(a => {
     const mark = a.active ? '●' : '○'
-    const usage = a.status === 'ok' ? `5h ${cell(a.fiveHour)}   7d ${cell(a.sevenDay)}` : a.status
+    const usage = a.status === 'ok' ? `5h ${cell(a.fiveHour, snap.showRemaining)}   7d ${cell(a.sevenDay, snap.showRemaining)}` : a.status
     return `${mark} #${a.number}  ${a.email.padEnd(width)}  ${usage}`
   })
   return [`accounts (● active, switch threshold ${snap.threshold}%)`, ...rows].join('\n')
@@ -686,13 +695,13 @@ export const register: Register = on => {
     }
     const bar = (w: CcswapWindow | null, label: string) => {
       if (w === null) return <Text color={c.muted}>{label} -   </Text>
-      const filled = Math.max(0, Math.min(10, Math.round(w.pct / 10)))
+      const filled = Math.max(0, Math.min(10, Math.round(displayPct(w.pct, snap.showRemaining) / 10)))
       return (
         <Text>
           <Text color={c.muted}>{label} </Text>
           <Text color={c[severity(w.pct, snap.threshold)]}>{'━'.repeat(filled)}</Text>
           <Text color={c.track}>{'─'.repeat(10 - filled)}</Text>
-          <Text color={c.fg}> {String(w.pct).padStart(3)}%  </Text>
+          <Text color={c.fg}> {quotaLabel(w.pct, snap.showRemaining, 3)}  </Text>
         </Text>
       )
     }
@@ -739,11 +748,11 @@ export const register: Register = on => {
             <Text color={c.accent} bold>ccswap</Text>
             <Text color={c.muted}> · </Text>
             <Text color={c[severity(bound.pct, bound.threshold)]}>
-              {bound.label} {bound.pct}%
+              {bound.label} {quotaLabel(bound.pct, snap.showRemaining)}
             </Text>
             <Text color={c.fg}> on #{active.number}</Text>
             <Text color={c.muted}> · </Text>
-            <Text color={best ? c.ok : c.muted}>{best ? `best: #${best.number} (${bestPct}%)` : 'no account with more headroom'}</Text>
+            <Text color={best ? c.ok : c.muted}>{best && bestPct !== undefined ? `best: #${best.number} (${quotaLabel(bestPct, snap.showRemaining)})` : 'no account with more headroom'}</Text>
             <Text> </Text>
           </Text>
           {busy && <Text color={c.muted}>switching…</Text>}

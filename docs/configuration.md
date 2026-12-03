@@ -8,6 +8,7 @@ Tool preferences live in `settings.json` in the backup root; `ccswap config` rea
 ccswap config                              # list effective settings ("(default)" = not set)
 ccswap config get autoswitch.threshold
 ccswap config set autoswitch.threshold 80  # validated: rejects out-of-range values loudly
+ccswap config set ui.quotaDisplay remaining  # count down from 100% as quota is used
 ccswap config set ui.view codex             # combined (default), claude, or codex
 ccswap config set ui.mask on                # hide emails and org names in the TUI, mod and statusline
 ccswap config set ui.starPrompt off          # stop asking for a GitHub star after a switch
@@ -44,6 +45,12 @@ ccswap config path                         # the file `set` writes
 ```
 
 `ccswap config --help` lists every key with its valid range and default. Hand-editing the file still works — `ccswap config` is just a safer front door, and it points out any key in the file that nothing reads (a typo, say); `ccswap auto` logs the same keys when it starts. `list` and `get` take `--json` for scripting.
+
+## Show remaining quota
+
+Run `ccswap --remaining` for a dashboard that counts down, or put the flag before a command such as `ccswap --remaining menubar` or `ccswap --remaining list`. To use this view by default, run `ccswap config set ui.quotaDisplay remaining`. Use `ccswap --used` for a single run or `ccswap config unset ui.quotaDisplay` to restore the original default.
+
+You can also save the preference in the dashboard under **Settings → Display → Show quota left** or in the macOS menu bar under **Settings → General → Quota display**. The menu updates immediately when you choose there. If you change the setting from the CLI, reopen a running menu bar or dashboard to pick it up. A fresh window shows 100% left and an exhausted one shows 0% left. Warning colors and auto-switch thresholds still track consumption. For example, a 90% switch threshold trips at 10% left. JSON fields and historical readings retain their percent-used units.
 
 ## Backup and migration
 

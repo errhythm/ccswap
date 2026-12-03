@@ -46,6 +46,7 @@ from ccswap.settings import (
 from ccswap.tui import data
 from ccswap.tui.modals import ConfirmModal
 from ccswap.tui.overview import HeaderBar
+from ccswap.quota_display import QuotaDisplay
 from ccswap.tui.theme import Palette
 from ccswap.tui.widgets import AccountsPanel, CswapFooter
 
@@ -617,10 +618,14 @@ class AutoScreen(Screen):
                 entry.append(self.app.gettext("  usage unknown"), style=palette.muted)
                 key = 999.0
             else:
+                mode = self.app.quota_display
+                label = (
+                    self.app.gettext("  {pct:3.0f}{percent} left")
+                    if mode == QuotaDisplay.REMAINING
+                    else self.app.gettext("  {pct:3.0f}{percent} used")
+                )
                 entry.append(
-                    self.app.gettext("  {pct:3.0f}{percent} used").format(
-                        pct=pct, percent="%"
-                    ),
+                    label.format(pct=mode.percent(pct), percent="%"),
                     style=palette.severity(pct),
                 )
                 key = pct
