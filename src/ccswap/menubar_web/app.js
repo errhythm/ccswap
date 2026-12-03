@@ -80,6 +80,9 @@
   const round = (n) => Math.round(n);
   const remaining = () => data.settings.quotaDisplay === "remaining";
   const displayPct = (used) => remaining() ? Math.max(0, Math.min(100, 100 - used)) : used;
+  // The slider can reach 99.9% used (0.1% left). Keep decimal subtraction out of the label and bridge.
+  const thresholdPct = (pct, left) => left ? Number((100 - pct).toFixed(10)) : pct;
+  const thresholdLabel = (value, left) => `${value}% ${left ? "left" : "used"}`;
   const quotaLabel = (used) => `${round(displayPct(used))}%${remaining() ? " left" : ""}`;
   const fillPct = (used) => typeof used === "number" ? Math.min(100, Math.max(0, displayPct(used))) : 0;
   const label = (acct) => acct.alias || acct.email || `#${acct.number}`;
@@ -447,7 +450,7 @@
   }
   function seg(options, current, onpick, full) {
     return h("div", { class: "seg" + (full ? " full" : "") }, options.map(([v, text, id]) =>
-      h("button", { class: v === current ? "sel" : "", onclick: () => onpick(v) }, id ? logo(id) : null, text)));
+      h("button", { class: v === current ? "sel" : "", "aria-pressed": String(v === current), onclick: () => onpick(v) }, id ? logo(id) : null, text)));
   }
   function selectRow(text, options, current, action) {
     const sel = h("select", {}, options.map(([v, l]) => h("option", { value: v, text: l, selected: v === current })));
@@ -474,18 +477,23 @@
       ...capable.map((p) => setRow(p.label, null, sw(p.autoSwitch.enabled,
         () => post({ action: "toggleAuto", provider: p.id, enabled: !p.autoSwitch.enabled })))),
       (() => {
-        const out = h("span", { class: "muted", text: `${round(s.threshold)}%` });
-        const rng = h("input", { type: "range", min: 40, max: 99, value: round(s.threshold) });
-        rng.addEventListener("input", () => { out.textContent = `${rng.value}%`; });
-        rng.addEventListener("change", () => post({ action: "setThreshold", value: Number(rng.value) }));
-        return setRow(remaining() ? "Switch at (% used)" : "Switch at", null, h("div", { class: "row" }, rng, out));
+        const left = remaining();
+        const value = thresholdPct(s.threshold, left);
+        const label = thresholdLabel(value, left);
+        const out = h("span", { class: "muted", text: label });
+        const rng = h("input", { type: "range", min: left ? 0.1 : 40, max: left ? 60 : 99.9, step: 0.1,
+          value, "aria-label": "Switch at", "aria-valuetext": label });
+        rng.addEventListener("input", () => {
+          out.textContent = thresholdLabel(rng.value, left);
+          rng.setAttribute("aria-valuetext", out.textContent);
+        });
+        rng.addEventListener("change", () => post({ action: "setThreshold", value: thresholdPct(Number(rng.value), left) }));
+        return setRow("Switch at", null, h("div", { class: "row" }, rng, out));
       })()));
     const ci = s.claudeIntegrations || {};
     const names = { statusline: "Claude Code statusline", mod: "Claude Code mod" };
     const iv = REFRESH.includes(s.refreshInterval) ? REFRESH : REFRESH.concat(s.refreshInterval).sort((a, b) => a - b);
     wrap.append(group("General",
-      setRow("Quota display", null, seg([["used", "Used"], ["remaining", "Remaining"]], s.quotaDisplay || "used",
-        (v) => post({ action: "setQuotaDisplay", value: v }))),
       selectRow("Refresh every", iv.map((v) => [v, `${v} s`]), s.refreshInterval, "setInterval"),
       setRow("Style", null, seg([["popover", "Popover"], ["classic", "Classic"]], s.style, (v) => post({ action: "setStyle", value: v }))),
       ...Object.keys(ci).map((key) => setRow(names[key] || `Claude ${key}`, null, sw(ci[key], () => post({ action: "toggleIntegration", key }))))));
@@ -514,9 +522,15 @@
   function drawHead() {
     const head = document.getElementById("head");
     const any = data.providers.some(autoOn);
+    const left = remaining();
+    const threshold = thresholdLabel(thresholdPct(data.settings.threshold, left), left);
     head.replaceChildren(h("span", { class: "tile" }, headMark()), h("span", { class: "title", text: "ccswap" }),
       h("span", { class: "spacer" }),
-      any ? autoChip(`Auto at ${round(data.settings.threshold)}%${remaining() ? " used" : ""}`, () => { tab = "settings"; draw(); }, data.settings.strategy ? `Strategy: ${data.settings.strategy}` : null) : null,
+      h("button", { class: "chip", title: any ? `Auto-switch strategy: ${data.settings.strategy || "best"}` : "Auto-switch is off",
+        onclick: () => {
+          tab = "settings"; draw();
+          document.querySelector("input[type=range]").focus();
+        } }, any ? h("i") : null, `${any ? "Auto" : "Switch"} at ${threshold}`),
       h("button", { class: "ib" + (checking() ? " spin" : ""), title: "Refresh", "aria-label": checking() ? "Refreshing" : "Refresh",
         onclick: () => post({ action: "refresh" }) }, icon("refresh")));
   }
@@ -559,6 +573,9 @@
     if (tab === "overview" && data.health && data.health.attention && data.health.label) {
       view.append(h("div", { class: "card err", text: data.health.label }));
     }
+    view.append(h("section", { class: "card" }, setRow("Quota display", null,
+      seg([["used", "Used"], ["remaining", "Remaining"]], data.settings.quotaDisplay || "used",
+        (v) => post({ action: "setQuotaDisplay", value: v })))));
     if (tab === "overview") for (const p of data.providers) view.append(overviewCard(p));
     else if (tab === "settings") view.append(settingsTab());
     else view.append(providerTab(prov));
@@ -579,8 +596,9 @@
 
   window.ccswap = {
     render(payload) {
+      const modeChanged = data && data.settings.quotaDisplay !== payload.settings.quotaDisplay;
       data = payload;
-      if (editing()) { dirty = true; return; } // do not wipe a field the user is typing in
+      if (editing() && !modeChanged) { dirty = true; drawHead(); return; } // keep the field while its saved threshold updates the header
       draw();
     },
     reply(r) {

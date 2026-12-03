@@ -15,8 +15,9 @@ import sys
 
 from dataclasses import dataclass
 
-from ccswap.quota_display import QuotaDisplay
 from ccswap import menubar
+from ccswap.autoswitch import pct_label
+from ccswap.quota_display import QuotaDisplay
 from ccswap.providers import PROVIDERS
 from ccswap.settings import TITLE_PCT_CHOICES
 
@@ -111,11 +112,6 @@ def _settings_menu(controller, payload) -> MenuRow:
                     state=s.title_provider == value)
             for value, label in (("auto", "Auto"), *((p, sp.label) for p, sp in PROVIDERS.items()))
         )),
-        MenuRow("Quota display", children=tuple(
-            MenuRow(mode.value.capitalize(), action="set_quota_display", args=(mode.value,),
-                    state=controller.quota_display == mode)
-            for mode in QuotaDisplay
-        )),
         MenuRow("Title percentage", children=tuple(
             MenuRow(_TITLE_PCT_LABELS[m], action="set_display", args=("title_pct", m),
                     state=s.title_pct == m)
@@ -137,11 +133,6 @@ def _settings_menu(controller, payload) -> MenuRow:
             enabled = bool((auto.get(pid) or {}).get("enabled"))
             items.append(MenuRow(f"Auto-switch {spec.label} accounts", action="set_auto",
                                  args=(pid, not enabled), state=enabled))
-    current = pset.get("threshold")
-    items.append(MenuRow("Auto-switch threshold", children=tuple(
-        MenuRow(f"{p}%", action="set_threshold", args=(p,), state=current == p)
-        for p in menubar.AUTO_THRESHOLD_CHOICES
-    )))
     for key, label in _INTEGRATIONS:
         items.append(MenuRow(label, action="toggle_claude_integration", args=(key,),
                              state=bool(integrations.get(key))))
@@ -167,7 +158,26 @@ def menu_spec(controller) -> list[MenuRow]:
     if update:
         rows.append(MenuRow("Updating ccswap…") if update.get("busy") else
                     MenuRow(f"Update to ccswap {update['version']}", action="start_upgrade"))
-    rows.append(_SEP)
+    mode = controller.quota_display
+    current = (payload.get("settings") or {}).get("threshold")
+    choices = menubar.AUTO_THRESHOLD_CHOICES
+    label = "Auto-switch threshold"
+    unit = "left" if mode == QuotaDisplay.REMAINING else "used"
+    if current:
+        label = f"Switch at {pct_label(mode.percent(current))}% {unit}"
+        choices = sorted({*choices, current})
+    rows.extend((
+        MenuRow("Quota display", children=tuple(
+            MenuRow(choice.value.capitalize(), action="set_quota_display", args=(choice.value,),
+                    state=mode == choice)
+            for choice in QuotaDisplay
+        )),
+        MenuRow(label, children=tuple(
+            MenuRow(f"{pct_label(mode.percent(p))}% {unit}", action="set_threshold", args=(p,), state=current == p)
+            for p in choices
+        )),
+        _SEP,
+    ))
     for pid, spec in PROVIDERS.items():
         caps = spec.capabilities
         state = controller.states.get(pid)

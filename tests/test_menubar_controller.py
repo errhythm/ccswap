@@ -371,9 +371,9 @@ def test_threshold_restarts_running_engines(env):
     ctl._spawn = lambda fn, *a: None
     ctl.set_auto("claude", True)
     old = ctl.states["claude"].engine
-    assert ctl.set_threshold(95) is True
+    assert ctl.set_threshold(99.9) is True
     assert old.stopped and ctl.states["claude"].engine is not old
-    assert ctl.threshold() == 95
+    assert ctl.threshold() == 99.9
 
 
 # ---- watchers -----------------------------------------------------------------------

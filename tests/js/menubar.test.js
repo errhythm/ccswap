@@ -379,3 +379,39 @@ test("remaining quota reverses fills while the tightest window still carries its
   click(btn("Used"));
   assert.deepEqual(lastPost(), { action: "setQuotaDisplay", value: "used" });
 });
+
+test("changing quota display on opening the menu also changes how the switch threshold is edited", () => {
+  const p = payload();
+  boot(structuredClone(p));
+  assert.ok(btn("Used")?.classList.contains("sel"), "current preference is visible on All");
+  click(btn("Remaining"));
+  assert.deepEqual(lastPost(), { action: "setQuotaDisplay", value: "remaining" });
+  p.settings.quotaDisplay = "remaining";
+  w.ccswap.render(structuredClone(p));
+  assert.ok(btn("Remaining").classList.contains("sel"));
+  click(btn("Auto at 10% left"));
+  const slider = $("input[type=range]");
+  assert.deepEqual([slider.min, slider.value, slider.max], ["0.1", "10", "60"]);
+  for (const [left, used] of [["0.1", 99.9], ["15", 85], ["60", 40]]) {
+    slider.value = left;
+    slider.dispatchEvent(new w.Event("input"));
+    assert.equal(slider.getAttribute("aria-valuetext"), left + "% left");
+    assert.ok(slider.parentElement.textContent.includes(left + "% left"));
+    slider.dispatchEvent(new w.Event("change"));
+    assert.deepEqual(lastPost(), { action: "setThreshold", value: used });
+    p.settings.threshold = used;
+    w.ccswap.render(structuredClone(p));
+    assert.ok(btn("Auto at " + left + "% left"));
+  }
+  click(btn("Used"));
+  assert.deepEqual(lastPost(), { action: "setQuotaDisplay", value: "used" });
+  p.settings.quotaDisplay = "used";
+  p.settings.threshold = 99.9;
+  w.ccswap.render(structuredClone(p));
+  const used = $("input[type=range]");
+  assert.deepEqual([used.min, used.value, used.max], ["40", "99.9", "99.9"]);
+  assert.equal(used.getAttribute("aria-valuetext"), "99.9% used");
+  used.value = "80";
+  used.dispatchEvent(new w.Event("change"));
+  assert.deepEqual(lastPost(), { action: "setThreshold", value: 80 });
+});

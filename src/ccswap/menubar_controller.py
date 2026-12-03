@@ -474,10 +474,10 @@ class MenuBarController:
         except Exception:
             return "best"
 
-    def threshold(self) -> int:
+    def threshold(self) -> float:
         """Current auto-switch threshold from core settings (0 when unreadable)."""
         try:
-            return int(load_settings(self.backup_root).threshold)
+            return load_settings(self.backup_root).threshold
         except Exception:
             return 0
 
@@ -847,7 +847,7 @@ class MenuBarController:
 
     def set_threshold(self, pct: float) -> bool:
         try:
-            set_setting(self.backup_root, "autoswitch.threshold", str(int(pct)))
+            set_setting(self.backup_root, "autoswitch.threshold", str(pct))
         except Exception as e:
             self.alert(APP, f"Couldn't set threshold: {e}")
             return False
