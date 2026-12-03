@@ -66,8 +66,8 @@ from ccswap.menubar import (
     resolve_title_provider,
     should_surface_engine_error,
 )
-from ccswap.quota_display import QuotaDisplay
-from ccswap.settings import TITLE_PCT_CHOICES, load_settings, load_ui_settings, parse_model_names, set_setting
+from ccswap.quota_display import QuotaDisplay, quota_display_override
+from ccswap.settings import TITLE_PCT_CHOICES, load_settings, load_ui_settings, parse_model_names, set_setting, settings_stamp
 from ccswap.snapshot_source import SnapshotSource
 from ccswap.switcher import SENTINEL_NOTES, USAGE_RELOGIN_REQUIRED
 
@@ -200,6 +200,7 @@ class MenuBarController:
         self.last_switch_changed = True  # False when the last rotate kept the same account
         self._logger = getattr(claude_switcher, "_logger", None) or logging.getLogger("ccswap")
         self.settings = MenuBarSettings.load(backup_root)
+        self._quota_stamp = settings_stamp(backup_root)
         self.quota_display = load_ui_settings(backup_root).effective_quota_display
         self.states: dict[str, ProviderState] = {}
         self._sources: dict[str, SnapshotSource] = {}
@@ -361,6 +362,13 @@ class MenuBarController:
             self._restart_asked = False
             self._restart_after_update("the new version")
         changed = self._apply_results() or bool(calls)
+        stamp = settings_stamp(self.backup_root)
+        if stamp != self._quota_stamp:
+            self._quota_stamp = stamp
+            if quota_display_override.get() is None:
+                mode = load_ui_settings(self.backup_root).quota_display
+                changed = changed or mode != self.quota_display
+                self.quota_display = mode
         note, self._claude_note = self._claude_note, None
         if note is not None:
             ok, message = note
@@ -564,7 +572,7 @@ class MenuBarController:
             elif kind == "account-quarantined":
                 self.notify(APP, "Account quarantined", ev.human())
             elif kind == "waste-warning":
-                self.notify(APP, "Quota about to go unused", ev.human())
+                self.notify(APP, "Quota about to go unused", ev.human(self.quota_display))
             elif kind == "config-warning":
                 self.notify(APP, "Configuration warning", ev.human())
             elif kind == "error":
@@ -863,6 +871,11 @@ class MenuBarController:
             return False
         self.quota_display = mode
         return True
+
+    def toggle_quota_display(self, value: str) -> bool:
+        if value not in (QuotaDisplay.USED, QuotaDisplay.REMAINING):
+            return False
+        return self.set_quota_display(self.quota_display.toggle(QuotaDisplay(value)))
 
     def set_display(self, field: str, value) -> bool:
         """title_pct, show_account_name, title_scoped, refresh_interval, title_provider, style."""

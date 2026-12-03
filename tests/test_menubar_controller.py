@@ -120,7 +120,7 @@ class Ev:
     message: str = "msg"
     dry_run: bool = False
 
-    def human(self):
+    def human(self, mode=None):
         return self.text
 
 
@@ -490,6 +490,15 @@ def test_quota_display_applies_to_the_title_and_saves_the_default(env):
     assert "5% left · 0% left" in ctl.title()
     assert ctl.payload()["settings"]["quotaDisplay"] == "remaining"
     assert settings.load_ui_settings(ctl.backup_root).quota_display == "remaining"
+    assert ctl.toggle_quota_display("used")
+    assert "95% used / 5% left · 101% used / 0% left" in ctl.title()
+    assert ctl.toggle_quota_display("remaining")
+    assert ctl.toggle_quota_display("used")
+    assert "%" not in ctl.title()
+    assert settings.load_ui_settings(ctl.backup_root).quota_display == "none"
+    settings.set_setting(ctl.backup_root, "ui.quotaDisplay", "both")
+    assert ctl.tick()
+    assert ctl.payload()["settings"]["quotaDisplay"] == "both"
 
 
 def test_set_display_rejects_bogus_and_persists(env):

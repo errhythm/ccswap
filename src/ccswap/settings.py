@@ -434,7 +434,7 @@ SETTING_SPECS: dict[str, SettingSpec] = {
         ),
         SettingSpec(
             "ui", "quotaDisplay", "quota_display", "choice", choices=tuple(QuotaDisplay),
-            help="Show live quota as percent used or remaining",
+            help="Show quota used, remaining, both percentages, or neither",
         ),
         SettingSpec(
             "ui", "orgTag", "org_tag", "choice", choices=("auto", "on", "off"),

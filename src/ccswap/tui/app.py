@@ -24,7 +24,7 @@ from ccswap.agy import AgyAccountSwitcher
 from ccswap.i18n import localize_bindings, mark, translator
 from ccswap.models import AccountSnapshot, AccountsSnapshot, org_tag_shown
 from ccswap.exceptions import ClaudeSwitchError
-from ccswap.quota_display import QuotaDisplay
+from ccswap.quota_display import QuotaDisplay, quota_display_override
 from ccswap.settings import (
     AutoSwitchSettings,
     gate_thresholds,
@@ -170,6 +170,7 @@ class CswapApp(App):
             self._threshold_5h = None
             self._threshold_7d = None
             self._model_thresholds = None
+        self._quota_stamp = settings_stamp(switcher.backup_dir)
         try:
             ui_settings = load_ui_settings(switcher.backup_dir)
             self._theme_name = ui_settings.theme
@@ -272,6 +273,12 @@ class CswapApp(App):
         one store-only lane. Auto mode already has an engine fetching, so it
         launches only store-only snapshots.
         """
+        root = self.switcher_for("claude").backup_dir
+        stamp = settings_stamp(root)
+        if stamp != self._quota_stamp:
+            self._quota_stamp = stamp
+            if quota_display_override.get() is None:
+                self.quota_display = load_ui_settings(root).quota_display
         for provider in PROVIDERS:
             if self._store_only[provider]:
                 self._start_store_refresh(provider)

@@ -200,19 +200,19 @@ def _worst_pct(usage: dict) -> float | None:
 
 
 def _rate_line(label: str, pct: float, reset: float | None, with_date: bool, p: _Palette, mode: QuotaDisplay) -> str:
-    line = f"{_c(p.fg, label)} {_bar(pct, p, mode)} {_c(p.severity(pct), mode.label(pct, width=3))}"
+    line = _c(p.fg, label)
+    if mode != QuotaDisplay.NONE:
+        line += f" {_bar(pct, p, mode)} {_c(p.severity(pct), mode.label(pct, width=3))}"
     if reset:
         line += f" {_c(p.muted, '⟳')} {_c(p.fg, _clock(reset, with_date))}"
     return line
 
 
-def _passed_line(label: str, reset: float, with_date: bool, p: _Palette) -> str:
+def _passed_line(label: str, reset: float, with_date: bool, p: _Palette, mode: QuotaDisplay) -> str:
     """A cached window whose reset has passed: no figure, since the stored one
     describes the window that ended (``oauth.window_reset_passed``)."""
-    return (
-        f"{_c(p.fg, label)} {_c(p.muted, '?')} "
-        f"{_c(p.muted, 'reset')} {_c(p.fg, _clock(reset, with_date))}"
-    )
+    figure = "" if mode == QuotaDisplay.NONE else " " + _c(p.muted, "?")
+    return f"{_c(p.fg, label)}{figure} {_c(p.muted, 'reset')} {_c(p.fg, _clock(reset, with_date))}"
 
 
 def _spend_line(live: object, cached: object, p: _Palette) -> str | None:
@@ -279,9 +279,10 @@ def render(
     if active:
         acct_parts.append(_c(p.accent, f"#{active.num}") + " " + _c(p.fg, active.label))
     if best and (pct := _worst_pct(best.usage or {})) is not None:
-        acct_parts.append(
-            _c(p.muted, "next: ") + _c(p.fg, f"#{best.num}") + " " + _c(p.severity(pct), mode.label(pct))
-        )
+        next_account = _c(p.muted, "next: ") + _c(p.fg, f"#{best.num}")
+        if mode != QuotaDisplay.NONE:
+            next_account += " " + _c(p.severity(pct), mode.label(pct))
+        acct_parts.append(next_account)
     if acct_parts:
         lines.append(sep.join(acct_parts))
 
@@ -296,9 +297,9 @@ def render(
             win = cached.get(key) or {}
             pct, reset = _num(win.get("pct")), _epoch(win.get("resets_at"))
             if pct is not None and reset and oauth.window_reset_passed(win):
-                bars.append(_passed_line(label, reset, True, p))
+                bars.append(_passed_line(label, reset, True, p, mode))
                 continue
-        if pct is not None:
+        if pct is not None and (mode != QuotaDisplay.NONE or reset):
             bars.append(_rate_line(label, pct, reset, with_date, p, mode))
     if line := _spend_line(rates.get("spend_limit"), cached.get("spend"), p):
         bars.append(line)

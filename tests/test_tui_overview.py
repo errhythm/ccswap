@@ -349,6 +349,10 @@ def test_remaining_gauge_and_window_labels():
     for render in (overview.account_block, overview.compact_block):
         text = render(acc, "claude", width=132, now=FROZEN, palette=Palette.DARK, mode=mode).plain
         assert "78% left" in text and "81% left" not in text
+        both = render(acc, "claude", width=132, now=FROZEN, palette=Palette.DARK, mode=QuotaDisplay.BOTH).plain
+        assert "22% used / 78% left" in both
+        hidden = render(acc, "claude", width=132, now=FROZEN, palette=Palette.DARK, mode=QuotaDisplay.NONE).plain
+        assert "%" not in hidden and "━" not in hidden and "a@x.com" in hidden
 
 
 def test_window_past_its_reset_is_a_row_drawn_as_unknown():

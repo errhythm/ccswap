@@ -18,6 +18,9 @@ import {
   label,
   listAccounts,
   ProviderData,
+  QuotaDisplay,
+  quotaDisplay,
+  quotaLabel,
   resolveBinary,
   run,
   switchArgs,
@@ -25,36 +28,29 @@ import {
   windowsOf,
 } from "./ccswap";
 
-function quotaLabel(used: number, remaining: boolean): string {
-  const pct = remaining ? Math.max(0, Math.min(100, 100 - used)) : used;
-  return `${Math.round(pct)}%${remaining ? " left" : ""}`;
-}
-
-function windowTag(window: AccountWindow, remaining: boolean): List.Item.Accessory {
+function windowTag(window: AccountWindow, mode: QuotaDisplay): List.Item.Accessory {
   const name = window.label;
   // null: the API reported the window without a utilization figure.
   if (window.pct === null) return { tag: `${name} ?`, tooltip: window.countdown && `Resets in ${window.countdown}` };
   const pct = Math.round(window.pct);
   const color = pct >= 90 ? Color.Red : pct >= 70 ? Color.Orange : undefined;
   return {
-    tag: { value: `${name} ${quotaLabel(window.pct, remaining)}`, color },
+    tag: { value: `${name} ${quotaLabel(window.pct, mode)}`, color },
     tooltip: window.countdown && `Resets in ${window.countdown}`,
   };
 }
 
-function windowAccessories(windows: AccountWindow[], remaining: boolean): List.Item.Accessory[] {
+function windowAccessories(windows: AccountWindow[], mode: QuotaDisplay): List.Item.Accessory[] {
+  if (mode === "none") return [];
   const { shown, rest } = rowWindows(windows);
-  const more = rest.map((w) => `${w.label} ${w.pct === null ? "?" : quotaLabel(w.pct, remaining)}`).join("\n");
-  return [
-    ...shown.map((w) => windowTag(w, remaining)),
-    ...(rest.length ? [{ tag: `+${rest.length}`, tooltip: more }] : []),
-  ];
+  const more = rest.map((w) => `${w.label} ${quotaLabel(w.pct, mode)}`).join("\n");
+  return [...shown.map((w) => windowTag(w, mode)), ...(rest.length ? [{ tag: `+${rest.length}`, tooltip: more }] : [])];
 }
 
-function accessories(account: Account, remaining: boolean): List.Item.Accessory[] {
+function accessories(account: Account, mode: QuotaDisplay): List.Item.Accessory[] {
   return [
     ...(account.disabled ? [{ tag: "Disabled" }] : []),
-    ...windowAccessories(windowsOf(account), remaining),
+    ...windowAccessories(windowsOf(account), mode),
     ...(account.active ? [{ icon: { source: Icon.CheckCircle, tintColor: Color.Green }, tooltip: "Active" }] : []),
   ];
 }
@@ -65,7 +61,7 @@ async function listView(bin: string) {
     // Versions before ui.quotaDisplay always showed utilization.
     run(bin, ["config", "get", "ui.quotaDisplay"]).catch(() => "used"),
   ]);
-  return { providers, remaining: mode.trim() === "remaining" };
+  return { providers, mode: quotaDisplay(mode.trim()) };
 }
 
 export default function Command() {
@@ -167,7 +163,7 @@ export default function Command() {
               title={label(account)}
               subtitle={account.alias ? account.email : account.organizationName}
               keywords={[account.email, String(account.number)]}
-              accessories={accessories(account, data?.remaining ?? false)}
+              accessories={accessories(account, data?.mode ?? "used")}
               actions={
                 <ActionPanel>
                   {/* Raycast hides shortcuts on the first two actions, so ⌘B sits third. */}

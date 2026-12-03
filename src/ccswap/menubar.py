@@ -205,6 +205,8 @@ def _title_figure(window: dict | None, now: float, mode: QuotaDisplay) -> str | 
     figures in place, since the title tells 5h from 7d by position alone.
     None for a window the account lacks or one reported without a figure.
     """
+    if mode == QuotaDisplay.NONE:
+        return None
     if oauth.window_reset_passed(window, now):
         return "?"
     if isinstance(window, dict) and isinstance(window.get("pct"), (int, float)):
@@ -368,19 +370,21 @@ def usage_summary(
         if oauth.window_reset_passed(window, now):
             # The stored figure describes the window that ended: no figure,
             # and nothing to measure against pace.
-            parts.append(f"{label} ?")
+            if mode != QuotaDisplay.NONE:
+                parts.append(f"{label} ?")
             continue
         pace_result = None
         if key in ("seven_day", "weekly"):
             pace_result = pace.compute_pace(window, fetched_at=fetched_at)
         if isinstance(window, dict) and isinstance(window.get("pct"), (int, float)):
-            seg = f"{label} {mode.label(window['pct'])}"
+            seg = f"{label} {mode.label(window['pct'])}".rstrip()
             if pace_result and pace_result.ahead:
                 seg += " (ahead)"
             countdown = _live_countdown(window, now)
             if countdown:
                 seg += f" ({countdown})"  # time until this window resets
-            parts.append(seg)
+            if seg != label:
+                parts.append(seg)
     reset_credits = usage.get("reset_credits")
     if isinstance(reset_credits, dict) and isinstance(
         reset_credits.get("available"), int
@@ -422,12 +426,12 @@ def usage_summary(
     # Per-model weekly limits (e.g. Fable), from the usage API's ``limits`` array.
     for window in usage.get("scoped") or []:
         if oauth.window_reset_passed(window, now):
-            if window.get("name"):
+            if window.get("name") and mode != QuotaDisplay.NONE:
                 parts.append(f"{window['name']} ?")  # as the 5h/7d rows above
             continue
         pace_result = pace.compute_pace(window, fetched_at=fetched_at)
         if isinstance(window, dict) and isinstance(window.get("pct"), (int, float)) and window.get("name"):
-            seg = f"{window['name']} {mode.label(window['pct'])}"
+            seg = f"{window['name']} {mode.label(window['pct'])}".rstrip()
             if window["pct"] >= 100:
                 seg += " (!)"  # maxed model — the usual reason to switch
             elif pace_result and pace_result.ahead:
@@ -435,11 +439,12 @@ def usage_summary(
             countdown = _live_countdown(window, now)
             if countdown:
                 seg += f" ({countdown})"
-            parts.append(seg)
+            if seg != window["name"]:
+                parts.append(seg)
     spend = usage.get("spend")
     if isinstance(spend, dict) and isinstance(spend.get("pct"), (int, float)):
         parts.append(f"$ {spend['pct']:.0f}%")
-    return " · ".join(parts) if parts else "usage unavailable"
+    return " · ".join(parts) if parts or mode == QuotaDisplay.NONE else "usage unavailable"
 
 
 def format_account_label(
@@ -463,7 +468,7 @@ def format_account_label(
     """
     label = f"{alias}  ({email})" if alias else email
     marker = "  (disabled)" if disabled else ""
-    row = f"{num}  {label}{marker}  {usage_summary(usage, now, fetched_at, mode)}"
+    row = f"{num}  {label}{marker}  {usage_summary(usage, now, fetched_at, mode)}".rstrip()
     note = oauth.format_login_expiry(login_expires_at, quarantined, now)
     return f"{row} · {note}" if note else row
 
@@ -497,6 +502,8 @@ def _scoped_max(usage: dict | str | None, duration: str, now: float | None = Non
 def _scoped_figure(usage: dict | str | None, duration: str, now: float, mode: QuotaDisplay) -> str | None:
     """The title figure for an account with only scoped windows of one duration:
     the highest live pct, ``?`` when every such bucket's reset has passed."""
+    if mode == QuotaDisplay.NONE:
+        return None
     p = _scoped_max(usage, duration, now)
     if p is not None:
         return mode.label(p)

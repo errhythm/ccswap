@@ -54,6 +54,7 @@ from ccswap.exceptions import ClaudeSwitchError
 from ccswap.json_output import SCHEMA_VERSION, USAGE_TOKEN_EXPIRED
 from ccswap.locking import FileLock
 from ccswap.notify import EventNotifier
+from ccswap.quota_display import QuotaDisplay
 from ccswap.poll_policy import (
     ESCALATION_MARGIN_PCT,
     RESET_SLACK_S,
@@ -320,7 +321,7 @@ class AutoSwitchEvent:
             **self._fields(),
         }
 
-    def human(self) -> str:  # pragma: no cover - overridden
+    def human(self, mode: QuotaDisplay = QuotaDisplay.USED) -> str:  # pragma: no cover - overridden
         return self.kind
 
 
@@ -332,7 +333,7 @@ class WarmupEvent(AutoSwitchEvent):
     def _fields(self) -> dict:
         return {"message": self.message}
 
-    def human(self) -> str:
+    def human(self, mode: QuotaDisplay = QuotaDisplay.USED) -> str:
         return self.message
 
 
@@ -352,12 +353,13 @@ class WasteWarningEvent(AutoSwitchEvent):
             "unusedPct": round(self.unused_pct),
         }
 
-    def human(self) -> str:
+    def human(self, mode: QuotaDisplay | None = None) -> str:
         who = f"Account {self.account.get('number')}"
         if self.account.get("email"):
             who += f" ({self.account['email']})"
         hours = max(1, round(self.hours_left))
-        return f"{who} resets in {hours}h with {round(self.unused_pct)}% unused"
+        reading = f"{round(self.unused_pct)}% unused" if mode is None else mode.label(100 - self.unused_pct, show_used=True)
+        return f"{who} resets in {hours}h" + (f" with {reading}" if reading else " with quota to spare")
 
 
 @dataclass(frozen=True)
@@ -387,38 +389,38 @@ class PollEvent(AutoSwitchEvent):
             fields["windowsPct"] = self.windows
         return fields
 
-    def _describe(self, num: str) -> str:
+    def _describe(self, num: str, mode: QuotaDisplay) -> str:
         wins = self.windows.get(num)
         if wins:
-            return " · ".join(f"{name} {pct:.0f}%" for name, pct in wins.items())
+            return " · ".join(f"{name} {mode.label(pct)}" for name, pct in wins.items())
         h = self.headroom.get(num)
         if h is not None:
-            return f"{100 - h:.0f}%"
+            return mode.label(100 - h)
         err = self.fetch_errors.get(num)
         return f"? ({err})" if err else "?"
 
-    def human(self) -> str:
+    def human(self, mode: QuotaDisplay = QuotaDisplay.USED) -> str:
         if self.active is None:
             return "poll: no active account"
-        num = self.active.get("number")
-        h = self.headroom.get(str(num))
-        if h is not None:
-            used = f"{100 - h:.0f}% used"
-            if self.windows.get(str(num)):
-                used += f" [{self._describe(str(num))}]"
+        num = str(self.active.get("number"))
+        account = f"Account-{num} ({self.active.get('email')})"
+        h = self.headroom.get(num)
+        if h is None:
+            err = self.fetch_errors.get(num)
+            reading = f"usage unknown ({err})" if err else "usage unknown"
         else:
-            err = self.fetch_errors.get(str(num))
-            used = f"usage unknown ({err})" if err else "usage unknown"
+            reading = mode.label(100 - h, show_used=True)
+            if reading and self.windows.get(num):
+                reading += f" [{self._describe(num, mode)}]"
+        if reading:
+            account += f": {reading}"
+        if mode == QuotaDisplay.NONE:
+            return account
         others = ", ".join(
-            f"#{n}: {self._describe(n)}"
-            for n in self.headroom
-            if n != str(num)
+            f"#{n}: {self._describe(n, mode)}" for n in self.headroom if n != num
         )
-        tail = f" | others: {others}" if others else ""
-        return (
-            f"Account-{num} ({self.active.get('email')}): {used} "
-            f"(switch at {pct_label(self.threshold)}%){tail}"
-        )
+        threshold = mode.label(self.threshold, number_format=".10g")
+        return f"{account} (switch at {threshold})" + (f" | others: {others}" if others else "")
 
 
 @dataclass(frozen=True)
@@ -441,7 +443,7 @@ class SwitchEvent(AutoSwitchEvent):
             "dryRun": self.dry_run,
         }
 
-    def human(self) -> str:
+    def human(self, mode: QuotaDisplay = QuotaDisplay.USED) -> str:
         src = (
             f"Account-{self.from_ref.get('number')}" if self.from_ref else "(none)"
         )
@@ -459,12 +461,28 @@ class NoSwitchEvent(AutoSwitchEvent):
     kind: ClassVar[str] = "no-switch"
     reason: str
     detail: str = ""
+    comparison: tuple[str, float, float] | None = field(default=None, kw_only=True, repr=False, compare=False)
+
+    @classmethod
+    def below_threshold(
+        cls, window: str, used: float, gate: float, *, number_format: str = ".10g",
+    ) -> "NoSwitchEvent":
+        prefix = f"{window} " if window else ""
+        detail = f"{prefix}{used:{number_format}}% < {gate:{number_format}}%"
+        return cls(reason="below-threshold", detail=detail, comparison=(window, used, gate))
 
     def _fields(self) -> dict:
         return {"reason": self.reason, "detail": self.detail}
 
-    def human(self) -> str:
-        return f"no switch: {self.reason}" + (f" ({self.detail})" if self.detail else "")
+    def human(self, mode: QuotaDisplay = QuotaDisplay.USED) -> str:
+        detail = self.detail
+        if self.comparison and mode != QuotaDisplay.USED:
+            window, used, gate = self.comparison
+            reading = mode.label(used, number_format=".10g")
+            detail = " ".join(filter(None, (window, reading)))
+            if reading:
+                detail += f", switch at {mode.label(gate, number_format='.10g')}"
+        return f"no switch: {self.reason}" + (f" ({detail})" if detail else "")
 
 
 @dataclass(frozen=True)
@@ -477,7 +495,7 @@ class QuarantineEvent(AutoSwitchEvent):
     def _fields(self) -> dict:
         return {"number": self.number, "email": self.email, "reason": self.reason}
 
-    def human(self) -> str:
+    def human(self, mode: QuotaDisplay = QuotaDisplay.USED) -> str:
         return (
             f"Account-{self.number} ({self.email}) quarantined: {self.reason}. "
             f"Log in with it and run 'ccswap --add-account --slot {self.number}' "
@@ -495,7 +513,7 @@ class UnquarantineEvent(AutoSwitchEvent):
     def _fields(self) -> dict:
         return {"number": self.number, "email": self.email, "reason": self.reason}
 
-    def human(self) -> str:
+    def human(self, mode: QuotaDisplay = QuotaDisplay.USED) -> str:
         return f"Account-{self.number} ({self.email}) back in rotation ({self.reason})"
 
 
@@ -507,7 +525,7 @@ class AllExhaustedEvent(AutoSwitchEvent):
     def _fields(self) -> dict:
         return {"earliestResetAt": self.earliest_reset_at}
 
-    def human(self) -> str:
+    def human(self, mode: QuotaDisplay = QuotaDisplay.USED) -> str:
         if self.earliest_reset_at:
             return f"all accounts exhausted; earliest reset {self.earliest_reset_at}"
         return "all accounts exhausted; no reset time known"
@@ -522,7 +540,7 @@ class SleepEvent(AutoSwitchEvent):
     def _fields(self) -> dict:
         return {"seconds": round(self.seconds, 1), "until": self.until}
 
-    def human(self) -> str:
+    def human(self, mode: QuotaDisplay = QuotaDisplay.USED) -> str:
         return f"sleeping {self.seconds / 60:.0f}m (until {self.until})"
 
 
@@ -535,7 +553,7 @@ class ErrorEvent(AutoSwitchEvent):
     def _fields(self) -> dict:
         return {"message": self.message, "transient": self.transient}
 
-    def human(self) -> str:
+    def human(self, mode: QuotaDisplay = QuotaDisplay.USED) -> str:
         return f"error: {self.message}" + (" (will retry)" if self.transient else "")
 
 
@@ -551,7 +569,7 @@ class ConfigWarningEvent(AutoSwitchEvent):
     def _fields(self) -> dict:
         return {"message": self.message}
 
-    def human(self) -> str:
+    def human(self, mode: QuotaDisplay = QuotaDisplay.USED) -> str:
         return f"warning: {self.message}"
 
 
@@ -1543,16 +1561,7 @@ class AutoSwitchEngine:
                 # Home below its gates: consume-first must not nudge off it,
                 # or it would flap with the return-home rule.
                 if settings.strategy != "consume-first" or current == home_num:
-                    self._emit(
-                        NoSwitchEvent(
-                            reason="below-threshold",
-                            # Both sides through pct_label: .0f utilization could
-                            # display an impossible "100% < 99.9%".
-                            detail=self._below_threshold_detail(
-                                usage.get(current), active_headroom
-                            ),
-                        )
-                    )
+                    self._emit(self._below_threshold_event(usage.get(current), active_headroom))
                     return TickOutcome.NO_ACTION
                 # consume-first: below the threshold we still proactively move to
                 # whichever account's weekly window resets soonest, to burn the
@@ -1654,14 +1663,7 @@ class AutoSwitchEngine:
             # the exit-code contract identical across strategies: cron
             # wrappers keying on BLOCKED must not see false "blocked" from
             # the flag alone.
-            self._emit(
-                NoSwitchEvent(
-                    reason="below-threshold",
-                    detail=self._below_threshold_detail(
-                        usage.get(current), active_headroom
-                    ),
-                )
-            )
+            self._emit(self._below_threshold_event(usage.get(current), active_headroom))
             return TickOutcome.NO_ACTION
         if not oauth_candidates and not api_key_candidates:
             # Won't change until the user adds/recovers an account — no point
@@ -3358,15 +3360,12 @@ class AutoSwitchEngine:
             for num, value in usage.items()
         }
 
-    def _below_threshold_detail(self, usage_value, absolute_headroom: float) -> str:
+    def _below_threshold_event(self, usage_value, absolute_headroom: float) -> NoSwitchEvent:
         """``"50% < 90%"`` when gates share one threshold (the historical
         text); otherwise the tightest gate, ``"Fable 35% < 40%"``."""
         gates = self._active_gates()
         if not gates.overrides:
-            return (
-                f"{pct_label(100.0 - absolute_headroom)}% < "
-                f"{pct_label(gates.default)}%"
-            )
+            return NoSwitchEvent.below_threshold("", 100.0 - absolute_headroom, gates.default)
         windows = oauth.relevant_windows(
             usage_value if isinstance(usage_value, dict) else None,
             self._models,
@@ -3376,10 +3375,7 @@ class AutoSwitchEngine:
             windows,
             key=lambda w: (gates.for_label(w[0]) - w[1], -w[1]),
         )
-        return (
-            f"{label} {pct_label(pct)}% < "
-            f"{pct_label(gates.for_label(label))}%"
-        )
+        return NoSwitchEvent.below_threshold(label, pct, gates.for_label(label))
 
     def _clears_gates(
         self,

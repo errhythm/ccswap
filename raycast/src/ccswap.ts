@@ -7,6 +7,22 @@ import { join } from "node:path";
 
 export const SCHEMA_VERSION = 1;
 
+export type QuotaDisplay = "used" | "remaining" | "both" | "none";
+
+export function quotaDisplay(value: string): QuotaDisplay {
+  return value === "remaining" || value === "both" || value === "none" ? value : "used";
+}
+
+export function quotaLabel(used: number | null, mode: QuotaDisplay): string {
+  if (mode === "none") return "";
+  if (used === null) return "?";
+  const pct = Math.round(used);
+  const left = Math.min(100, Math.max(0, 100 - pct));
+  if (mode === "both") return `${pct}% used / ${left}% left`;
+  if (mode === "remaining") return `${left}% left`;
+  return `${pct}%`;
+}
+
 export type Provider = string;
 
 export type UsageWindow = { pct: number | null; countdown?: string };

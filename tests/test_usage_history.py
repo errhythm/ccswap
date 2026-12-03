@@ -240,6 +240,15 @@ def test_history_command_json_and_text(tmp_path, monkeypatch, capsys):
     cli._history_command([])
     out = capsys.readouterr().out
     assert "claude #1" in out and "20.0%/day" in out
+    set_setting(tmp_path, "ui.quotaDisplay", "both")
+    cli._history_command([])
+    assert "50.0% used / 50.0% left" in capsys.readouterr().out
+    set_setting(tmp_path, "ui.quotaDisplay", "none")
+    cli._history_command([])
+    hidden = capsys.readouterr().out
+    assert "%" not in hidden and "resets in" in hidden and "full in" in hidden
+    cli._history_command(["--json", "--days", "3"])
+    assert json.loads(capsys.readouterr().out) == payload
 
 
 def test_a_moved_account_keeps_one_series_under_its_new_slot():

@@ -28,7 +28,6 @@ from ccswap.autoswitch import (
     AutoSwitchEngine,
     AutoSwitchEvent,
     binding_pct,
-    pct_label,
 )
 from ccswap.codex_autoswitch import CodexAutoSwitchEngine
 from ccswap.i18n import localize_bindings, mark
@@ -67,7 +66,7 @@ _QUIET_KINDS = {"poll", "no-switch", "sleep", "account-unquarantined"}
 
 
 def event_text(
-    event: AutoSwitchEvent, *, palette: Palette = Palette.DARK, mask: bool = False
+    event: AutoSwitchEvent, *, palette: Palette = Palette.DARK, mask: bool = False, mode: QuotaDisplay = QuotaDisplay.USED,
 ) -> Text:
     """Log line for one engine event, styled like the CLI's human renderer.
 
@@ -79,7 +78,9 @@ def event_text(
         style = getattr(palette, role)
     else:
         style = palette.muted if event.kind in _QUIET_KINDS else palette.foreground
-    body = data.mask_emails_in_text(event.human()) if mask else event.human()
+    body = event.human(mode)
+    if mask:
+        body = data.mask_emails_in_text(body)
     text = Text()
     text.append(f"{data.clock_stamp()}  ", style=palette.muted)
     text.append(body, style=style)
@@ -168,7 +169,8 @@ class AutoScreen(Screen):
         self._update_summary()
         self.watch(self.app, "snapshots", self._on_snapshots)
         self.watch(self.app, "theme", self._on_theme_change)
-        self.watch(self.app, "mask_accounts", self._on_mask_change)
+        self.watch(self.app, "mask_accounts", self._on_display_change)
+        self.watch(self.app, "quota_display", self._on_display_change, init=False)
         self._start_engine(dry_run=True)
 
     def on_unmount(self) -> None:
@@ -251,7 +253,7 @@ class AutoScreen(Screen):
     def action_threshold_step(self, delta: float) -> None:
         if not self._adjusting:
             return
-        self._step_selected(float(delta))
+        self._step_selected(-delta if self.app.quota_display == QuotaDisplay.REMAINING else delta)
 
     def clear_selected_gate(self) -> None:
         """Return the selected 5h/7d/Fable gate to the shared threshold."""
@@ -320,16 +322,16 @@ class AutoScreen(Screen):
 
     def _format_gate(self, key: str) -> str:
         if key == "all":
-            label = f"{pct_label(self._settings.threshold)}%"
+            label = self.app.quota_display.switch_point(self._settings.threshold)
             if self._settings.threshold != self._configured_threshold:
                 label += self.app.gettext("  session")
             return label
         value = self._explicit_gate(key)
         if value is None:
-            return self.app.gettext("inherit ({threshold}%)").format(
-                threshold=pct_label(self._settings.threshold)
+            return self.app.gettext("inherit ({threshold})").format(
+                threshold=self.app.quota_display.switch_point(self._settings.threshold)
             )
-        return f"{pct_label(value)}%"
+        return self.app.quota_display.switch_point(value)
 
     def _end_adjust(self) -> None:
         self._adjusting = False
@@ -348,15 +350,15 @@ class AutoScreen(Screen):
         if threshold_changed and not gates_changed:
             self._log_note(
                 self.app.gettext(
-                    "— threshold set to {threshold}{percent} for this session —"
-                ).format(threshold=pct_label(self._settings.threshold), percent="%")
+                    "— threshold set to {threshold} for this session —"
+                ).format(threshold=self.app.quota_display.switch_point(self._settings.threshold))
             )
             return
         parts = []
         if threshold_changed:
             parts.append(
-                self.app.gettext("threshold {percentage}% (session)").format(
-                    percentage=pct_label(self._settings.threshold)
+                self.app.gettext("threshold {percentage} (session)").format(
+                    percentage=self.app.quota_display.switch_point(self._settings.threshold)
                 )
             )
         for key, label in self._adjust_categories():
@@ -378,30 +380,20 @@ class AutoScreen(Screen):
     def _update_summary(self) -> None:
         palette = Palette.from_theme(self.app.current_theme)
         text = Text()
-        text.append(self.app.gettext("auto-switch · "))
-        text.append(
-            self.app.gettext("threshold {percentage}%").format(
-                percentage=pct_label(self._settings.threshold)
-            ),
-            style=palette.accent if self._adjusting else "",
-        )
-        gates = []
-        if self._settings.threshold_5h is not None:
-            gates.append(
-                self.app.gettext("5h {percentage}%").format(
-                    percentage=pct_label(self._settings.threshold_5h)
-                )
+        text.append(self.app.gettext("auto-switch"))
+        mode = self.app.quota_display
+        if mode != QuotaDisplay.NONE:
+            text.append(
+                self.app.gettext(" · threshold {percentage}").format(percentage=mode.switch_point(self._settings.threshold)),
+                style=palette.accent if self._adjusting else "",
             )
-        if self._settings.threshold_7d is not None:
-            gates.append(
-                self.app.gettext("7d {percentage}%").format(
-                    percentage=pct_label(self._settings.threshold_7d)
-                )
+            gates = (
+                ("5h", self._settings.threshold_5h), ("7d", self._settings.threshold_7d),
+                *parse_model_thresholds(self._settings.model_thresholds),
             )
-        for name, pct in parse_model_thresholds(self._settings.model_thresholds):
-            gates.append(f"{name} {pct_label(pct)}%")
-        if gates:
-            text.append(" · " + " ".join(gates))
+            overrides = " ".join(f"{name} {mode.switch_point(pct)}" for name, pct in gates if pct is not None)
+            if overrides:
+                text.append(" · " + overrides)
         if self._settings.threshold != self._configured_threshold:
             text.append(self.app.gettext(" (session)"), style=palette.muted)
         text.append(
@@ -507,7 +499,7 @@ class AutoScreen(Screen):
             log.write(Text(str(payload), style=palette.muted))
             return
         assert isinstance(payload, AutoSwitchEvent)
-        log.write(event_text(payload, palette=palette, mask=self.app.mask_accounts))
+        log.write(event_text(payload, palette=palette, mask=self.app.mask_accounts, mode=self.app.quota_display))
 
     def _repaint_log(self) -> None:
         if not self.is_mounted:
@@ -517,7 +509,7 @@ class AutoScreen(Screen):
         for item in self._log_items:
             self._write_log_item(item)
 
-    def _on_mask_change(self, _on: bool) -> None:
+    def _on_display_change(self) -> None:
         self._update_summary()
         self._on_snapshot(self.app.snapshots[self.provider])
         self._repaint_log()
@@ -619,15 +611,8 @@ class AutoScreen(Screen):
                 key = 999.0
             else:
                 mode = self.app.quota_display
-                label = (
-                    self.app.gettext("  {pct:3.0f}{percent} left")
-                    if mode == QuotaDisplay.REMAINING
-                    else self.app.gettext("  {pct:3.0f}{percent} used")
-                )
-                entry.append(
-                    label.format(pct=mode.percent(pct), percent="%"),
-                    style=palette.severity(pct),
-                )
+                if mode != QuotaDisplay.NONE:
+                    entry.append("  " + mode.label(pct, width=3, show_used=True), style=palette.severity(pct))
                 key = pct
             # The engine skips disabled slots, so ranking one by headroom names
             # a target it will never take. Mark and sink it instead of hiding.

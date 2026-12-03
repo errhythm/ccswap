@@ -1,4 +1,5 @@
 export type CcswapWindow = { pct: number; countdown: string | null }
+export type QuotaDisplay = 'used' | 'remaining' | 'both' | 'none'
 
 export type CcswapScoped = { name: string; pct: number }
 
@@ -22,6 +23,8 @@ export type CcswapAccount = {
 }
 
 export type CcswapSnapshot = {
+  quotaDisplay?: QuotaDisplay
+  // Snapshots stored by the previous mod version used this boolean.
   showRemaining?: boolean
   active: number | null
   threshold: number
@@ -44,6 +47,7 @@ export type CcswapSwitchEntry = { from: number; to: number; at: string }
 export type CcswapHistoryView = { entries: CcswapSwitchEntry[]; error: string | null }
 
 export type CcswapSettingsView = {
+  quotaDisplay?: QuotaDisplay
   threshold: number
   threshold5h: number | null
   threshold7d: number | null

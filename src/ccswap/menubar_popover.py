@@ -22,7 +22,7 @@ from ccswap.quota_display import QuotaDisplay
 BRIDGE_ACTIONS = frozenset({
     "ready", "refresh", "switch", "rotate", "toggleAuto", "restartEngine",
     "toggleDisabled", "remove", "addLogin", "addToken", "setTitleProvider",
-    "setTitlePct", "setQuotaDisplay", "setInterval", "setThreshold", "toggleName", "toggleScoped",
+    "setTitlePct", "setQuotaDisplay", "toggleQuotaDisplay", "setInterval", "setThreshold", "toggleName", "toggleScoped",
     "setStyle", "toggleIntegration", "refreshCreds", "openLog", "upgrade", "quit",
 })
 
@@ -146,6 +146,10 @@ def dispatch(controller, body, confirm=None) -> dict | None:
             if value not in tuple(QuotaDisplay):
                 return bad()
             reply["ok"] = bool(controller.set_quota_display(value))
+        elif action == "toggleQuotaDisplay":
+            if value not in (QuotaDisplay.USED, QuotaDisplay.REMAINING):
+                return bad()
+            reply["ok"] = bool(controller.toggle_quota_display(value))
         elif action == "setTitlePct":
             if not isinstance(value, str) or value not in TITLE_PCT_CHOICES:
                 return bad()
@@ -325,7 +329,7 @@ def tightest_used_pct(payload: dict) -> float | None:
 def title_ring_pct(payload: dict) -> float | None:
     used = tightest_used_pct(payload)
     mode = QuotaDisplay(payload.get("settings", {}).get("quotaDisplay", "used"))
-    return None if used is None else mode.percent(used)
+    return None if used is None or mode == QuotaDisplay.NONE else mode.percent(used)
 
 
 def _ring_image(used_pct: float | None):

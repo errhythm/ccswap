@@ -155,7 +155,7 @@ def _pace_marker(window: dict, fetched_at: float | None) -> str:
     return "  (ahead of pace)" if result and result.ahead else ""
 
 
-def _passed_reset_body(window: dict) -> str:
+def _passed_reset_body(window: dict, mode: QuotaDisplay) -> str:
     """Row body for a window whose reset has passed
     (``oauth.window_reset_passed``): when it ended, with no figure and no
     marker, since the stored ones describe the window that ended. Laid out
@@ -165,7 +165,8 @@ def _passed_reset_body(window: dict) -> str:
         └ 7d:  22%   resets Nov 30 22:20  in 2d 23h
     """
     _countdown, clock = oauth.fresh_reset_strings(window)
-    return f"   ?   {'reset':<6} {clock}"
+    figure = "" if mode == QuotaDisplay.NONE else "   ?   "
+    return f"{figure}{'reset':<6} {clock}"
 
 
 def _usage_rows(usage: dict, fetched_at: float | None = None, mode: QuotaDisplay = QuotaDisplay.USED) -> list[tuple[str, str]]:
@@ -193,7 +194,7 @@ def _usage_rows(usage: dict, fetched_at: float | None = None, mode: QuotaDisplay
     ):
         if w:
             if oauth.window_reset_passed(w):
-                rows.append((label, _passed_reset_body(w)))
+                rows.append((label, _passed_reset_body(w, mode)))
                 continue
             # Pace only applies to weekly windows, never 5h (issue #125).
             marker = _pace_marker(w, fetched_at) if label != "5h" else ""
@@ -220,7 +221,7 @@ def _usage_rows(usage: dict, fetched_at: float | None = None, mode: QuotaDisplay
         rows.append(("Resets", body))
     for w in usage.get("scoped") or []:
         if oauth.window_reset_passed(w):
-            rows.append((w["name"], _passed_reset_body(w)))
+            rows.append((w["name"], _passed_reset_body(w, mode)))
             continue
         # Per-model weekly limits (e.g. Fable). Flag ones at/over the limit so a
         # maxed model — the usual reason to switch — stands out.
@@ -237,6 +238,8 @@ def _usage_rows(usage: dict, fetched_at: float | None = None, mode: QuotaDisplay
         cell = oauth.fresh_reset_strings(rejected)
         body = f"rejected   until {cell[1]:<12}  in {cell[0]}" if cell else "rejected"
         rows.append(("probe", body))
+    if mode == QuotaDisplay.NONE:
+        return [(label, body.lstrip()) for label, body in rows if body.strip()]
     return rows
 
 
@@ -357,10 +360,9 @@ def last_seen_note(entry: UsageEntry, mode: QuotaDisplay = QuotaDisplay.USED) ->
     headroom = oauth.account_headroom(entry.last_good)
     if headroom is None:
         return None
-    return (
-        f"last seen {mode.label(100 - headroom, show_used=True)} · "
-        f"{format_age(int(entry.fetched_at * 1000))}"
-    )
+    age = format_age(int(entry.fetched_at * 1000))
+    figure = mode.label(100 - headroom, show_used=True)
+    return f"last seen {figure} · {age}" if figure else f"last seen {age}"
 
 
 def _plan_marker(record: dict | None, now: float) -> str:

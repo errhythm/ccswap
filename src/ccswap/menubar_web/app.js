@@ -78,13 +78,24 @@
 
   const level = (pct) => (pct >= 90 ? "bad" : pct >= 70 ? "warn" : "ok");
   const round = (n) => Math.round(n);
-  const remaining = () => data.settings.quotaDisplay === "remaining";
+  const quotaMode = () => data.settings.quotaDisplay || "used";
+  const remaining = () => quotaMode() === "remaining";
+  const showQuota = () => quotaMode() !== "none";
   const displayPct = (used) => remaining() ? Math.max(0, Math.min(100, 100 - used)) : used;
   // The slider can reach 99.9% used (0.1% left). Keep decimal subtraction out of the label and bridge.
   const thresholdPct = (pct, left) => left ? Number((100 - pct).toFixed(10)) : pct;
-  const thresholdLabel = (value, left) => `${value}% ${left ? "left" : "used"}`;
-  const quotaLabel = (used) => `${round(displayPct(used))}%${remaining() ? " left" : ""}`;
-  const fillPct = (used) => typeof used === "number" ? Math.min(100, Math.max(0, displayPct(used))) : 0;
+  const thresholdLabel = (value, left) => quotaMode() === "both"
+    ? `${value}% used / ${thresholdPct(Number(value), true)}% left` : `${value}% ${left ? "left" : "used"}`;
+  function quotaFigures(used) {
+    if (!showQuota()) return [];
+    const pct = round(used);
+    const left = [Math.min(100, Math.max(0, 100 - pct)), "% left"];
+    if (remaining()) return [left];
+    const taken = [pct, "% used"];
+    return quotaMode() === "both" ? [taken, left] : [taken];
+  }
+  const quotaLabel = (used) => quotaFigures(used).map(([value, unit]) => value + unit).join(" / ");
+  const fillPct = (used) => showQuota() && typeof used === "number" ? Math.min(100, Math.max(0, displayPct(used))) : 0;
   const label = (acct) => acct.alias || acct.email || `#${acct.number}`;
   const hhmm = (d) => d.toLocaleTimeString([], { hour: "2-digit", minute: "2-digit", hour12: false });
 
@@ -197,12 +208,16 @@
     const box = h("div", { class: "ring" });
     const s = svg("svg", { viewBox: `0 0 ${S} ${S}` });
     const centre = h("div", { class: "c" });
+    const pair = quotaMode() === "both" ? h("div", { class: "quota-pair" }) : null;
     const best = [outer, inner].filter(Boolean).reduce((a, b) => (!a || b.w.pct > a.w.pct ? b : a), null);
     const setCentre = (x, text) => {
       centre.className = "c " + (x ? level(x.w.pct) : "");
       centre.style.color = x ? "var(--level)" : "";
-      centre.replaceChildren(
-        h("span", { class: "n" }, x ? String(round(displayPct(x.w.pct))) : "–", x ? h("span", { class: "u", text: "%" }) : null),
+      if (pair && x) {
+        pair.replaceChildren(...quotaFigures(x.w.pct).map(([value, unit]) => h("span", { text: value + unit })));
+        centre.textContent = text;
+      } else centre.replaceChildren(
+        h("span", { class: "n" }, x ? String(displayPct(round(x.w.pct))) : "–", x ? h("span", { class: "u", text: "%" }) : null),
         h("small", { text: x ? text + (remaining() ? " left" : "") : "" }));
       fitCentre(centre);
     };
@@ -223,10 +238,11 @@
     s.append(...arcs);
     box.append(s, centre);
     setCentre(best, best ? (best.kind === "5h" ? "5h" : "wk") : "");
-    return box;
+    return pair ? h("div", { class: "ring-pair" }, pair, box) : box;
   }
 
   function bar(pct, notch) {
+    if (!showQuota()) return null;
     const kids = [h("i", { style: `width:${fillPct(pct)}%` })];
     if (typeof notch === "number") kids.push(h("b", { style: `left:${fillPct(notch)}%` }));
     return h("div", { class: "bar " + (typeof pct === "number" ? level(pct) : "unknown") }, ...kids);
@@ -257,6 +273,7 @@
   }
 
   function miniBars(acct) {
+    if (!showQuota()) return null;
     const ws = wins(acct);
     const a = pick(ws, "5h"), b = pick(ws, "wk");
     const line = (name, x) => [h("span", { text: name }), x ? bar(x.w.pct) : h("div", { class: "bar" })];
@@ -297,7 +314,7 @@
       h("div", { class: "meta" },
         h("div", { class: "name" }, h("span", { text: prov.label }), plan ? h("span", { class: "chip plan", text: plan }) : null),
         h("div", { class: "sub", text: sub })),
-      outer || inner ? ring(outer, inner) : null));
+      showQuota() && (outer || inner) ? ring(outer, inner) : null));
     if (prov.error) card.append(h("div", { class: "err", text: prov.error }));
     const fail = failureRow(prov);
     if (fail) card.append(fail); // append(null) would print "null"
@@ -320,7 +337,7 @@
     const wrap = h("div", { class: "win " + (known ? level(w.pct) : "unknown") + (x.model ? " model" : "") },
       h("div", { class: "l" },
         h("span", { class: "n" }, name, x.model ? h("small", { text: "per-model" }) : (x.kind === "wk" ? h("small", { text: "all models" }) : null)),
-        h("span", { style: "color:var(--level);font-weight:600", text: known ? quotaLabel(w.pct) : "?" })),
+        showQuota() ? h("span", { style: "color:var(--level);font-weight:600", text: known ? quotaLabel(w.pct) : "?" }) : null),
       bar(w.pct, w.expectedPct),
       w.resetsAt ? h("div", { class: "muted", text: resetLine(w.resetsAt) }) : null);
     if (known && typeof w.expectedPct === "number" && !x.model) {
@@ -379,8 +396,9 @@
         card.append(h("div", { class: "head" },
           h("div", { class: "meta" }, h("div", { class: "name", text: hero.model ? hero.label : hero.kind === "5h" ? "Session" : "Weekly" }),
             h("div", { class: "sub", text: hero.kind === "5h" ? "5-hour window" : "weekly window" })),
-          h("div", { class: "pct" }, `${round(displayPct(w.pct))}`, h("small", { text: remaining() ? "% left" : "%" }))));
-        card.append(h("div", { style: "margin:10px 0 6px" }, bar(w.pct, w.expectedPct)));
+          showQuota() ? h("div", { class: "pct" + (quotaMode() === "both" ? " quota-pair" : "") },
+            quotaFigures(w.pct).map(([value, unit]) => h("span", {}, String(value), h("small", { text: unit })))) : null));
+        if (showQuota()) card.append(h("div", { style: "margin:10px 0 6px" }, bar(w.pct, w.expectedPct)));
         if (w.resetsAt) card.append(h("div", { class: "muted", text: `Resets in ${countdown(w.resetsAt)} (${clock(w.resetsAt)})` }));
         const chip = runsOutChip(w);
         if (chip) card.append(h("div", { class: "actions" }, chip));
@@ -464,6 +482,19 @@
   function settingsTab() {
     const s = data.settings;
     const wrap = h("div", {}, h("div", { class: "row phead" }, h("span", { class: "title", text: "Settings" })));
+    const ci = s.claudeIntegrations || {};
+    const names = { statusline: "Claude Code statusline", mod: "Claude Code mod" };
+    const iv = REFRESH.includes(s.refreshInterval) ? REFRESH : REFRESH.concat(s.refreshInterval).sort((a, b) => a - b);
+    wrap.append(group("General",
+      setRow("Quota display", "Select the percentages to show", h("div", { class: "seg quota-switch", role: "group", "aria-label": "Quota display" },
+        [["used", "Used"], ["remaining", "Left"]].map(([part, text]) => {
+          const on = quotaMode() === part || quotaMode() === "both";
+          return h("button", { "aria-pressed": String(on), class: on ? "sel" : "", text,
+            onclick: () => post({ action: "toggleQuotaDisplay", value: part }) });
+        }))),
+      selectRow("Refresh every", iv.map((v) => [v, `${v} s`]), s.refreshInterval, "setInterval"),
+      setRow("Style", null, seg([["popover", "Popover"], ["classic", "Classic"]], s.style, (v) => post({ action: "setStyle", value: v }))),
+      ...Object.keys(ci).map((key) => setRow(names[key] || `Claude ${key}`, null, sw(ci[key], () => post({ action: "toggleIntegration", key }))))));
     wrap.append(group("Menu bar title",
       setRow("Show", "Auto follows the account closest to its limit",
         seg([["auto", "Auto"]].concat(data.providers.map((p) => [p.id, p.label.split(" ")[0], p.id])), data.title.setting,
@@ -490,15 +521,6 @@
         rng.addEventListener("change", () => post({ action: "setThreshold", value: thresholdPct(Number(rng.value), left) }));
         return setRow("Switch at", null, h("div", { class: "row" }, rng, out));
       })()));
-    const ci = s.claudeIntegrations || {};
-    const names = { statusline: "Claude Code statusline", mod: "Claude Code mod" };
-    const iv = REFRESH.includes(s.refreshInterval) ? REFRESH : REFRESH.concat(s.refreshInterval).sort((a, b) => a - b);
-    wrap.append(group("General",
-      setRow("Quota display", null, seg([["used", "Used"], ["remaining", "Remaining"]], s.quotaDisplay || "used",
-        (v) => post({ action: "setQuotaDisplay", value: v }))),
-      selectRow("Refresh every", iv.map((v) => [v, `${v} s`]), s.refreshInterval, "setInterval"),
-      setRow("Style", null, seg([["popover", "Popover"], ["classic", "Classic"]], s.style, (v) => post({ action: "setStyle", value: v }))),
-      ...Object.keys(ci).map((key) => setRow(names[key] || `Claude ${key}`, null, sw(ci[key], () => post({ action: "toggleIntegration", key }))))));
     const lines = Array.isArray(data.history) ? data.history : [];
     wrap.append(group("Switch history", ...lines.map((l) => h("div", { class: "logline", text: l })),
       lines.length ? null : h("div", { class: "muted", text: "No switches logged yet" }),
@@ -532,7 +554,7 @@
         onclick: () => {
           tab = "settings"; draw();
           document.querySelector("input[type=range]").focus();
-        } }, any ? h("i") : null, `${any ? "Auto" : "Switch"} at ${threshold}`),
+        } }, any ? h("i") : null, showQuota() ? `${any ? "Auto" : "Switch"} at ${threshold}` : (any ? "Auto on" : "Auto off")),
       h("button", { class: "ib" + (checking() ? " spin" : ""), title: "Refresh", "aria-label": checking() ? "Refreshing" : "Refresh",
         onclick: () => post({ action: "refresh" }) }, icon("refresh")));
   }
@@ -544,7 +566,7 @@
     const fill = t ? fillPct(t.w.pct) : 0;
     const s = svg("svg", { viewBox: "0 0 26 26", "aria-hidden": "true" }, svg("circle", { class: "t", cx: 13, cy: 13, r: 11.85 }));
     if (fill > 0) s.append(svg("circle", { class: "a", cx: 13, cy: 13, r: 11.85, pathLength: 100, "stroke-dasharray": `${Math.max(fill, 2)} 100` }));
-    const tipText = t ? `${p.label}: ${quotaLabel(t.w.pct)} of the ${t.kind === "5h" ? "5-hour" : "weekly"} limit` : p.label;
+    const tipText = t && showQuota() ? `${p.label} ${t.kind === "5h" ? "5-hour" : "weekly"} limit: ${quotaLabel(t.w.pct)}` : p.label;
     return { ring: h("span", { class: "tring " + (t ? level(t.w.pct) : "") }, s, logo(p.id)), tipText };
   }
   function drawTabs() {

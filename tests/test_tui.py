@@ -3092,7 +3092,7 @@ class TestSettingsScreen:
             ("setting:view", "ui.view", "claude", "right"),
             ("setting:view", "ui.view", "agy", "left"),
             ("setting:mask", "ui.mask", "on", "enter"),
-            ("setting:remaining", "ui.quotaDisplay", "remaining", "enter"),
+            ("setting:quota", "ui.quotaDisplay", "remaining", "enter"),
             ("setting:threshold", "autoswitch.threshold", "95.0", "enter"),
             ("setting:threshold", "autoswitch.threshold", "85.0", "left"),
             ("setting:threshold5h", "autoswitch.threshold5h", "40.0", "enter"),
@@ -3125,7 +3125,7 @@ class TestSettingsScreen:
                 i for i, m in enumerate(menu.query(MenuItem)) if m.action_id == row
             )
             await pilot.pause()
-            if row in ("setting:mask", "setting:remaining"):  # on/off rows: Enter flips them, no edit mode
+            if row == "setting:mask":  # on/off rows: Enter flips them, no edit mode
                 await pilot.press("enter")
             else:  # Enter arms the row, the key steps it, Enter keeps it
                 await pilot.press("enter", "right" if press == "enter" else press, "enter")

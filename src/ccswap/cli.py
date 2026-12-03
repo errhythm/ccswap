@@ -263,11 +263,14 @@ def _run_launch(args: argparse.Namespace, tail: list[str]) -> None:
             if picked is not None:
                 num, pick_email, count, used = picked
                 mode = load_ui_settings(switcher.backup_dir).effective_quota_display
+                quota = mode.label(used, show_used=True)
+                if used is None and mode != QuotaDisplay.NONE:
+                    quota = "usage unknown"
                 print(
                     dimmed(
                         f"ccswap run: picked account {num} ({pick_email}), "
-                        f"{count} live session{'' if count == 1 else 's'}, "
-                        + (mode.label(used, show_used=True) if used is not None else "usage unknown")
+                        f"{count} live session{'' if count == 1 else 's'}"
+                        + (f", {quota}" if quota else "")
                     )
                 )
                 _refuse_session_in_file_backend(switcher)
@@ -556,7 +559,8 @@ def _history_command(argv: list[str]) -> None:
         print(json.dumps({"schemaVersion": 1, "days": args.days, "rows": rows,
                           "projections": projections}, indent=2))
     else:
-        print(usage_history.render(projections, args.days, now))
+        mode = load_ui_settings(paths.get_backup_root()).effective_quota_display
+        print(usage_history.render(projections, args.days, now, mode))
 
 
 def _swap_command(argv: list[str]) -> None:
@@ -1085,7 +1089,7 @@ def _codex_command(argv: list[str]) -> None:
                     print(json.dumps(event.to_json()), flush=True)
                     return
                 stamp = _time.strftime("%H:%M:%S")
-                line = event.human()
+                line = event.human(load_ui_settings(switcher.backup_dir).effective_quota_display)
                 if event.kind == "switch":
                     line = accent(line)
                 elif event.kind == "error":
@@ -1459,7 +1463,7 @@ Defaults live in settings.json in the backup root; flags override them.
 
     def human_emit(event: AutoSwitchEvent, prefix: str = "") -> None:
         stamp = _time.strftime("%H:%M:%S")
-        line = prefix + event.human()
+        line = prefix + event.human(load_ui_settings(switcher.backup_dir).effective_quota_display)
         if event.kind == "switch":
             line = accent(line)
         elif event.kind in ("error", "account-quarantined", "waste-warning"):

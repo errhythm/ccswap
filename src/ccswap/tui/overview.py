@@ -118,6 +118,8 @@ def gauge(
     """``━━━━╸─┃──``: used quota heavy (half-cell end), the rest a dim light
     track, ┃ at the auto-switch threshold (main's tick, same rounding)."""
     text = Text()
+    if mode == QuotaDisplay.NONE:
+        return text
     mark = None if tick is None else min(width - 1, max(0, round(mode.percent(tick) / 100 * width)))
     cells = 0.0 if pct is None else min(max(mode.percent(pct), 0.0), 100.0) / 100 * width
     full = int(cells)
@@ -141,9 +143,7 @@ def _pct_text(
     pct: float | None, palette: Palette, *, stale: bool = False, width: int = 4,
     mode: QuotaDisplay = QuotaDisplay.USED,
 ) -> Text:
-    if pct is None:
-        return Text("?".rjust(width), style=palette.muted)
-    color = palette.severity(pct)
+    color = palette.muted if pct is None else palette.severity(pct)
     return Text(mode.label(pct, width=width - 1), style=f"{color} dim" if stale else color)
 
 
@@ -277,9 +277,9 @@ def _window_line(
             stale=stale,
         )
     )
-    if window.pct is None:
+    if mode != QuotaDisplay.NONE and window.pct is None:
         line.append("  usage unknown", style=palette.muted)  # main's wording
-    else:
+    elif mode != QuotaDisplay.NONE:
         line.append("  ")
         line.append(_pct_text(window.pct, palette, stale=stale, mode=mode))
     parts: list[str] = []
@@ -318,14 +318,17 @@ def _group_lines(
     ``threshold_for`` gets each window's own name, as main's rows did."""
     name_w = min(24, max(len(name) for name, _ in groups))
     count_w = 7
-    pct_w = 10 if mode == QuotaDisplay.REMAINING else 5
+    pct_w = max(len(mode.label(pct, width=4)) for pct in (0, 100))
 
     def cell_w(bar: int, counts: bool) -> int:
-        return 3 + bar + pct_w + (2 + count_w if counts else 0)
+        return 3 + (bar if mode != QuotaDisplay.NONE else 0) + pct_w + (2 + count_w if counts else 0)
 
     for bar, counts in ((GROUP_GAUGE_W, True), (MIN_GAUGE_W, True), (MIN_GAUGE_W, False)):
         if 2 + name_w + 2 * (2 + cell_w(bar, counts)) <= width:
             break
+    stacked = mode == QuotaDisplay.BOTH and 2 + name_w + 2 * (2 + cell_w(bar, counts)) > width
+    if stacked:
+        counts = 2 + name_w + 2 + cell_w(bar, True) <= width
     lines = []
     for name, buckets in groups:
         line = Text("  ")
@@ -333,6 +336,12 @@ def _group_lines(
         line.append(shown.ljust(name_w), style=palette.muted)
         for key, label in (("5h", "5h"), ("weekly", "wk")):
             window = buckets.get(key)
+            if stacked:
+                if window is None:
+                    continue
+                if key == "weekly" and "5h" in buckets:
+                    lines.append(_fit(line, width))
+                    line = Text(" " * (2 + name_w))
             line.append("  ")
             if window is None:
                 line.append(" " * cell_w(bar, counts))
@@ -597,6 +606,11 @@ def compact_block(
     scoped = [w for w in shown if w.label not in ("5h", "7d", "wk", "$$")]
     inline = Text()
     for window in main:
+        if mode == QuotaDisplay.NONE:
+            reset = data.reset_text(window.raw, now)
+            if reset:
+                inline.append(f"   {window.label} {reset}", style=palette.muted)
+            continue
         inline.append("   ")
         inline.append(f"{window.label} ", style=palette.dim)
         inline.append(gauge(window.pct, MIN_GAUGE_W, palette, stale=stale, mode=mode))

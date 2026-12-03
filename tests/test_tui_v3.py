@@ -796,7 +796,7 @@ async def test_left_moves_to_the_section_pane_and_back(tmp_path):
         await pilot.press("left")
         await settle(pilot)
         assert screen._pane == "sections" and menu.index is None  # one highlight: the section
-        assert _shown_rows(screen) == ["setting:theme", "setting:view", "setting:mask", "setting:star", "setting:remaining"]
+        assert _shown_rows(screen) == ["setting:theme", "setting:view", "setting:mask", "setting:star", "setting:quota"]
         await pilot.press("down")
         await settle(pilot)
         assert _shown_rows(screen)[0] == "setting:threshold"  # the rows follow the section
@@ -897,6 +897,29 @@ async def test_enter_edits_a_row_and_esc_restores_it(tmp_path):
         await settle(pilot)
         assert app._theme_name == "light"
         assert json.loads((tmp_path / "settings.json").read_text())["ui"]["theme"] == "light"
+
+
+@pytest.mark.asyncio
+async def test_quota_choice_and_threshold_use_the_same_units(tmp_path):
+    from tests.test_tui import setting_values
+
+    app = make_app(FakeSwitcher([make_account(1, active=True)], tmp_path))
+    async with app.run_test(size=(132, 40)) as pilot:
+        screen = await _open_settings(pilot)
+        await pilot.press(*["down"] * 4, "enter", "right", "enter")
+        await settle(pilot)
+        assert setting_values(screen)["setting:threshold"] == "10% left"
+        await pilot.press("down", "enter", "right", "enter")
+        await settle(pilot)
+        saved = json.loads((tmp_path / "settings.json").read_text())
+        assert saved["ui"]["quotaDisplay"] == "remaining" and saved["autoswitch"]["threshold"] == 85
+        await pilot.press("up", "enter", "right", "enter")
+        await settle(pilot)
+        assert setting_values(screen)["setting:threshold"] == "85% used / 15% left"
+        await pilot.press("enter", "right", "enter")
+        await settle(pilot)
+        assert setting_values(screen)["setting:quota"] == "Neither"
+        assert setting_values(screen)["setting:threshold"] == "85% used"
 
 
 @pytest.mark.asyncio

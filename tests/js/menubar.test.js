@@ -271,7 +271,7 @@ test("strip: each provider's logo sits in a ring filled to its active account's 
       assert.equal(arc.getAttribute("stroke-dasharray"), `${Math.max(Math.min(top, 100), 2)} 100`, prov.id);
       const lvl = top >= 90 ? "bad" : top >= 70 ? "warn" : "ok";
       assert.ok(b.querySelector(".tring").classList.contains(lvl), `${prov.id} is ${lvl}`);
-      assert.match(b.title, new RegExp(`${prov.label}: ${Math.round(top)}% of the`));
+      assert.match(b.title, new RegExp(`${prov.label} (5-hour|weekly) limit: ${Math.round(top)}% used`));
     } else {
       assert.equal(arc, null, `${prov.id} draws no arc at 0%`);
     }
@@ -377,7 +377,7 @@ test("remaining quota reverses fills while the tightest window still carries its
   assert.equal($(".win.unknown .bar i").style.width, "0%");
   click($("#f-settings"));
   click(btn("Used"));
-  assert.deepEqual(lastPost(), { action: "setQuotaDisplay", value: "used" });
+  assert.deepEqual(lastPost(), { action: "toggleQuotaDisplay", value: "used" });
 });
 
 test("quota display stays in Settings and controls the threshold editor and header", () => {
@@ -385,17 +385,22 @@ test("quota display stays in Settings and controls the threshold editor and head
   boot(structuredClone(p));
   for (const v of VIEWS) {
     open(v);
-    assert.equal(btn("Remaining"), undefined);
+    assert.equal(btn("Left"), undefined);
   }
   click($("#f-settings"));
   assert.ok(btn("Used").classList.contains("sel"));
-  click(btn("Remaining"));
-  assert.deepEqual(lastPost(), { action: "setQuotaDisplay", value: "remaining" });
+  click(btn("Left"));
+  assert.deepEqual(lastPost(), { action: "toggleQuotaDisplay", value: "remaining" });
+  p.settings.quotaDisplay = "both";
+  w.ccswap.render(structuredClone(p));
+  assert.equal(btn("Left").getAttribute("aria-pressed"), "true");
+  assert.equal(btn("Used").getAttribute("aria-pressed"), "true");
+  click(btn("Used"));
   p.settings.quotaDisplay = "remaining";
   w.ccswap.render(structuredClone(p));
-  assert.ok(btn("Remaining").classList.contains("sel"));
+  assert.ok(btn("Left").classList.contains("sel"));
   open("All");
-  assert.equal(btn("Remaining"), undefined);
+  assert.equal(btn("Left"), undefined);
   click(btn("Auto at 10% left"));
   const slider = $("input[type=range]");
   assert.deepEqual([slider.min, slider.value, slider.max], ["0.1", "10", "60"]);
@@ -411,7 +416,10 @@ test("quota display stays in Settings and controls the threshold editor and head
     assert.ok(btn("Auto at " + left + "% left"));
   }
   click(btn("Used"));
-  assert.deepEqual(lastPost(), { action: "setQuotaDisplay", value: "used" });
+  assert.deepEqual(lastPost(), { action: "toggleQuotaDisplay", value: "used" });
+  p.settings.quotaDisplay = "both";
+  w.ccswap.render(structuredClone(p));
+  click(btn("Left"));
   p.settings.quotaDisplay = "used";
   p.settings.threshold = 99.9;
   w.ccswap.render(structuredClone(p));
@@ -421,4 +429,27 @@ test("quota display stays in Settings and controls the threshold editor and head
   used.value = "80";
   used.dispatchEvent(new w.Event("change"));
   assert.deepEqual(lastPost(), { action: "setThreshold", value: 80 });
+});
+
+test("both and neither apply to every quota item, without losing reset times or switching controls", () => {
+  const p = payload();
+  p.settings.quotaDisplay = "both";
+  boot(p);
+  assert.match($(".ring-pair .quota-pair").textContent, /30% used70% left/);
+  assert.match(tabBtn("Claude Code").title, /30% used \/ 70% left/);
+  open("Claude Code");
+  assert.match($(".hero .pct").textContent, /12% used88% left/);
+  assert.match($(".win").textContent, /30% used \/ 70% left/);
+  p.settings.quotaDisplay = "none";
+  w.ccswap.render(p);
+  assert.equal($(".bar, .pct, .mini2"), null);
+  assert.doesNotMatch($("#view").textContent + $("#head").textContent + tabBtn("Claude Code").title, /\d%/);
+  assert.match($(".hero").textContent, /Resets in/);
+  assert.ok(card("Switch account"));
+  open("All");
+  assert.equal($(".pcard .ring, .mini2"), null);
+  click($("#f-settings"));
+  assert.equal(btn("Used").getAttribute("aria-pressed"), "false");
+  assert.equal(btn("Left").getAttribute("aria-pressed"), "false");
+  assert.equal($("input[type=range]").getAttribute("aria-valuetext"), "90% used");
 });

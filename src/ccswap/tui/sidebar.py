@@ -166,14 +166,14 @@ def up_next_text(rows: list[UpNext], palette: Palette, tr: Callable[[str], str] 
             text.append(tr(row.note), style=palette.muted)
         elif row.target is not None and row.target != row.active:
             text.append(f"#{row.active} → #{row.target}", style=palette.foreground)
-            if row.gate is not None:
+            if row.gate is not None and mode != QuotaDisplay.NONE:
                 text.append(
-                    tr(" at {gate}% of {window}").format(gate=f"{row.gate:g}", window=row.window),
+                    tr(" at {gate} of {window}").format(gate=mode.label(row.gate, number_format="g"), window=row.window),
                     style=palette.muted,
                 )
         else:
             text.append(tr("stays on #{n}").format(n=row.active), style=palette.foreground)
-            if row.pct is not None:
+            if row.pct is not None and mode != QuotaDisplay.NONE:
                 text.append(f" · {mode.label(row.pct)} {row.window}", style=palette.muted)
         if row.eta is not None:
             text.append("\n" + " " * (name_w + 2))

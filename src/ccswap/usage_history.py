@@ -25,6 +25,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 
 from ccswap.pace import _resets_at_ts
+from ccswap.quota_display import QuotaDisplay
 
 _logger = logging.getLogger("ccswap")
 
@@ -265,7 +266,7 @@ def sparkline(points: list[list[float]], start: float, end: float, width: int = 
     return "".join(cells)
 
 
-def render(projections: list[dict], days: int, now: float) -> str:
+def render(projections: list[dict], days: int, now: float, mode: QuotaDisplay = QuotaDisplay.USED) -> str:
     if not projections:
         return "No usage history yet. Readings are recorded as usage is fetched."
     start = now - days * 86400
@@ -276,16 +277,22 @@ def render(projections: list[dict], days: int, now: float) -> str:
         reset_ts = _resets_at_ts(p["resetsAt"])
         reset = ("reset unknown" if reset_ts is None
                  else f"resets in {_span(reset_ts - now)}" if reset_ts > now else "reset passed")
+        pace = (f"{p['ratePctPerDay']:.1f}%/day, "
+                if p["ratePctPerDay"] is not None and mode != QuotaDisplay.NONE else "")
         if p["pct"] >= 100:
             outlook = "full"
         elif p["ratePctPerDay"] is None:
             outlook = "no pace yet"
         elif p["hitsFullAt"] is None:
-            outlook = f"{p['ratePctPerDay']:.1f}%/day, not climbing"
+            outlook = f"{pace}not climbing"
         else:
             verdict = ("before the reset" if p["hitsBeforeReset"]
                        else "after the reset" if p["hitsBeforeReset"] is False else "")
-            outlook = (f"{p['ratePctPerDay']:.1f}%/day, full in "
+            outlook = (f"{pace}full in "
                        f"{_span(p['hitsFullAt'] - now)} {verdict}").rstrip()
-        lines.append(f"  {who:<14} {sparkline(p['points'], start, now)} {p['pct']:5.1f}%  {reset}; {outlook}")
+        reading = ""
+        if mode != QuotaDisplay.NONE:
+            points = [[t, mode.percent(pct)] for t, pct in p["points"]]
+            reading = f"{sparkline(points, start, now)} {mode.label(p['pct'], width=5, number_format='.1f')}  "
+        lines.append(f"  {who:<14} {reading}{reset}; {outlook}")
     return "\n".join(lines)

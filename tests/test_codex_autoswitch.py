@@ -13,6 +13,7 @@ from ccswap.agy_autoswitch import AgyAutoSwitchEngine
 from ccswap.autoswitch import ErrorEvent, TickOutcome
 from ccswap.codex_autoswitch import CodexAutoSwitchEngine
 from ccswap.models import AccountSnapshot, AccountsSnapshot
+from ccswap.quota_display import QuotaDisplay
 from ccswap.settings import AutoSwitchSettings
 from ccswap.usage_store import UsageEntry
 
@@ -393,6 +394,9 @@ def test_below_threshold_detail_without_overrides_keeps_historical_text(tmp_path
     )
     assert engine.tick() is TickOutcome.NO_ACTION
     assert events[-1].detail == "75% < 90%"
+    assert "24.6% left, switch at 10% left" in events[-1].human(QuotaDisplay.REMAINING)
+    assert "75.4% used / 24.6% left" in events[-1].human(QuotaDisplay.BOTH)
+    assert "%" not in events[-1].human(QuotaDisplay.NONE)
 
 
 def test_best_ranks_candidates_by_distance_to_their_gates(tmp_path, monkeypatch):

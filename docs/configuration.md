@@ -46,11 +46,13 @@ ccswap config path                         # the file `set` writes
 
 `ccswap config --help` lists every key with its valid range and default. Hand-editing the file still works — `ccswap config` is just a safer front door, and it points out any key in the file that nothing reads (a typo, say); `ccswap auto` logs the same keys when it starts. `list` and `get` take `--json` for scripting.
 
-## Show remaining quota
+## Choose which quota percentages to show
 
-Run `ccswap --remaining` for a dashboard that counts down, or put the flag before a command such as `ccswap --remaining menubar` or `ccswap --remaining list`. To use this view by default, run `ccswap config set ui.quotaDisplay remaining`. Use `ccswap --used` for a single run or `ccswap config unset ui.quotaDisplay` to restore the original default.
+In the macOS menu bar, open **Settings → General → Quota display**. Toggle **Used** and **Left** independently. Turning both on shows pairs such as **75% used / 25% left**. Turning both off hides the quota figures and keeps reset times and switching controls available. The dashboard offers the same choice under **Settings → Display → Quota display**.
 
-You can also save the preference in the dashboard under **Settings → Display → Show quota left** or in the macOS menu bar under **Settings → General → Quota display**. The menu updates immediately when you choose there. If you change the setting from the CLI, reopen a running menu bar or dashboard to pick it up. A fresh window shows 100% left and an exhausted one shows 0% left. The menu bar shows the switch threshold in the selected units. For example, a threshold of 90% used appears as **10% left**. Choosing **15% left** sets the switch point to 85% used. The display preference alone keeps the switch point and warning colors the same. JSON fields and historical readings retain their percent-used units.
+The choice is shared across providers, accounts, and quota windows. To save it from the CLI, run `ccswap config set ui.quotaDisplay remaining`. The accepted values are `used` (the default), `remaining`, `both`, and `none`. The running menu bar and dashboard pick up changes automatically. For a single invocation, use `ccswap --remaining` or `ccswap --used` before the command, for example `ccswap --remaining list`.
+
+The menu bar also shows your switch point in the selected units. A switch point of **90% used** appears as **10% left** with Left selected. Setting it to **15% left** switches at 85% used. With both percentages hidden, you can still edit the switch point in Settings. Stored history and machine-readable output keep percent-used units.
 
 ## Backup and migration
 
