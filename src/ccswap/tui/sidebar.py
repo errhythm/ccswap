@@ -152,7 +152,7 @@ def when(at: float, now: float) -> str:
     return then.strftime("%b %d")
 
 
-def up_next_text(rows: list[UpNext], palette: Palette, tr: Callable[[str], str] = str, mode: QuotaDisplay = QuotaDisplay.USED) -> Text:
+def up_next_text(rows: list[UpNext], palette: Palette, tr: Callable[[str], str] = str, mode: QuotaDisplay = QuotaDisplay()) -> Text:
     name_w = max((len(short_label(r.provider)) for r in rows), default=0)
     text = Text(no_wrap=True, overflow="ellipsis")
     for i, row in enumerate(rows):
@@ -166,14 +166,14 @@ def up_next_text(rows: list[UpNext], palette: Palette, tr: Callable[[str], str] 
             text.append(tr(row.note), style=palette.muted)
         elif row.target is not None and row.target != row.active:
             text.append(f"#{row.active} → #{row.target}", style=palette.foreground)
-            if row.gate is not None and mode != QuotaDisplay.NONE:
+            if row.gate is not None:
                 text.append(
                     tr(" at {gate} of {window}").format(gate=mode.label(row.gate, number_format="g"), window=row.window),
                     style=palette.muted,
                 )
         else:
             text.append(tr("stays on #{n}").format(n=row.active), style=palette.foreground)
-            if row.pct is not None and mode != QuotaDisplay.NONE:
+            if row.pct is not None:
                 text.append(f" · {mode.label(row.pct)} {row.window}", style=palette.muted)
         if row.eta is not None:
             text.append("\n" + " " * (name_w + 2))

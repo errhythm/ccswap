@@ -5,7 +5,7 @@ import sys
 from types import SimpleNamespace
 
 from ccswap import menubar_classic as mc
-from ccswap.quota_display import QuotaDisplay
+from ccswap.quota_display import QuotaDirection, QuotaDisplay
 from ccswap.providers import PROVIDERS, Capabilities, ProviderSpec
 
 
@@ -19,7 +19,7 @@ def _state(*accs):
 
 class Fake:
     def __init__(self):
-        self.quota_display = QuotaDisplay.USED
+        self.quota_display = QuotaDisplay()
         self.settings = SimpleNamespace(
             title_provider="codex", title_pct="both", show_account_name=True,
             title_scoped=False, refresh_interval=60,
@@ -155,11 +155,13 @@ def test_use_popover_saves_then_restarts_in_the_popover(monkeypatch):
 
 def test_classic_threshold_uses_the_quota_display_chosen_in_settings():
     ctl = Fake()
-    ctl.quota_display = QuotaDisplay.REMAINING
+    ctl.quota_display = QuotaDisplay(QuotaDirection.REMAINING)
     rows = mc.menu_spec(ctl)
     assert all(row.label != "Quota display" for row in rows)
     settings, = _find(rows, "Settings")
     mode, = _find(settings.children, "Quota display")
     assert [row.args for row in mode.children if row.state] == [("remaining",)]
+    labels, = _find(settings.children, "Quota labels")
+    assert [row.args for row in labels.children if row.state] == [("left",)]
     threshold = next(row for row in rows if row.label == "Switch at 5% left")
     assert [(row.label, row.args) for row in threshold.children if row.state] == [("5% left", (95,))]

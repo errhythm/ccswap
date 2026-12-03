@@ -160,7 +160,7 @@ function toSnapshot(data: any, gates: CcswapGates, quotaDisplay: QuotaDisplay): 
     scoped: toScoped(a.usage?.scoped),
   }))
   const active = typeof data?.activeAccountNumber === 'number' ? data.activeAccountNumber : null
-  return { active, threshold: gates.threshold, gates, accounts, quotaDisplay, error: null }
+  return { active, threshold: gates.threshold, gates, accounts, quotaDisplay: quotaDisplay.direction, quotaLabels: quotaDisplay.labels, error: null }
 }
 
 function parseModels(value: unknown): string[] {
@@ -286,10 +286,11 @@ let applied = 0
 
 async function poll($: $): Promise<CcswapSnapshot> {
   const gen = ++issued
-  const [list, gates, display] = await Promise.all([
+  const [list, gates, display, labels] = await Promise.all([
     ccswap($, ['list', '--provider', 'claude', '--json']),
     loadGates($),
     readConfig($, 'ui.quotaDisplay'),
+    readConfig($, 'ui.quotaLabels'),
     loadMask($),
   ])
   const threshold = gates.threshold
@@ -305,7 +306,7 @@ async function poll($: $): Promise<CcswapSnapshot> {
     }
     applied = gen
     snap = list.ok
-      ? toSnapshot(list.data, gates, quotaMode(display?.value))
+      ? toSnapshot(list.data, gates, quotaPreferences(display?.value, labels?.value))
       : { active: p?.active ?? null, threshold, gates, accounts: [], error: list.error }
     return snap
   })
@@ -316,7 +317,7 @@ async function poll($: $): Promise<CcswapSnapshot> {
   if (was && was.active !== null && now.active !== null && was.active !== now.active) {
     const acct = now.accounts.find(a => a.number === now.active)
     const mode = snapshotMode(now)
-    const five = acct?.fiveHour && mode !== 'none' ? ` (5h ${quotaLabel(acct.fiveHour.pct, mode)})` : ''
+    const five = acct?.fiveHour ? ` (5h ${quotaLabel(acct.fiveHour.pct, mode)})` : ''
     $.ui.toast(`ccswap: now on #${now.active} ${acct?.email ?? ''}${five}`)
   }
   return now
@@ -379,8 +380,9 @@ async function loadSettings($: $): Promise<void> {
   const rows: any[] = ran.ok && Array.isArray(ran.data?.settings) ? ran.data.settings : []
   const value = (key: string) => rows.find(r => r?.key === key)?.value
   const rawThresholds = value('autoswitch.modelThresholds')
+  const mode = quotaPreferences(value('ui.quotaDisplay'), value('ui.quotaLabels'))
   const view: CcswapSettingsView = {
-    quotaDisplay: quotaMode(value('ui.quotaDisplay')),
+    quotaDisplay: mode.direction, quotaLabels: mode.labels,
     threshold: Number(value('autoswitch.threshold') ?? 90),
     threshold5h: finiteOrNull(value('autoswitch.threshold5h')),
     threshold7d: finiteOrNull(value('autoswitch.threshold7d')),
@@ -430,7 +432,7 @@ async function setSetting($: $, key: string, value: string | null): Promise<void
   if (!out.ok) $.ui.toast(`ccswap: ${out.error}`)
   else if (out.exitCode !== 0) $.ui.toast(`ccswap: ${(out.stderr.trim() || out.stdout.trim()).split('\n')[0]}`)
   await loadSettings($)
-  if (key.startsWith('autoswitch.') || key === 'ui.quotaDisplay') await poll($).catch(() => undefined)
+  if (key.startsWith('autoswitch.') || key === 'ui.quotaDisplay' || key === 'ui.quotaLabels') await poll($).catch(() => undefined)
 }
 
 async function readTone($: $): Promise<CcswapTone> {
@@ -445,27 +447,29 @@ async function readTone($: $): Promise<CcswapTone> {
   return 'theme'
 }
 
-function quotaMode(value: unknown): QuotaDisplay {
-  return value === 'remaining' || value === 'both' || value === 'none' ? value : 'used'
+function quotaPreferences(direction: unknown, labels: unknown): QuotaDisplay {
+  const legacyLabels = direction === 'both' || direction === 'none' ? direction : 'left'
+  return {
+    direction: direction === 'remaining' ? 'remaining' : 'used',
+    labels: labels === 'used' || labels === 'left' || labels === 'both' || labels === 'none' ? labels : legacyLabels,
+  }
 }
 
 function snapshotMode(snap: CcswapSnapshot): QuotaDisplay {
-  return snap.quotaDisplay ?? (snap.showRemaining ? 'remaining' : 'used')
+  return quotaPreferences(snap.quotaDisplay ?? (snap.showRemaining ? 'remaining' : 'used'), snap.quotaLabels)
 }
 
 function displayPct(used: number, mode: QuotaDisplay): number {
-  return mode === 'remaining' ? Math.max(0, Math.min(100, 100 - used)) : used
+  return mode.direction === 'remaining' ? Math.max(0, Math.min(100, 100 - used)) : used
 }
 
 function quotaLabel(used: number, mode: QuotaDisplay, width = 0): string {
-  if (mode === 'none') return ''
   const pct = String(Number(displayPct(used, mode).toFixed(10))).padStart(width)
-  if (mode === 'both') return `${pct}% used / ${Number(displayPct(used, 'remaining').toFixed(10))}% left`
-  return `${pct}%${mode === 'remaining' ? ' left' : ''}`
+  const word = mode.direction === 'remaining' ? 'left' : 'used'
+  return `${pct}%${mode.labels === 'both' || mode.labels === word ? ' ' + word : ''}`
 }
 
 function cell(label: string, w: CcswapWindow | null, mode: QuotaDisplay): string {
-  if (mode === 'none') return w?.countdown ? `${label} resets in ${w.countdown}` : ''
   if (w === null) return `${label}   -`
   return `${label} ${quotaLabel(w.pct, mode, 3)}${w.countdown ? ` (${w.countdown})` : ''}`
 }
@@ -478,10 +482,10 @@ function listText(snap: CcswapSnapshot): string {
   const rows = snap.accounts.map(a => {
     const mark = a.active ? '●' : '○'
     const usage = a.status === 'ok'
-      ? [cell('5h', a.fiveHour, mode), cell('7d', a.sevenDay, mode)].filter(Boolean).join('   ') : a.status
+      ? [cell('5h', a.fiveHour, mode), cell('7d', a.sevenDay, mode)].join('   ') : a.status
     return `${mark} #${a.number}  ${a.email.padEnd(width)}  ${usage}`.trimEnd()
   })
-  const threshold = mode === 'none' ? '' : `, switch threshold ${quotaLabel(snap.threshold, mode)}`
+  const threshold = `, switch threshold ${quotaLabel(snap.threshold, mode)}`
   return [`accounts (● active${threshold})`, ...rows].join('\n')
 }
 
@@ -668,8 +672,8 @@ export const register: Register = on => {
       const view = await read($, settingsView)
       if (view === null) return page(<Text color={c.muted}>Reading ccswap settings…</Text>)
       if (view.error) return page(<Text color={c.crit}>{view.error}</Text>)
-      const mode = view.quotaDisplay ?? 'used'
-      const gateLabel = (pct: number) => mode === 'none' ? `${pct}% used` : quotaLabel(pct, mode)
+      const mode = quotaPreferences(view.quotaDisplay, view.quotaLabels)
+      const gateLabel = (pct: number) => quotaLabel(pct, mode)
       const modelGates = Object.entries(parseModelThresholds(view.modelThresholds))
         .map(([model, pct]) => `${model} ${gateLabel(pct)}`).join(', ')
       const row = (key: string, hotkey: string, label: string, value: string, onPress: () => Promise<void>) => (
@@ -679,8 +683,11 @@ export const register: Register = on => {
         </Box>
       )
       return page(
-        row('quota', 'u', 'Quota display', { used: 'Used', remaining: 'Left', both: 'Both', none: 'Neither' }[mode], () =>
-          setSetting($, 'ui.quotaDisplay', nextOf(['used', 'remaining', 'both', 'none'], mode)),
+        row('quota', 'u', 'Quota display', mode.direction === 'remaining' ? 'Count down' : 'Count up', () =>
+          setSetting($, 'ui.quotaDisplay', mode.direction === 'remaining' ? 'used' : 'remaining'),
+        ),
+        row('quotaLabels', 'q', 'Quota labels', { used: 'Used', left: 'Left', both: 'Both', none: 'Neither' }[mode.labels], () =>
+          setSetting($, 'ui.quotaLabels', nextOf(['none', 'used', 'left', 'both'], mode.labels)),
         ),
         row('threshold', 't', 'Auto-switch threshold', gateLabel(view.threshold), () =>
           setSetting($, 'autoswitch.threshold', String(nextOf(THRESHOLDS, view.threshold) ?? 90)),
@@ -720,7 +727,6 @@ export const register: Register = on => {
     }
     const bar = (w: CcswapWindow | null, label: string) => {
       const mode = snapshotMode(snap)
-      if (mode === 'none') return w?.countdown ? <Text color={c.muted}>{label} resets in {w.countdown}{'  '}</Text> : null
       if (w === null) return <Text color={c.muted}>{label} -   </Text>
       const filled = Math.max(0, Math.min(10, Math.round(displayPct(w.pct, mode) / 10)))
       return (
@@ -777,7 +783,7 @@ export const register: Register = on => {
             <Text color={c.accent} bold>ccswap</Text>
             <Text color={c.muted}> · </Text>
             <Text color={c[severity(bound.pct, bound.threshold)]}>
-              {bound.label} {mode === 'none' ? 'switch threshold reached' : quotaLabel(bound.pct, mode)}
+              {bound.label} {quotaLabel(bound.pct, mode)}
             </Text>
             <Text color={c.fg}> on #{active.number}</Text>
             <Text color={c.muted}> · </Text>

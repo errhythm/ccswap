@@ -95,13 +95,12 @@ def test_cli_quota_override_and_saved_default(backup, capsys, monkeypatch):
     remaining = read()
     assert "5% left" in remaining and "next: #1 88% left" in remaining
     assert "$5.00/$20.00" in remaining and "40%" in remaining
-    set_setting(backup, "ui.quotaDisplay", "both")
-    assert "95% used / 5% left" in read()
-    set_setting(backup, "ui.quotaDisplay", "none")
-    hidden = read()
-    assert all("%" not in line and "━" not in line for line in hidden.splitlines() if line.startswith(("5h", "7d")))
-    assert "5h ⟳" in hidden and "7d ⟳" in hidden and "next: #1" in hidden
-    assert "5% left" in read("--remaining")
+    set_setting(backup, "ui.quotaLabels", "both")
+    assert read() == remaining
+    assert "95% used" in read("--used")
+    set_setting(backup, "ui.quotaLabels", "none")
+    assert read() == remaining.replace(" left", "")
+    assert "95%" in read("--used") and "95% used" not in read("--used")
 
 
 def test_mask_hides_the_active_email(backup):

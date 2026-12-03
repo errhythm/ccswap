@@ -488,7 +488,7 @@ class TestFormatting:
         )
         full = card(make_account(1, active=True, entry=entry), 80).plain
         assert "token expired — refresh deferred this pass; retries automatically" in full
-        assert "last seen 53% used" in full
+        assert "last seen 53% ·" in full
 
         no_history = card(
             make_account(1, entry=UsageEntry(sentinel=USAGE_TOKEN_EXPIRED)), 80

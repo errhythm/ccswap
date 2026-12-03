@@ -3103,7 +3103,7 @@ class TestEventsShape:
         harness.tick_with_usage({"1": _usage(42), "2": _usage(10), "3": None})
         poll = next(e for e in harness.events if isinstance(e, PollEvent))
         line = poll.human()
-        assert "Account-1" in line and "42% used" in line
+        assert "Account-1" in line and "42% [" in line
         # Others show per-window pcts, not just the ambiguous binding pct.
         assert "#2: 5h 10% · 7d 0%" in line
         assert "#3: ?" in line
@@ -3126,7 +3126,7 @@ class TestEventsShape:
             "2": {"five_hour": {"pct": 41.0}, "seven_day": {"pct": 60.0}},
         }) is TickOutcome.NO_ACTION
         poll = next(e for e in h.events if isinstance(e, PollEvent))
-        assert "Account-2 (b@example.com): 60% used [5h 41% · 7d 60%]" in poll.human()
+        assert "Account-2 (b@example.com): 60% [5h 41% · 7d 60%]" in poll.human()
         assert "#1: 5h 0% · 7d 49%" in poll.human()
         assert poll.to_json()["windowsPct"]["2"] == {"5h": 41.0, "7d": 60.0}
         assert [e.reason for e in h.events if isinstance(e, NoSwitchEvent)] == [

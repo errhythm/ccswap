@@ -68,6 +68,8 @@ class TestConfigList:
             "autoswitch.antigravityWarmup",
             "autoswitch.homeAccount",
             "ui.theme",
+            "ui.quotaDisplay",
+            "ui.quotaLabels",
             "ui.orgTag",
             "ui.view",
             "ui.mask",
@@ -83,7 +85,7 @@ class TestConfigList:
             "usage.requestLog",
         ):
             assert key in out
-        assert out.count("(default)") == 50
+        assert out.count("(default)") == 51
 
     def test_set_key_not_marked_default(self, temp_home, capsys):
         _run(["set", "autoswitch.cooldownSeconds", "600"], capsys)
@@ -110,12 +112,13 @@ class TestConfigList:
         assert payload["schemaVersion"] == 1
         assert payload["path"].endswith("settings.json")
         by_key = {entry["key"]: entry for entry in payload["settings"]}
-        assert len(by_key) == 50
+        assert len(by_key) == 51
         assert by_key["autoswitch.warmupFiveHour"]["value"] is False
         assert by_key["autoswitch.codexWarmup"]["value"] is False
         assert by_key["ui.starPrompt"]["value"] is True
         assert by_key["ui.starPrompt"]["isSet"] is False
         assert by_key["ui.quotaDisplay"]["value"] == "used"
+        assert by_key["ui.quotaLabels"]["value"] == "left"
         assert by_key["ui.mask"]["value"] is False
         assert by_key["ui.mask"]["isSet"] is False
         assert by_key["claude.statusline"]["value"] is False
@@ -188,6 +191,19 @@ class TestConfigList:
 
 
 class TestConfigSetGet:
+    @pytest.mark.parametrize("old_choice", ["both", "none"])
+    def test_old_combined_choice_keeps_its_labels_when_saving_direction(self, temp_home, capsys, old_choice):
+        base = _settings_file(capsys)
+        base.parent.mkdir(parents=True, exist_ok=True)
+        base.write_text(json.dumps({"ui": {"quotaDisplay": "remaining"}}))
+        local = base.with_name("settings.local.json")
+        local.write_text(json.dumps({"ui": {"quotaDisplay": old_choice}}))
+        assert _run(["get", "ui.quotaDisplay"], capsys)[1].strip() == "remaining"
+        assert _run(["get", "ui.quotaLabels"], capsys)[1].strip() == old_choice
+        assert json.loads(local.read_text())["ui"] == {"quotaDisplay": old_choice}
+        assert _run(["set", "ui.quotaDisplay", "used"], capsys)[0] == 0
+        assert json.loads(local.read_text())["ui"] == {"quotaDisplay": "used", "quotaLabels": old_choice}
+
     def test_set_then_get(self, temp_home, capsys):
         code, out, _ = _run(["set", "autoswitch.threshold", "80"], capsys)
         assert code == 0

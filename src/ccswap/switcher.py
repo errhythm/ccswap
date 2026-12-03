@@ -155,7 +155,7 @@ def _pace_marker(window: dict, fetched_at: float | None) -> str:
     return "  (ahead of pace)" if result and result.ahead else ""
 
 
-def _passed_reset_body(window: dict, mode: QuotaDisplay) -> str:
+def _passed_reset_body(window: dict) -> str:
     """Row body for a window whose reset has passed
     (``oauth.window_reset_passed``): when it ended, with no figure and no
     marker, since the stored ones describe the window that ended. Laid out
@@ -165,11 +165,10 @@ def _passed_reset_body(window: dict, mode: QuotaDisplay) -> str:
         └ 7d:  22%   resets Nov 30 22:20  in 2d 23h
     """
     _countdown, clock = oauth.fresh_reset_strings(window)
-    figure = "" if mode == QuotaDisplay.NONE else "   ?   "
-    return f"{figure}{'reset':<6} {clock}"
+    return f"   ?   {'reset':<6} {clock}"
 
 
-def _usage_rows(usage: dict, fetched_at: float | None = None, mode: QuotaDisplay = QuotaDisplay.USED) -> list[tuple[str, str]]:
+def _usage_rows(usage: dict, fetched_at: float | None = None, mode: QuotaDisplay = QuotaDisplay()) -> list[tuple[str, str]]:
     """(label, body) rows for one usage measurement, unpadded.
 
     Shared by ``_format_usage_lines`` (pads and joins these alone) and
@@ -194,7 +193,7 @@ def _usage_rows(usage: dict, fetched_at: float | None = None, mode: QuotaDisplay
     ):
         if w:
             if oauth.window_reset_passed(w):
-                rows.append((label, _passed_reset_body(w, mode)))
+                rows.append((label, _passed_reset_body(w)))
                 continue
             # Pace only applies to weekly windows, never 5h (issue #125).
             marker = _pace_marker(w, fetched_at) if label != "5h" else ""
@@ -221,7 +220,7 @@ def _usage_rows(usage: dict, fetched_at: float | None = None, mode: QuotaDisplay
         rows.append(("Resets", body))
     for w in usage.get("scoped") or []:
         if oauth.window_reset_passed(w):
-            rows.append((w["name"], _passed_reset_body(w, mode)))
+            rows.append((w["name"], _passed_reset_body(w)))
             continue
         # Per-model weekly limits (e.g. Fable). Flag ones at/over the limit so a
         # maxed model — the usual reason to switch — stands out.
@@ -238,8 +237,6 @@ def _usage_rows(usage: dict, fetched_at: float | None = None, mode: QuotaDisplay
         cell = oauth.fresh_reset_strings(rejected)
         body = f"rejected   until {cell[1]:<12}  in {cell[0]}" if cell else "rejected"
         rows.append(("probe", body))
-    if mode == QuotaDisplay.NONE:
-        return [(label, body.lstrip()) for label, body in rows if body.strip()]
     return rows
 
 
@@ -252,7 +249,7 @@ def _format_usage_lines(
     usage: dict,
     fetched_at: float | None = None,
     extra_rows: tuple[tuple[str, str], ...] = (),
-    mode: QuotaDisplay = QuotaDisplay.USED,
+    mode: QuotaDisplay = QuotaDisplay(),
 ) -> list[str]:
     """Padded "label: body" lines for one usage measurement.
 
@@ -349,7 +346,7 @@ SENTINEL_NOTES = {
 }
 
 
-def last_seen_note(entry: UsageEntry, mode: QuotaDisplay = QuotaDisplay.USED) -> str | None:
+def last_seen_note(entry: UsageEntry, mode: QuotaDisplay = QuotaDisplay()) -> str | None:
     """"last seen 53% used · 12m ago" from an entry's last-good measurement.
 
     Public: the TUI renders the same note under sentinel states (see
@@ -360,9 +357,10 @@ def last_seen_note(entry: UsageEntry, mode: QuotaDisplay = QuotaDisplay.USED) ->
     headroom = oauth.account_headroom(entry.last_good)
     if headroom is None:
         return None
-    age = format_age(int(entry.fetched_at * 1000))
-    figure = mode.label(100 - headroom, show_used=True)
-    return f"last seen {figure} · {age}" if figure else f"last seen {age}"
+    return (
+        f"last seen {mode.label(100 - headroom)} · "
+        f"{format_age(int(entry.fetched_at * 1000))}"
+    )
 
 
 def _plan_marker(record: dict | None, now: float) -> str:
@@ -386,7 +384,7 @@ def _plan_marker(record: dict | None, now: float) -> str:
 
 
 def _usage_entry_lines(
-    entry: UsageEntry, login_expires_at: float | None = None, mode: QuotaDisplay = QuotaDisplay.USED
+    entry: UsageEntry, login_expires_at: float | None = None, mode: QuotaDisplay = QuotaDisplay()
 ) -> list[str]:
     """Styled usage lines (sans indent) for one account's entry.
 

@@ -16,7 +16,7 @@ import sys
 from pathlib import Path
 
 from ccswap.menubar_controller import STYLE_LATER
-from ccswap.quota_display import QuotaDisplay
+from ccswap.quota_display import QuotaDirection
 
 # Messages the page may post; anything else is dropped.
 BRIDGE_ACTIONS = frozenset({
@@ -143,13 +143,13 @@ def dispatch(controller, body, confirm=None) -> dict | None:
                 return bad()
             reply["ok"] = bool(controller.set_display("title_provider", value))
         elif action == "setQuotaDisplay":
-            if value not in tuple(QuotaDisplay):
+            if value not in tuple(QuotaDirection):
                 return bad()
             reply["ok"] = bool(controller.set_quota_display(value))
-        elif action == "toggleQuotaDisplay":
-            if value not in (QuotaDisplay.USED, QuotaDisplay.REMAINING):
+        elif action == "toggleQuotaLabel":
+            if value not in ("used", "left"):
                 return bad()
-            reply["ok"] = bool(controller.toggle_quota_display(value))
+            reply["ok"] = bool(controller.toggle_quota_label(value))
         elif action == "setTitlePct":
             if not isinstance(value, str) or value not in TITLE_PCT_CHOICES:
                 return bad()
@@ -328,8 +328,8 @@ def tightest_used_pct(payload: dict) -> float | None:
 
 def title_ring_pct(payload: dict) -> float | None:
     used = tightest_used_pct(payload)
-    mode = QuotaDisplay(payload.get("settings", {}).get("quotaDisplay", "used"))
-    return None if used is None or mode == QuotaDisplay.NONE else mode.percent(used)
+    direction = QuotaDirection(payload.get("settings", {}).get("quotaDisplay", "used"))
+    return None if used is None else direction.percent(used)
 
 
 def _ring_image(used_pct: float | None):

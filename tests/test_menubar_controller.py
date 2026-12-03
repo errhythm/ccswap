@@ -414,7 +414,7 @@ def test_payload_keys_and_provider_entries(env):
     assert set(p["health"]) == {"label", "attention"}
     assert set(p["title"]) == {"setting", "resolved", "text"}
     assert set(p["settings"]) == {
-        "style", "titleProvider", "titlePct", "quotaDisplay", "showAccountName", "titleScoped",
+        "style", "titleProvider", "titlePct", "quotaDisplay", "quotaLabels", "showAccountName", "titleScoped",
         "refreshInterval", "threshold", "strategy", "claudeIntegrations",
     }
     assert p["settings"]["claudeIntegrations"] == {"statusline": False, "mod": False}
@@ -490,15 +490,17 @@ def test_quota_display_applies_to_the_title_and_saves_the_default(env):
     assert "5% left · 0% left" in ctl.title()
     assert ctl.payload()["settings"]["quotaDisplay"] == "remaining"
     assert settings.load_ui_settings(ctl.backup_root).quota_display == "remaining"
-    assert ctl.toggle_quota_display("used")
-    assert "95% used / 5% left · 101% used / 0% left" in ctl.title()
-    assert ctl.toggle_quota_display("remaining")
-    assert ctl.toggle_quota_display("used")
-    assert "%" not in ctl.title()
-    assert settings.load_ui_settings(ctl.backup_root).quota_display == "none"
-    settings.set_setting(ctl.backup_root, "ui.quotaDisplay", "both")
+    assert ctl.toggle_quota_label("used")
+    assert "5% left · 0% left" in ctl.title() and "used" not in ctl.title()
+    assert ctl.toggle_quota_label("left")
+    assert "5% · 0%" in ctl.title() and "left" not in ctl.title()
+    assert ctl.set_quota_display("used")
+    assert "95% used · 101% used" in ctl.title()
+    settings.set_setting(ctl.backup_root, "ui.quotaLabels", "none")
     assert ctl.tick()
-    assert ctl.payload()["settings"]["quotaDisplay"] == "both"
+    assert "95% · 101%" in ctl.title()
+    prefs = ctl.payload()["settings"]
+    assert prefs["quotaDisplay"] == "used" and prefs["quotaLabels"] == "none"
 
 
 def test_set_display_rejects_bogus_and_persists(env):

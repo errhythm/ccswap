@@ -113,24 +113,23 @@ test('ui.mask hides emails in the list and switch output', async ($, on) => {
   expect(best.text).toContain('Switched to Account-1 (o•e@e•••.com)')
 })
 
-test('quota modes apply to account readings and the switch threshold', async ($, on) => {
-  let mode = 'remaining'
+test('quota labels affect only the suffix on the reading and switch point', async ($, on) => {
+  let direction = 'remaining', labels = 'left'
   on('process.run', ($, e) => {
     const [, verb, , key] = e.argv
-    const stdout = verb === 'list' ? listJson(2, TWO)
-      : JSON.stringify({ key, value: key === 'ui.quotaDisplay' ? mode : key === 'autoswitch.threshold' ? 90 : null })
+    const values: Record<string, string | number> = { 'ui.quotaDisplay': direction, 'ui.quotaLabels': labels, 'autoswitch.threshold': 90 }
+    const stdout = verb === 'list' ? listJson(2, TWO) : JSON.stringify({ key, value: values[key] ?? null })
     return { value: { exitCode: 0, stdout, stderr: '', isStdoutTruncated: false, isStderrTruncated: false } }
   })
-  const out = await slash($, '')
-  expect(out.text).toContain('78% left')
-  expect(out.text).toContain('100% left')
-  expect(out.text).toContain('switch threshold 10% left')
-  mode = 'both'
-  expect((await slash($, '')).text).toContain('22% used / 78% left')
-  mode = 'none'
-  const hidden = await slash($, '')
-  expect(hidden.text).not.toContain('%')
-  expect(hidden.text).toContain('●')
+  for (direction of ['remaining', 'used']) {
+    for (labels of ['both', 'left', 'used', 'none']) {
+      const word = direction === 'remaining' ? 'left' : 'used'
+      const suffix = labels === word || labels === 'both' ? ' ' + word : ''
+      const { text } = await slash($, '')
+      expect(text).toContain((direction === 'remaining' ? '78%' : '22%') + suffix + ' (')
+      expect(text).toContain('switch threshold ' + (direction === 'remaining' ? '10%' : '90%') + suffix + ')')
+    }
+  }
 })
 
 test('maskEmail matches the TUI mask', () => {

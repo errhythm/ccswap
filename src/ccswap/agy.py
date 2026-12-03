@@ -508,8 +508,7 @@ class AgyAccountSwitcher:
                 marker += " (standby)" if account["standby"] else ""
                 print(f"{account['number']:>2}  {account['email']}  [Antigravity]{marker}")
                 for window in (account["usage"] or account.get("lastGoodUsage") or {}).get("scoped", []):
-                    if figure := mode.label(window['pct'], show_used=True):
-                        print(f"    {window['name']}: {figure}")
+                    print(f"    {window['name']}: {mode.label(window['pct'])}")
                 if account["error"]:
                     print(f"    {account['error']}")
         return payload
@@ -913,9 +912,7 @@ class AgyAccountSwitcher:
             for account in snapshot.accounts:
                 print(f"{account.number}  {account.email}")
                 for window in (account.usage.last_good or {}).get("scoped", []):
-                    figure = mode.label(window['pct'], show_used=True)
-                    detail = "; ".join(filter(None, (figure, f"resets {window['resets_at']}")))
-                    print(f"  {window['name']}: {detail}")
+                    print(f"  {window['name']}: {mode.label(window['pct'])}; resets {window['resets_at']}")
                 if account.usage.last_error:
                     print(f"  {account.usage.last_error}")
         return payload

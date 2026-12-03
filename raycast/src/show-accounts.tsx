@@ -41,7 +41,6 @@ function windowTag(window: AccountWindow, mode: QuotaDisplay): List.Item.Accesso
 }
 
 function windowAccessories(windows: AccountWindow[], mode: QuotaDisplay): List.Item.Accessory[] {
-  if (mode === "none") return [];
   const { shown, rest } = rowWindows(windows);
   const more = rest.map((w) => `${w.label} ${quotaLabel(w.pct, mode)}`).join("\n");
   return [...shown.map((w) => windowTag(w, mode)), ...(rest.length ? [{ tag: `+${rest.length}`, tooltip: more }] : [])];
@@ -56,12 +55,13 @@ function accessories(account: Account, mode: QuotaDisplay): List.Item.Accessory[
 }
 
 async function listView(bin: string) {
-  const [providers, mode] = await Promise.all([
+  const [providers, mode, labels] = await Promise.all([
     listAccounts(bin),
     // Versions before ui.quotaDisplay always showed utilization.
     run(bin, ["config", "get", "ui.quotaDisplay"]).catch(() => "used"),
+    run(bin, ["config", "get", "ui.quotaLabels"]).catch(() => undefined),
   ]);
-  return { providers, mode: quotaDisplay(mode.trim()) };
+  return { providers, mode: mode.trim(), labels: labels?.trim() };
 }
 
 export default function Command() {
@@ -163,7 +163,7 @@ export default function Command() {
               title={label(account)}
               subtitle={account.alias ? account.email : account.organizationName}
               keywords={[account.email, String(account.number)]}
-              accessories={accessories(account, data?.mode ?? "used")}
+              accessories={accessories(account, quotaDisplay(data?.mode, data?.labels))}
               actions={
                 <ActionPanel>
                   {/* Raycast hides shortcuts on the first two actions, so ⌘B sits third. */}

@@ -51,21 +51,10 @@ from ccswap.reset_credit_display import reset_credit_display
 from ccswap.settings import gate_thresholds, load_settings, load_ui_settings
 from ccswap.printer import accent, dimmed, warning
 from ccswap.process_detection import is_codex_running
-from ccswap.quota_display import QuotaDisplay
 from ccswap.usage_store import SERVE_TTL_S, UsageEntry
 
 if TYPE_CHECKING:
     from ccswap.codex_session import Custody, ReconcileResult
-
-
-def _print_quota_window(label: str, window: dict, mode: QuotaDisplay) -> None:
-    parts = [mode.label(window.get("pct"), show_used=True)]
-    resets_at = window.get("resets_at")
-    if isinstance(resets_at, str) and resets_at:
-        countdown, clock = format_reset(resets_at)
-        parts.append(f"resets in {countdown} ({clock})")
-    if detail := " · ".join(filter(None, parts)):
-        print(f"  {label}: {detail}")
 
 
 def _codex_restart_hint() -> str:
@@ -1343,7 +1332,12 @@ class CodexAccountSwitcher:
                 ):
                     window = account["usage"].get(key)
                     if isinstance(window, dict):
-                        _print_quota_window(label, window, mode)
+                        line = f"  {label}: {mode.label(window.get('pct'))}"
+                        resets_at = window.get("resets_at")
+                        if isinstance(resets_at, str) and resets_at:
+                            countdown, clock = format_reset(resets_at)
+                            line += f" · resets in {countdown} ({clock})"
+                        print(line)
                 if reset_display and not reset_display.urgent:
                     print(f"  Resets: {reset_display.text}")
                 credits = account["usage"].get("credits")
@@ -1489,7 +1483,12 @@ class CodexAccountSwitcher:
         for key, label in (("five_hour", "5h"), ("weekly", "Weekly")):
             window = usage.get(key)
             if isinstance(window, dict):
-                _print_quota_window(label, window, mode)
+                line = f"  {label}: {mode.label(window.get('pct'))}"
+                resets_at = window.get("resets_at")
+                if isinstance(resets_at, str) and resets_at:
+                    countdown, clock = format_reset(resets_at)
+                    line += f" · resets in {countdown} ({clock})"
+                print(line)
         credits = usage.get("reset_credits")
         if isinstance(credits, dict) and isinstance(credits.get("available"), int):
             line = f"  Banked resets: {credits['available']}"

@@ -21,7 +21,7 @@ from textual.widgets import ListView, Static
 
 from ccswap.i18n import localize_bindings, mark
 from ccswap.settings import parse_model_thresholds
-from ccswap.quota_display import QuotaDisplay
+from ccswap.quota_display import QuotaDirection, QuotaDisplay, QuotaLabels
 from ccswap.tui.data import PROVIDER_LABELS, PROVIDERS, capabilities
 from ccswap.tui.modals import OutputModal
 from ccswap.tui.option_help import option_help
@@ -81,7 +81,7 @@ def _step_gate(current: float | None, delta: int) -> float | None:
 
 # (section, rows): today's row order, split as the Figma settings frames do.
 SECTIONS: tuple[tuple[str, tuple[str, ...]], ...] = (
-    (mark("Display"), ("setting:theme", "setting:view", "setting:mask", "setting:star", "setting:quota")),
+    (mark("Display"), ("setting:theme", "setting:view", "setting:mask", "setting:star", "setting:quota", "setting:quotaLabels")),
     (
         mark("Auto-switch"),
         (
@@ -99,6 +99,7 @@ _ROW_NAMES = {
     "setting:view": mark("Dashboard view"),
     "setting:mask": mark("Mask account info"),
     "setting:quota": mark("Quota display"),
+    "setting:quotaLabels": mark("Quota labels"),
     "setting:star": mark("Star prompt"),
     "setting:threshold": mark("Threshold"),
     "setting:threshold5h": mark("5h gate"),
@@ -112,7 +113,8 @@ _HINTS = {
     "setting:theme": "dark · light · auto",
     "setting:view": "Combined · Claude Code · Codex · Antigravity",
     "setting:mask": "on · off",
-    "setting:quota": "used · left · both · neither",
+    "setting:quota": "used · left",
+    "setting:quotaLabels": "neither · used · left · both",
     "setting:star": "on · off",
     "setting:threshold": " · ".join(f"{v:g}" for v in _THRESHOLD_STOPS),
     "setting:threshold5h": "inherit · 40 … 95",
@@ -128,6 +130,7 @@ _CONFIG_KEYS = {
     "setting:theme": "ui.theme",
     "setting:view": "ui.view",
     "setting:quota": "ui.quotaDisplay",
+    "setting:quotaLabels": "ui.quotaLabels",
     "setting:threshold": "autoswitch.threshold",
     "setting:threshold5h": "autoswitch.threshold5h",
     "setting:threshold7d": "autoswitch.threshold7d",
@@ -183,7 +186,7 @@ class SettingRow(MenuItem):
         value.pad_right(max(1, VALUE_W - value.cell_len))
         line.append(value)
         hint = _HINTS.get(self.action_id, "")
-        if self.app.quota_display != QuotaDisplay.USED and self.action_id in (
+        if self.app.quota_display.direction == QuotaDirection.REMAINING and self.action_id in (
             "setting:threshold", "setting:threshold5h", "setting:threshold7d", "setting:fable"
         ):
             hint = "Claude only" if self.action_id == "setting:fable" else ""
@@ -290,10 +293,8 @@ class SettingsScreen(Screen):
         shared = threshold if threshold is not None else DEFAULT_THRESHOLD_PCT
         mode = app.quota_display
         return {
-            "setting:quota": ({
-                QuotaDisplay.USED: tr("Used"), QuotaDisplay.REMAINING: tr("Left"),
-                QuotaDisplay.BOTH: tr("Both"), QuotaDisplay.NONE: tr("Neither"),
-            }[app.quota_display], None),
+            "setting:quota": (tr("Count down") if mode.direction == QuotaDirection.REMAINING else tr("Count up"), None),
+            "setting:quotaLabels": (tr("Neither") if mode.labels == QuotaLabels.NONE else tr(mode.labels.capitalize()), None),
             "setting:theme": (app._theme_name, None),
             "setting:view": (view_labels[app._saved_view], None),
             "setting:mask": (tr("on") if app.mask_accounts else tr("off"), app.mask_accounts),
@@ -335,7 +336,8 @@ class SettingsScreen(Screen):
             value = "on|off" if state is None else ("on" if state else "off")
             return f"ccswap config set {key} {value}"
         return {
-            "setting:quota": f"ccswap config set ui.quotaDisplay {app.quota_display}",
+            "setting:quota": f"ccswap config set ui.quotaDisplay {app.quota_display.direction}",
+            "setting:quotaLabels": f"ccswap config set ui.quotaLabels {app.quota_display.labels}",
             "setting:theme": f"ccswap config set ui.theme {app._theme_name}",
             "setting:view": f"ccswap config set ui.view {app._saved_view}",
             "setting:mask": f"ccswap config set ui.mask {'on' if app.mask_accounts else 'off'}",
@@ -709,8 +711,8 @@ class SettingsScreen(Screen):
         elif key == "view":
             app.apply_view(value)
             app.apply_view(self._session_view, persist=False)  # and the tab it had
-        elif key == "quota":
-            app.apply_quota_display(value)
+        elif key in ("quota", "quotaLabels"):
+            app.apply_quota_preference(_CONFIG_KEYS[action_id], value)
         elif key == "threshold":
             app.apply_threshold(value)
         elif key == "threshold5h":
@@ -732,7 +734,8 @@ class SettingsScreen(Screen):
         return {
             "setting:theme": app._theme_name,
             "setting:view": app._saved_view,
-            "setting:quota": app.quota_display,
+            "setting:quota": app.quota_display.direction,
+            "setting:quotaLabels": app.quota_display.labels,
             "setting:threshold": app.threshold_pct,
             "setting:threshold5h": app._threshold_5h,
             "setting:threshold7d": app._threshold_7d,
@@ -764,7 +767,7 @@ class SettingsScreen(Screen):
             self._toggle_claude(action_id.split(":", 1)[1])
             return
         key = action_id.split(":", 1)[1]
-        if app.quota_display == QuotaDisplay.REMAINING and key in ("threshold", "threshold5h", "threshold7d", "fable"):
+        if app.quota_display.direction == QuotaDirection.REMAINING and key in ("threshold", "threshold5h", "threshold7d", "fable"):
             delta = -delta
         if key == "theme":
             order = ("dark", "light", "auto")
@@ -787,9 +790,10 @@ class SettingsScreen(Screen):
             app.apply_window_gate("7d", _step_gate(app._threshold_7d, delta))
         elif key == "fable":
             app.apply_fable_gate(_step_gate(_fable_pct(app._model_thresholds), delta))
-        elif key == "quota":
-            order = tuple(QuotaDisplay)
-            app.apply_quota_display(order[(order.index(app.quota_display) + delta) % len(order)])
+        elif key in ("quota", "quotaLabels"):
+            order = tuple(QuotaDirection) if key == "quota" else tuple(QuotaLabels)
+            current = self._saved_value(action_id)
+            app.apply_quota_preference(_CONFIG_KEYS[action_id], order[(order.index(current) + delta) % len(order)])
         elif key == "mask":
             app.apply_mask(not app.mask_accounts)
         elif key == "star":

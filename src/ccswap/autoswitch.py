@@ -54,7 +54,7 @@ from ccswap.exceptions import ClaudeSwitchError
 from ccswap.json_output import SCHEMA_VERSION, USAGE_TOKEN_EXPIRED
 from ccswap.locking import FileLock
 from ccswap.notify import EventNotifier
-from ccswap.quota_display import QuotaDisplay
+from ccswap.quota_display import QuotaDirection, QuotaDisplay
 from ccswap.poll_policy import (
     ESCALATION_MARGIN_PCT,
     RESET_SLACK_S,
@@ -321,7 +321,7 @@ class AutoSwitchEvent:
             **self._fields(),
         }
 
-    def human(self, mode: QuotaDisplay = QuotaDisplay.USED) -> str:  # pragma: no cover - overridden
+    def human(self, mode: QuotaDisplay = QuotaDisplay()) -> str:  # pragma: no cover - overridden
         return self.kind
 
 
@@ -333,7 +333,7 @@ class WarmupEvent(AutoSwitchEvent):
     def _fields(self) -> dict:
         return {"message": self.message}
 
-    def human(self, mode: QuotaDisplay = QuotaDisplay.USED) -> str:
+    def human(self, mode: QuotaDisplay = QuotaDisplay()) -> str:
         return self.message
 
 
@@ -358,7 +358,7 @@ class WasteWarningEvent(AutoSwitchEvent):
         if self.account.get("email"):
             who += f" ({self.account['email']})"
         hours = max(1, round(self.hours_left))
-        reading = f"{round(self.unused_pct)}% unused" if mode is None else mode.label(100 - self.unused_pct, show_used=True)
+        reading = f"{round(self.unused_pct)}% unused" if mode is None else mode.label(100 - self.unused_pct)
         return f"{who} resets in {hours}h" + (f" with {reading}" if reading else " with quota to spare")
 
 
@@ -399,7 +399,7 @@ class PollEvent(AutoSwitchEvent):
         err = self.fetch_errors.get(num)
         return f"? ({err})" if err else "?"
 
-    def human(self, mode: QuotaDisplay = QuotaDisplay.USED) -> str:
+    def human(self, mode: QuotaDisplay = QuotaDisplay()) -> str:
         if self.active is None:
             return "poll: no active account"
         num = str(self.active.get("number"))
@@ -409,13 +409,10 @@ class PollEvent(AutoSwitchEvent):
             err = self.fetch_errors.get(num)
             reading = f"usage unknown ({err})" if err else "usage unknown"
         else:
-            reading = mode.label(100 - h, show_used=True)
-            if reading and self.windows.get(num):
+            reading = mode.label(100 - h)
+            if self.windows.get(num):
                 reading += f" [{self._describe(num, mode)}]"
-        if reading:
-            account += f": {reading}"
-        if mode == QuotaDisplay.NONE:
-            return account
+        account += f": {reading}"
         others = ", ".join(
             f"#{n}: {self._describe(n, mode)}" for n in self.headroom if n != num
         )
@@ -443,7 +440,7 @@ class SwitchEvent(AutoSwitchEvent):
             "dryRun": self.dry_run,
         }
 
-    def human(self, mode: QuotaDisplay = QuotaDisplay.USED) -> str:
+    def human(self, mode: QuotaDisplay = QuotaDisplay()) -> str:
         src = (
             f"Account-{self.from_ref.get('number')}" if self.from_ref else "(none)"
         )
@@ -474,14 +471,13 @@ class NoSwitchEvent(AutoSwitchEvent):
     def _fields(self) -> dict:
         return {"reason": self.reason, "detail": self.detail}
 
-    def human(self, mode: QuotaDisplay = QuotaDisplay.USED) -> str:
+    def human(self, mode: QuotaDisplay = QuotaDisplay()) -> str:
         detail = self.detail
-        if self.comparison and mode != QuotaDisplay.USED:
+        if self.comparison and (mode.direction == QuotaDirection.REMAINING or mode.labels.includes("used")):
             window, used, gate = self.comparison
             reading = mode.label(used, number_format=".10g")
             detail = " ".join(filter(None, (window, reading)))
-            if reading:
-                detail += f", switch at {mode.label(gate, number_format='.10g')}"
+            detail += f", switch at {mode.switch_point(gate)}"
         return f"no switch: {self.reason}" + (f" ({detail})" if detail else "")
 
 
@@ -495,7 +491,7 @@ class QuarantineEvent(AutoSwitchEvent):
     def _fields(self) -> dict:
         return {"number": self.number, "email": self.email, "reason": self.reason}
 
-    def human(self, mode: QuotaDisplay = QuotaDisplay.USED) -> str:
+    def human(self, mode: QuotaDisplay = QuotaDisplay()) -> str:
         return (
             f"Account-{self.number} ({self.email}) quarantined: {self.reason}. "
             f"Log in with it and run 'ccswap --add-account --slot {self.number}' "
@@ -513,7 +509,7 @@ class UnquarantineEvent(AutoSwitchEvent):
     def _fields(self) -> dict:
         return {"number": self.number, "email": self.email, "reason": self.reason}
 
-    def human(self, mode: QuotaDisplay = QuotaDisplay.USED) -> str:
+    def human(self, mode: QuotaDisplay = QuotaDisplay()) -> str:
         return f"Account-{self.number} ({self.email}) back in rotation ({self.reason})"
 
 
@@ -525,7 +521,7 @@ class AllExhaustedEvent(AutoSwitchEvent):
     def _fields(self) -> dict:
         return {"earliestResetAt": self.earliest_reset_at}
 
-    def human(self, mode: QuotaDisplay = QuotaDisplay.USED) -> str:
+    def human(self, mode: QuotaDisplay = QuotaDisplay()) -> str:
         if self.earliest_reset_at:
             return f"all accounts exhausted; earliest reset {self.earliest_reset_at}"
         return "all accounts exhausted; no reset time known"
@@ -540,7 +536,7 @@ class SleepEvent(AutoSwitchEvent):
     def _fields(self) -> dict:
         return {"seconds": round(self.seconds, 1), "until": self.until}
 
-    def human(self, mode: QuotaDisplay = QuotaDisplay.USED) -> str:
+    def human(self, mode: QuotaDisplay = QuotaDisplay()) -> str:
         return f"sleeping {self.seconds / 60:.0f}m (until {self.until})"
 
 
@@ -553,7 +549,7 @@ class ErrorEvent(AutoSwitchEvent):
     def _fields(self) -> dict:
         return {"message": self.message, "transient": self.transient}
 
-    def human(self, mode: QuotaDisplay = QuotaDisplay.USED) -> str:
+    def human(self, mode: QuotaDisplay = QuotaDisplay()) -> str:
         return f"error: {self.message}" + (" (will retry)" if self.transient else "")
 
 
@@ -569,7 +565,7 @@ class ConfigWarningEvent(AutoSwitchEvent):
     def _fields(self) -> dict:
         return {"message": self.message}
 
-    def human(self, mode: QuotaDisplay = QuotaDisplay.USED) -> str:
+    def human(self, mode: QuotaDisplay = QuotaDisplay()) -> str:
         return f"warning: {self.message}"
 
 

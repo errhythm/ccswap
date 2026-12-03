@@ -13,11 +13,15 @@ import {
 } from "../raycast/src/ccswap.ts";
 
 test("quota tags support both, neither, and older CLI settings", () => {
-  assert.equal(quotaLabel(94.5, "both"), "95% used / 5% left");
-  assert.equal(quotaLabel(94.5, "remaining"), "5% left");
-  assert.equal(quotaLabel(null, "both"), "?");
-  assert.equal(quotaLabel(95, quotaDisplay("none")), "");
-  assert.equal(quotaLabel(95, quotaDisplay("")), "95%");
+  for (const labels of ["used", "left", "both", "none"]) {
+    const used = quotaDisplay("used", labels);
+    const left = quotaDisplay("remaining", labels);
+    assert.equal(quotaLabel(88, used), labels === "used" || labels === "both" ? "88% used" : "88%");
+    assert.equal(quotaLabel(88, left), labels === "left" || labels === "both" ? "12% left" : "12%");
+    assert.equal(quotaLabel(null, left), "?");
+  }
+  assert.equal(quotaLabel(95, quotaDisplay("used")), "95%");
+  assert.equal(quotaLabel(95, quotaDisplay("remaining")), "5% left");
 });
 
 // Trimmed from real `ccswap list --json` output, with fake emails.

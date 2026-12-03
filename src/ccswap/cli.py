@@ -24,7 +24,7 @@ from ccswap.printer import (
     muted,
     warning,
 )
-from ccswap.quota_display import QuotaDisplay, quota_display_override
+from ccswap.quota_display import QuotaDirection, quota_display_override
 from ccswap.settings import load_ui_settings, load_update_settings
 from ccswap.switcher import ClaudeAccountSwitcher
 
@@ -263,14 +263,11 @@ def _run_launch(args: argparse.Namespace, tail: list[str]) -> None:
             if picked is not None:
                 num, pick_email, count, used = picked
                 mode = load_ui_settings(switcher.backup_dir).effective_quota_display
-                quota = mode.label(used, show_used=True)
-                if used is None and mode != QuotaDisplay.NONE:
-                    quota = "usage unknown"
+                quota = mode.label(used) if used is not None else "usage unknown"
                 print(
                     dimmed(
                         f"ccswap run: picked account {num} ({pick_email}), "
-                        f"{count} live session{'' if count == 1 else 's'}"
-                        + (f", {quota}" if quota else "")
+                        f"{count} live session{'' if count == 1 else 's'}, {quota}"
                     )
                 )
                 _refuse_session_in_file_backend(switcher)
@@ -1915,7 +1912,7 @@ def main() -> None:
     argv = sys.argv[1:]
     # A prefix works with every subcommand without consuming options forwarded to a child.
     if argv and argv[0] in ("--remaining", "--used"):
-        mode = QuotaDisplay.REMAINING if argv[0] == "--remaining" else QuotaDisplay.USED
+        mode = QuotaDirection.REMAINING if argv[0] == "--remaining" else QuotaDirection.USED
         token = quota_display_override.set(mode)
         try:
             return _main(argv[1:])

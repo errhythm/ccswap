@@ -16,7 +16,7 @@ import sys
 from dataclasses import dataclass
 
 from ccswap import menubar
-from ccswap.quota_display import QuotaDisplay
+from ccswap.quota_display import QuotaDirection
 from ccswap.providers import PROVIDERS
 from ccswap.settings import TITLE_PCT_CHOICES
 
@@ -112,9 +112,14 @@ def _settings_menu(controller, payload) -> MenuRow:
             for value, label in (("auto", "Auto"), *((p, sp.label) for p, sp in PROVIDERS.items()))
         )),
         MenuRow("Quota display", children=tuple(
-            MenuRow(label, action="toggle_quota_display", args=(choice.value,),
-                    state=controller.quota_display.includes(choice))
-            for choice, label in ((QuotaDisplay.USED, "Used"), (QuotaDisplay.REMAINING, "Left"))
+            MenuRow(label, action="set_quota_display", args=(direction.value,),
+                    state=controller.quota_display.direction == direction)
+            for direction, label in ((QuotaDirection.USED, "Count up"), (QuotaDirection.REMAINING, "Count down"))
+        )),
+        MenuRow("Quota labels", children=tuple(
+            MenuRow(word.capitalize(), action="toggle_quota_label", args=(word,),
+                    state=controller.quota_display.labels.includes(word))
+            for word in ("used", "left")
         )),
         MenuRow("Title percentage", children=tuple(
             MenuRow(_TITLE_PCT_LABELS[m], action="set_display", args=("title_pct", m),
@@ -166,15 +171,12 @@ def menu_spec(controller) -> list[MenuRow]:
     current = (payload.get("settings") or {}).get("threshold")
     choices = menubar.AUTO_THRESHOLD_CHOICES
     label = "Auto-switch threshold"
-    # The threshold remains editable in percent used even when quota figures are hidden.
-    edit_mode = QuotaDisplay.USED if mode == QuotaDisplay.NONE else mode
     if current:
-        if mode != QuotaDisplay.NONE:
-            label = f"Switch at {mode.label(current, show_used=True, number_format='.10g')}"
+        label = f"Switch at {mode.switch_point(current)}"
         choices = sorted({*choices, current})
     rows.extend((
         MenuRow(label, children=tuple(
-            MenuRow(edit_mode.label(p, show_used=True, number_format=".10g"),
+            MenuRow(mode.switch_point(p),
                     action="set_threshold", args=(p,), state=current == p)
             for p in choices
         )),

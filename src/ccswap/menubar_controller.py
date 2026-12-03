@@ -66,7 +66,6 @@ from ccswap.menubar import (
     resolve_title_provider,
     should_surface_engine_error,
 )
-from ccswap.quota_display import QuotaDisplay, quota_display_override
 from ccswap.settings import TITLE_PCT_CHOICES, load_settings, load_ui_settings, parse_model_names, set_setting, settings_stamp
 from ccswap.snapshot_source import SnapshotSource
 from ccswap.switcher import SENTINEL_NOTES, USAGE_RELOGIN_REQUIRED
@@ -365,10 +364,9 @@ class MenuBarController:
         stamp = settings_stamp(self.backup_root)
         if stamp != self._quota_stamp:
             self._quota_stamp = stamp
-            if quota_display_override.get() is None:
-                mode = load_ui_settings(self.backup_root).quota_display
-                changed = changed or mode != self.quota_display
-                self.quota_display = mode
+            mode = load_ui_settings(self.backup_root).effective_quota_display
+            changed = changed or mode != self.quota_display
+            self.quota_display = mode
         note, self._claude_note = self._claude_note, None
         if note is not None:
             ok, message = note
@@ -863,19 +861,22 @@ class MenuBarController:
         return True
 
     def set_quota_display(self, value: str) -> bool:
+        return self._save_quota_preference("ui.quotaDisplay", value)
+
+    def toggle_quota_label(self, word: str) -> bool:
+        if word not in ("used", "left"):
+            return False
+        labels = load_ui_settings(self.backup_root).quota_labels
+        return self._save_quota_preference("ui.quotaLabels", labels.toggle(word).value)
+
+    def _save_quota_preference(self, key: str, value: str) -> bool:
         try:
-            mode = QuotaDisplay(value)
-            set_setting(self.backup_root, "ui.quotaDisplay", mode.value)
-        except (ValueError, ClaudeSwitchError, OSError) as exc:
+            set_setting(self.backup_root, key, value)
+        except (ClaudeSwitchError, OSError) as exc:
             self.alert(APP, f"Couldn't save quota display: {exc}")
             return False
-        self.quota_display = mode
+        self.quota_display = load_ui_settings(self.backup_root).effective_quota_display
         return True
-
-    def toggle_quota_display(self, value: str) -> bool:
-        if value not in (QuotaDisplay.USED, QuotaDisplay.REMAINING):
-            return False
-        return self.set_quota_display(self.quota_display.toggle(QuotaDisplay(value)))
 
     def set_display(self, field: str, value) -> bool:
         """title_pct, show_account_name, title_scoped, refresh_interval, title_provider, style."""
@@ -1021,7 +1022,8 @@ def build_payload(controller: MenuBarController) -> dict:
             "style": settings.style,
             "titleProvider": settings.title_provider,
             "titlePct": settings.title_pct,
-            "quotaDisplay": controller.quota_display.value,
+            "quotaDisplay": controller.quota_display.direction.value,
+            "quotaLabels": controller.quota_display.labels.value,
             "showAccountName": settings.show_account_name,
             "titleScoped": settings.title_scoped,
             "refreshInterval": settings.refresh_interval,

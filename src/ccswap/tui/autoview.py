@@ -45,7 +45,7 @@ from ccswap.settings import (
 from ccswap.tui import data
 from ccswap.tui.modals import ConfirmModal
 from ccswap.tui.overview import HeaderBar
-from ccswap.quota_display import QuotaDisplay
+from ccswap.quota_display import QuotaDirection, QuotaDisplay
 from ccswap.tui.theme import Palette
 from ccswap.tui.widgets import AccountsPanel, CswapFooter
 
@@ -66,7 +66,7 @@ _QUIET_KINDS = {"poll", "no-switch", "sleep", "account-unquarantined"}
 
 
 def event_text(
-    event: AutoSwitchEvent, *, palette: Palette = Palette.DARK, mask: bool = False, mode: QuotaDisplay = QuotaDisplay.USED,
+    event: AutoSwitchEvent, *, palette: Palette = Palette.DARK, mask: bool = False, mode: QuotaDisplay = QuotaDisplay(),
 ) -> Text:
     """Log line for one engine event, styled like the CLI's human renderer.
 
@@ -253,7 +253,7 @@ class AutoScreen(Screen):
     def action_threshold_step(self, delta: float) -> None:
         if not self._adjusting:
             return
-        self._step_selected(-delta if self.app.quota_display == QuotaDisplay.REMAINING else delta)
+        self._step_selected(-delta if self.app.quota_display.direction == QuotaDirection.REMAINING else delta)
 
     def clear_selected_gate(self) -> None:
         """Return the selected 5h/7d/Fable gate to the shared threshold."""
@@ -382,18 +382,17 @@ class AutoScreen(Screen):
         text = Text()
         text.append(self.app.gettext("auto-switch"))
         mode = self.app.quota_display
-        if mode != QuotaDisplay.NONE:
-            text.append(
-                self.app.gettext(" · threshold {percentage}").format(percentage=mode.switch_point(self._settings.threshold)),
-                style=palette.accent if self._adjusting else "",
-            )
-            gates = (
-                ("5h", self._settings.threshold_5h), ("7d", self._settings.threshold_7d),
-                *parse_model_thresholds(self._settings.model_thresholds),
-            )
-            overrides = " ".join(f"{name} {mode.switch_point(pct)}" for name, pct in gates if pct is not None)
-            if overrides:
-                text.append(" · " + overrides)
+        text.append(
+            self.app.gettext(" · threshold {percentage}").format(percentage=mode.switch_point(self._settings.threshold)),
+            style=palette.accent if self._adjusting else "",
+        )
+        gates = (
+            ("5h", self._settings.threshold_5h), ("7d", self._settings.threshold_7d),
+            *parse_model_thresholds(self._settings.model_thresholds),
+        )
+        overrides = " ".join(f"{name} {mode.switch_point(pct)}" for name, pct in gates if pct is not None)
+        if overrides:
+            text.append(" · " + overrides)
         if self._settings.threshold != self._configured_threshold:
             text.append(self.app.gettext(" (session)"), style=palette.muted)
         text.append(
@@ -611,8 +610,7 @@ class AutoScreen(Screen):
                 key = 999.0
             else:
                 mode = self.app.quota_display
-                if mode != QuotaDisplay.NONE:
-                    entry.append("  " + mode.label(pct, width=3, show_used=True), style=palette.severity(pct))
+                entry.append("  " + mode.label(pct, width=3), style=palette.severity(pct))
                 key = pct
             # The engine skips disabled slots, so ranking one by headroom names
             # a target it will never take. Mark and sink it instead of hiding.

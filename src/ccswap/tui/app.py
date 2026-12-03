@@ -24,7 +24,7 @@ from ccswap.agy import AgyAccountSwitcher
 from ccswap.i18n import localize_bindings, mark, translator
 from ccswap.models import AccountSnapshot, AccountsSnapshot, org_tag_shown
 from ccswap.exceptions import ClaudeSwitchError
-from ccswap.quota_display import QuotaDisplay, quota_display_override
+from ccswap.quota_display import QuotaDisplay
 from ccswap.settings import (
     AutoSwitchSettings,
     gate_thresholds,
@@ -107,7 +107,7 @@ class CswapApp(App):
     # Display-only. Slot numbers and aliases stay readable so a masked
     # dashboard, watch page, and auto-switch view can still be operated.
     mask_accounts: reactive[bool] = reactive(False)
-    quota_display: reactive[QuotaDisplay] = reactive(QuotaDisplay.USED)
+    quota_display: reactive[QuotaDisplay] = reactive(QuotaDisplay())
     # The header's star hint: "prompt", "thanks" (a few seconds), or "".
     star_hint: reactive[str] = reactive("")
 
@@ -185,7 +185,7 @@ class CswapApp(App):
             self._theme_name = "auto"
             self._view = "combined"
             self._saved_view = "combined"
-            self.quota_display = QuotaDisplay.USED
+            self.quota_display = QuotaDisplay()
             self.mask_accounts = False
             self.org_tag = "auto"
 
@@ -277,8 +277,7 @@ class CswapApp(App):
         stamp = settings_stamp(root)
         if stamp != self._quota_stamp:
             self._quota_stamp = stamp
-            if quota_display_override.get() is None:
-                self.quota_display = load_ui_settings(root).quota_display
+            self.quota_display = load_ui_settings(root).effective_quota_display
         for provider in PROVIDERS:
             if self._store_only[provider]:
                 self._start_store_refresh(provider)
@@ -956,13 +955,14 @@ class CswapApp(App):
                 severity="warning",
             )
 
-    def apply_quota_display(self, mode: QuotaDisplay) -> None:
+    def apply_quota_preference(self, key: str, value: str) -> None:
+        root = self.switcher_for("claude").backup_dir
         try:
-            set_setting(self.switcher_for("claude").backup_dir, "ui.quotaDisplay", mode.value)
+            set_setting(root, key, value)
         except (ClaudeSwitchError, OSError) as exc:
             self.notify(self.gettext("Could not save quota display: {exc}").format(exc=exc), severity="warning")
             return
-        self.quota_display = mode
+        self.quota_display = load_ui_settings(root).effective_quota_display
 
     def apply_mask(self, on: bool) -> None:
         """Hide or show account emails and organization names.

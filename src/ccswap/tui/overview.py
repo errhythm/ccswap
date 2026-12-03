@@ -112,14 +112,12 @@ def gauge(
     palette: Palette,
     *,
     tick: float | None = None,
-    mode: QuotaDisplay = QuotaDisplay.USED,
+    mode: QuotaDisplay = QuotaDisplay(),
     stale: bool = False,
 ) -> Text:
     """``━━━━╸─┃──``: used quota heavy (half-cell end), the rest a dim light
     track, ┃ at the auto-switch threshold (main's tick, same rounding)."""
     text = Text()
-    if mode == QuotaDisplay.NONE:
-        return text
     mark = None if tick is None else min(width - 1, max(0, round(mode.percent(tick) / 100 * width)))
     cells = 0.0 if pct is None else min(max(mode.percent(pct), 0.0), 100.0) / 100 * width
     full = int(cells)
@@ -141,9 +139,11 @@ def gauge(
 
 def _pct_text(
     pct: float | None, palette: Palette, *, stale: bool = False, width: int = 4,
-    mode: QuotaDisplay = QuotaDisplay.USED,
+    mode: QuotaDisplay = QuotaDisplay(),
 ) -> Text:
-    color = palette.muted if pct is None else palette.severity(pct)
+    if pct is None:
+        return Text("?".rjust(width), style=palette.muted)
+    color = palette.severity(pct)
     return Text(mode.label(pct, width=width - 1), style=f"{color} dim" if stale else color)
 
 
@@ -261,7 +261,7 @@ def _window_line(
     stale: bool,
     narrow: bool,
     tick: float | None = None,
-    mode: QuotaDisplay = QuotaDisplay.USED,
+    mode: QuotaDisplay = QuotaDisplay(),
 ) -> Text:
     result = _pace(window, fetched_at)
     line = Text("  ")
@@ -277,9 +277,9 @@ def _window_line(
             stale=stale,
         )
     )
-    if mode != QuotaDisplay.NONE and window.pct is None:
+    if window.pct is None:
         line.append("  usage unknown", style=palette.muted)  # main's wording
-    elif mode != QuotaDisplay.NONE:
+    else:
         line.append("  ")
         line.append(_pct_text(window.pct, palette, stale=stale, mode=mode))
     parts: list[str] = []
@@ -311,24 +311,21 @@ def _group_lines(
     palette: Palette,
     stale: bool,
     threshold_for: Callable[[str], float | None] | None = None,
-    mode: QuotaDisplay = QuotaDisplay.USED,
+    mode: QuotaDisplay = QuotaDisplay(),
 ) -> list[Text]:
     """``Gemini models  5h ──── 4%  4h 44m   wk ━─── 22%  6d 10h``
 
     ``threshold_for`` gets each window's own name, as main's rows did."""
     name_w = min(24, max(len(name) for name, _ in groups))
     count_w = 7
-    pct_w = max(len(mode.label(pct, width=4)) for pct in (0, 100))
+    pct_w = len(mode.label(100, width=4))
 
     def cell_w(bar: int, counts: bool) -> int:
-        return 3 + (bar if mode != QuotaDisplay.NONE else 0) + pct_w + (2 + count_w if counts else 0)
+        return 3 + bar + pct_w + (2 + count_w if counts else 0)
 
     for bar, counts in ((GROUP_GAUGE_W, True), (MIN_GAUGE_W, True), (MIN_GAUGE_W, False)):
         if 2 + name_w + 2 * (2 + cell_w(bar, counts)) <= width:
             break
-    stacked = mode == QuotaDisplay.BOTH and 2 + name_w + 2 * (2 + cell_w(bar, counts)) > width
-    if stacked:
-        counts = 2 + name_w + 2 + cell_w(bar, True) <= width
     lines = []
     for name, buckets in groups:
         line = Text("  ")
@@ -336,12 +333,6 @@ def _group_lines(
         line.append(shown.ljust(name_w), style=palette.muted)
         for key, label in (("5h", "5h"), ("weekly", "wk")):
             window = buckets.get(key)
-            if stacked:
-                if window is None:
-                    continue
-                if key == "weekly" and "5h" in buckets:
-                    lines.append(_fit(line, width))
-                    line = Text(" " * (2 + name_w))
             line.append("  ")
             if window is None:
                 line.append(" " * cell_w(bar, counts))
@@ -502,7 +493,7 @@ def account_block(
     marker: str | None = None,
     tag: str | None = None,
     threshold_for: Callable[[str], float | None] | None = None,
-    mode: QuotaDisplay = QuotaDisplay.USED,
+    mode: QuotaDisplay = QuotaDisplay(),
 ) -> Text:
     """The full account: header line, then one gauge row per window.
     ``threshold_for`` (label -> pct) draws main's auto-switch tick."""
@@ -554,7 +545,7 @@ def account_block(
                 _window_line(
                     window, label_w=label_w, gauge_w=gauge_w, width=width, now=now,
                     palette=palette, fetched_at=acc.usage.fetched_at, stale=stale, narrow=narrow,
-                    mode=QuotaDisplay.USED if window.label == "$$" else mode,
+                    mode=QuotaDisplay() if window.label == "$$" else mode,
                     tick=threshold_for("Weekly" if window.label == "wk" else window.label)
                     if threshold_for is not None
                     else None,
@@ -580,7 +571,7 @@ def compact_block(
     mask: bool = False,
     show_tag: bool = False,
     narrow: bool = False,
-    mode: QuotaDisplay = QuotaDisplay.USED,
+    mode: QuotaDisplay = QuotaDisplay(),
 ) -> Text:
     """An inactive account on one line (Figma compact rows): its 5h/7d/wk
     windows as short gauges after the name. Extra lines only for what main's
@@ -606,11 +597,6 @@ def compact_block(
     scoped = [w for w in shown if w.label not in ("5h", "7d", "wk", "$$")]
     inline = Text()
     for window in main:
-        if mode == QuotaDisplay.NONE:
-            reset = data.reset_text(window.raw, now)
-            if reset:
-                inline.append(f"   {window.label} {reset}", style=palette.muted)
-            continue
         inline.append("   ")
         inline.append(f"{window.label} ", style=palette.dim)
         inline.append(gauge(window.pct, MIN_GAUGE_W, palette, stale=stale, mode=mode))

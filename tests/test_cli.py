@@ -2389,7 +2389,7 @@ class TestRunAutoResolve:
             picked=("3", "x@y.com", 1, 31.0),
         )
         assert ("run", "3", [], True, None) in calls
-        assert "picked account 3 (x@y.com), 1 live session, 31% used" in capsys.readouterr().err
+        assert "picked account 3 (x@y.com), 1 live session, 31%\n" in capsys.readouterr().err
 
     def test_auto_pick_nothing_eligible_launches_default(self, tmp_path, monkeypatch, capsys):
         calls, _ = self._auto_pick_run(

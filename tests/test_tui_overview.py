@@ -17,7 +17,7 @@ from unittest.mock import patch
 import pytest
 
 from ccswap.models import AccountSnapshot
-from ccswap.quota_display import QuotaDisplay
+from ccswap.quota_display import QuotaDirection, QuotaDisplay, QuotaLabels
 from ccswap.tui import overview
 from ccswap.tui.theme import Palette
 from ccswap.usage_store import UsageEntry
@@ -341,7 +341,7 @@ def _passed_entry() -> UsageEntry:
 
 
 def test_remaining_gauge_and_window_labels():
-    mode = QuotaDisplay.REMAINING
+    mode = QuotaDisplay(QuotaDirection.REMAINING)
     gauge = overview.gauge(95, 10, Palette.DARK, tick=80, mode=mode)
     assert gauge.plain == "╸─┃───────"
     assert gauge.spans[0].style == Palette.DARK.sev_crit
@@ -349,10 +349,12 @@ def test_remaining_gauge_and_window_labels():
     for render in (overview.account_block, overview.compact_block):
         text = render(acc, "claude", width=132, now=FROZEN, palette=Palette.DARK, mode=mode).plain
         assert "78% left" in text and "81% left" not in text
-        both = render(acc, "claude", width=132, now=FROZEN, palette=Palette.DARK, mode=QuotaDisplay.BOTH).plain
-        assert "22% used / 78% left" in both
-        hidden = render(acc, "claude", width=132, now=FROZEN, palette=Palette.DARK, mode=QuotaDisplay.NONE).plain
-        assert "%" not in hidden and "━" not in hidden and "a@x.com" in hidden
+        bare = render(acc, "claude", width=132, now=FROZEN, palette=Palette.DARK,
+                      mode=QuotaDisplay(QuotaDirection.REMAINING, QuotaLabels.NONE)).plain
+        assert "78%" in bare and "78% left" not in bare and "━" in bare
+        labeled = render(acc, "claude", width=132, now=FROZEN, palette=Palette.DARK,
+                         mode=QuotaDisplay(labels=QuotaLabels.BOTH)).plain
+        assert "22% used" in labeled and "78% left" not in labeled
 
 
 def test_window_past_its_reset_is_a_row_drawn_as_unknown():
