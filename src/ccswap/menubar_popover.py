@@ -22,7 +22,7 @@ from ccswap.quota_display import QuotaDirection
 BRIDGE_ACTIONS = frozenset({
     "ready", "refresh", "switch", "rotate", "toggleAuto", "restartEngine",
     "toggleDisabled", "remove", "addLogin", "addToken", "setTitleProvider",
-    "setTitlePct", "setQuotaDisplay", "toggleQuotaDisplay", "setInterval", "setThreshold", "toggleName", "toggleScoped",
+    "setTitlePct", "setQuotaDisplay", "toggleQuotaLabel", "setInterval", "setThreshold", "toggleName", "toggleScoped",
     "setStyle", "toggleIntegration", "refreshCreds", "openLog", "upgrade", "quit",
 })
 

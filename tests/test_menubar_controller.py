@@ -8,7 +8,7 @@ from types import SimpleNamespace
 
 import pytest
 
-from ccswap import json_output, menubar, menubar_controller as mc, settings
+from ccswap import json_output, menubar, menubar_controller as mc, menubar_popover, settings
 from ccswap.exceptions import ClaudeSwitchError
 from ccswap.menubar import EngineStoppedEvent, MenuBarSettings
 from ccswap.models import AccountSnapshot, AccountsSnapshot
@@ -486,13 +486,13 @@ def test_quota_display_applies_to_the_title_and_saves_the_default(env):
         active_email="a@example.com",
         active_usage={"five_hour": {"pct": 95}, "seven_day": {"pct": 101}},
     )
-    assert ctl.set_quota_display("remaining")
+    assert menubar_popover.dispatch(ctl, {"action": "setQuotaDisplay", "value": "remaining"})["ok"]
     assert "5% left · 0% left" in ctl.title()
     assert ctl.payload()["settings"]["quotaDisplay"] == "remaining"
     assert settings.load_ui_settings(ctl.backup_root).quota_display == "remaining"
-    assert ctl.toggle_quota_label("used")
+    assert menubar_popover.dispatch(ctl, {"action": "toggleQuotaLabel", "value": "used"})["ok"]
     assert "5% left · 0% left" in ctl.title() and "used" not in ctl.title()
-    assert ctl.toggle_quota_label("left")
+    assert menubar_popover.dispatch(ctl, {"action": "toggleQuotaLabel", "value": "left"})["ok"]
     assert "5% · 0%" in ctl.title() and "left" not in ctl.title()
     assert ctl.set_quota_display("used")
     assert "95% used · 101% used" in ctl.title()
