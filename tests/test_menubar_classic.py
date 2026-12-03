@@ -153,11 +153,13 @@ def test_use_popover_saves_then_restarts_in_the_popover(monkeypatch):
     assert mc._activate(ctl, row) and execs == [[sys.executable, "-m", "ccswap", "menubar"]]
 
 
-def test_classic_quota_choice_and_threshold_show_on_the_menu():
+def test_classic_threshold_uses_the_quota_display_chosen_in_settings():
     ctl = Fake()
     ctl.quota_display = QuotaDisplay.REMAINING
     rows = mc.menu_spec(ctl)
-    mode = next(row for row in rows if row.label == "Quota display")
+    assert all(row.label != "Quota display" for row in rows)
+    settings, = _find(rows, "Settings")
+    mode, = _find(settings.children, "Quota display")
     assert [row.args for row in mode.children if row.state] == [("remaining",)]
     threshold = next(row for row in rows if row.label == "Switch at 5% left")
     assert [(row.label, row.args) for row in threshold.children if row.state] == [("5% left", (95,))]

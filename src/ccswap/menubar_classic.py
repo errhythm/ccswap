@@ -112,6 +112,11 @@ def _settings_menu(controller, payload) -> MenuRow:
                     state=s.title_provider == value)
             for value, label in (("auto", "Auto"), *((p, sp.label) for p, sp in PROVIDERS.items()))
         )),
+        MenuRow("Quota display", children=tuple(
+            MenuRow(choice.value.capitalize(), action="set_quota_display", args=(choice.value,),
+                    state=controller.quota_display == choice)
+            for choice in QuotaDisplay
+        )),
         MenuRow("Title percentage", children=tuple(
             MenuRow(_TITLE_PCT_LABELS[m], action="set_display", args=("title_pct", m),
                     state=s.title_pct == m)
@@ -167,11 +172,6 @@ def menu_spec(controller) -> list[MenuRow]:
         label = f"Switch at {pct_label(mode.percent(current))}% {unit}"
         choices = sorted({*choices, current})
     rows.extend((
-        MenuRow("Quota display", children=tuple(
-            MenuRow(choice.value.capitalize(), action="set_quota_display", args=(choice.value,),
-                    state=mode == choice)
-            for choice in QuotaDisplay
-        )),
         MenuRow(label, children=tuple(
             MenuRow(f"{pct_label(mode.percent(p))}% {unit}", action="set_threshold", args=(p,), state=current == p)
             for p in choices

@@ -494,6 +494,8 @@
     const names = { statusline: "Claude Code statusline", mod: "Claude Code mod" };
     const iv = REFRESH.includes(s.refreshInterval) ? REFRESH : REFRESH.concat(s.refreshInterval).sort((a, b) => a - b);
     wrap.append(group("General",
+      setRow("Quota display", null, seg([["used", "Used"], ["remaining", "Remaining"]], s.quotaDisplay || "used",
+        (v) => post({ action: "setQuotaDisplay", value: v }))),
       selectRow("Refresh every", iv.map((v) => [v, `${v} s`]), s.refreshInterval, "setInterval"),
       setRow("Style", null, seg([["popover", "Popover"], ["classic", "Classic"]], s.style, (v) => post({ action: "setStyle", value: v }))),
       ...Object.keys(ci).map((key) => setRow(names[key] || `Claude ${key}`, null, sw(ci[key], () => post({ action: "toggleIntegration", key }))))));
@@ -573,9 +575,6 @@
     if (tab === "overview" && data.health && data.health.attention && data.health.label) {
       view.append(h("div", { class: "card err", text: data.health.label }));
     }
-    view.append(h("section", { class: "card" }, setRow("Quota display", null,
-      seg([["used", "Used"], ["remaining", "Remaining"]], data.settings.quotaDisplay || "used",
-        (v) => post({ action: "setQuotaDisplay", value: v })))));
     if (tab === "overview") for (const p of data.providers) view.append(overviewCard(p));
     else if (tab === "settings") view.append(settingsTab());
     else view.append(providerTab(prov));

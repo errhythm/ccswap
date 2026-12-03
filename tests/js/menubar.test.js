@@ -380,15 +380,22 @@ test("remaining quota reverses fills while the tightest window still carries its
   assert.deepEqual(lastPost(), { action: "setQuotaDisplay", value: "used" });
 });
 
-test("changing quota display on opening the menu also changes how the switch threshold is edited", () => {
+test("quota display stays in Settings and controls the threshold editor and header", () => {
   const p = payload();
   boot(structuredClone(p));
-  assert.ok(btn("Used")?.classList.contains("sel"), "current preference is visible on All");
+  for (const v of VIEWS) {
+    open(v);
+    assert.equal(btn("Remaining"), undefined);
+  }
+  click($("#f-settings"));
+  assert.ok(btn("Used").classList.contains("sel"));
   click(btn("Remaining"));
   assert.deepEqual(lastPost(), { action: "setQuotaDisplay", value: "remaining" });
   p.settings.quotaDisplay = "remaining";
   w.ccswap.render(structuredClone(p));
   assert.ok(btn("Remaining").classList.contains("sel"));
+  open("All");
+  assert.equal(btn("Remaining"), undefined);
   click(btn("Auto at 10% left"));
   const slider = $("input[type=range]");
   assert.deepEqual([slider.min, slider.value, slider.max], ["0.1", "10", "60"]);
