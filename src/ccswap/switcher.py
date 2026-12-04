@@ -2486,6 +2486,7 @@ class ClaudeAccountSwitcher:
             "last_usage": last_usage,
             "request_log": usage.request_log,
             "reset_grants": usage.reset_grants,
+            "reset_asks_path": self.backup_dir / "reset-asks.json",
         }
 
     def switchable_account_numbers(self) -> list[str]:

@@ -1565,6 +1565,7 @@ def try_fetch_usage_for_account(
     last_usage: dict | None = None,
     request_log: bool = False,
     reset_grants: bool = False,
+    reset_asks_path: os.PathLike | str | None = None,
 ) -> UsageOutcome:
     """Fetch usage for an account, refreshing expired tokens for inactive accounts only.
 
@@ -1586,7 +1587,8 @@ def try_fetch_usage_for_account(
     endpoint request (see :func:`request_usage_data`). ``reset_grants``
     (``usage.resetGrants``) adds banked resets, asked at most every
     ``RESET_GRANTS_INTERVAL_S`` and carried over from ``last_usage`` between
-    asks.
+    asks. ``reset_asks_path`` records each ask, answered or not, so every
+    process sharing it paces failed asks too.
     """
     context = f"for account {account_num}"  # no email: paste-safe for public issues
     oauth = extract_oauth_data(credentials)
@@ -1605,12 +1607,12 @@ def try_fetch_usage_for_account(
     now = time.time()
     # Without Claude Code to name, nothing is asked and nothing is carried.
     resets_on = bool(reset_grants and claude_code_version())
-    asked_key = (account_num, email)
+    asked_key = f"{account_num}:{email}"
     ask_resets = resets_on and _reset_grants_due(
-        last_usage, now, _reset_grants_asked.get(asked_key)
+        last_usage, now, _read_reset_asks(reset_asks_path).get(asked_key)
     )
     if ask_resets:
-        _reset_grants_asked[asked_key] = now
+        _note_reset_ask(reset_asks_path, asked_key, now)
 
     def result(data: dict) -> UsageOutcome:
         return UsageOutcome(
@@ -1724,8 +1726,39 @@ def try_fetch_usage_for_account(
         return UsageOutcome(None, error=kind, retry_after_s=retry_after)
 
 
-# (slot, email) -> when this process last asked for banked resets, answered or not.
-_reset_grants_asked: dict[tuple[str, str], float] = {}
+def _read_reset_asks(path: os.PathLike | str | None) -> dict[str, float]:
+    """``"slot:email"`` -> when banked resets were last asked, answered or not."""
+    if path is None:
+        return {}
+    try:
+        data = json.loads(open(path, encoding="utf-8").read())
+    except (OSError, ValueError):
+        return {}
+    if not isinstance(data, dict):
+        return {}
+    return {
+        k: float(v) for k, v in data.items()
+        if isinstance(v, (int, float)) and not isinstance(v, bool)
+    }
+
+
+def _note_reset_ask(path: os.PathLike | str | None, key: str, now: float) -> None:
+    """Record an ask before it is sent, so a failure still counts as one.
+
+    shortcut: unlocked read-modify-write; two processes asking at once can
+    lose one entry, costing one extra ask. Lock it if that ever matters."""
+    if path is None:
+        return
+    from ccswap.fsutil import atomic_write_text
+
+    asks = _read_reset_asks(path)
+    # Entries older than the interval no longer pace anything.
+    asks = {k: v for k, v in asks.items() if 0 <= now - v < RESET_GRANTS_INTERVAL_S}
+    asks[key] = now
+    try:
+        atomic_write_text(path, json.dumps(asks, sort_keys=True))
+    except OSError:
+        pass
 
 
 def _reset_grants_due(
@@ -1734,7 +1767,7 @@ def _reset_grants_due(
     """Due after the interval, or sooner once the earliest banked reset the
     last answer reported expires, so a spent count is not shown for hours.
 
-    ``asked_at`` is this process's last ask. One newer than the stored answer
+    ``asked_at`` is the last recorded ask. One newer than the stored answer
     failed, and it waits out the interval too: retrying it at every backoff
     would repeat the request every 30 seconds."""
     checked = last_usage.get("reset_credits_checked_at") if isinstance(last_usage, dict) else None

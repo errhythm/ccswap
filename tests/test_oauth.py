@@ -2703,8 +2703,8 @@ class TestBankedResets:
         assert "reset_credits" not in oauth.build_usage_result(data)
 
     @pytest.fixture(autouse=True)
-    def _fresh_asks(self, monkeypatch):
-        monkeypatch.setattr(oauth, "_reset_grants_asked", {})
+    def _asks_file(self, tmp_path):
+        self.asks = tmp_path / "reset-asks.json"
 
     @staticmethod
     def _creds() -> str:
@@ -2733,7 +2733,7 @@ class TestBankedResets:
                 patch("ccswap.oauth.time.time", return_value=now):
             outcome = oauth.try_fetch_usage_for_account(
                 "1", "a@b.c", self._creds(), is_active=False,
-                last_usage=last_usage, reset_grants=enabled,
+                last_usage=last_usage, reset_grants=enabled, reset_asks_path=self.asks,
             )
         assert (outcome.error is not None) == fail
         return outcome.usage, seen
@@ -2741,6 +2741,8 @@ class TestBankedResets:
     def test_a_failed_ask_waits_out_the_interval_too(self):
         _, seen = self._fetch(None, fail=True)
         assert "cedar_ember=1" in seen[0][0]
+        # Recorded in the shared file, so another process waits as well.
+        assert json.loads(self.asks.read_text()) == {"1:a@b.c": 1_796_000_000.0}
         later = 1_796_000_000.0 + 30
         usage, seen = self._fetch(None, now=later)
         assert seen == [("https://api.anthropic.com/api/oauth/usage", USER_AGENT)]

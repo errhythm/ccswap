@@ -125,7 +125,8 @@ how many it holds and when the earliest one expires. The usage endpoint reports
 them only to Claude Code, so that request names the installed Claude Code version
 (`claude --version`) as its client. Each account asks at most once every 6 hours,
 or sooner once the earliest reset it reported has expired, and the readings in
-between keep the last answer. Without `claude` on the PATH nothing is asked or
+between keep the last answer. A failed ask also waits 6 hours, in every ccswap
+process on the machine (`reset-asks.json` in the backup directory records them). Without `claude` on the PATH nothing is asked or
 shown. Setup-token accounts never show them, since the usage endpoint does not
 answer those. It is off by default because ccswap otherwise identifies as itself.
 ccswap only shows these resets; use one from Claude Code.
