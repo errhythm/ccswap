@@ -14,7 +14,7 @@ from unittest.mock import MagicMock, patch
 
 import pytest
 
-from ccswap import __version__, oauth
+from ccswap import USER_AGENT, __version__, oauth
 
 
 class TestExtractAccessToken:
@@ -2669,3 +2669,137 @@ class TestLoginExpiresAtIso:
     ])
     def test_anything_but_a_positive_epoch_is_unknown(self, creds):
         assert oauth.login_expires_at_iso(creds) is None
+
+
+class TestBankedResets:
+    """``usage.resetGrants``: banked resets asked as Claude Code at most every
+    six hours per account, and carried between asks."""
+
+    BLOCK = {
+        "eligible": True,
+        "ineligible_reason": None,
+        "grants": [
+            {"id": "a", "resets_left": 2, "ends_at": "2026-12-20T00:00:00Z"},
+            {"id": "b", "resets_left": 1, "ends_at": "2026-12-10T08:00:00+00:00"},
+            {"id": "c", "resets_left": 0, "ends_at": "2026-12-05T00:00:00Z"},
+        ],
+    }
+
+    def test_grants_become_the_banked_count_and_earliest_expiry(self):
+        usage = oauth.build_usage_result({"cedar_ember": self.BLOCK})
+        assert usage == {
+            "reset_credits": {"available": 3, "expires_at": "2026-12-10T08:00:00Z"}
+        }
+
+    @pytest.mark.parametrize("block", [
+        None,
+        {"eligible": False, "ineligible_reason": "cli_version", "grants": []},
+        {"eligible": True, "grants": "nope"},
+        {"eligible": True, "grants": [{"id": "a", "resets_left": -1}]},
+        {"eligible": True, "grants": [{"id": "a", "resets_left": True}]},
+    ])
+    def test_unusable_blocks_add_nothing(self, block):
+        data = {"five_hour": {"utilization": 5.0, "resets_at": None}, "cedar_ember": block}
+        assert "reset_credits" not in oauth.build_usage_result(data)
+
+    @staticmethod
+    def _creds() -> str:
+        return json.dumps({"claudeAiOauth": {
+            "accessToken": "tok", "refreshToken": "r", "expiresAt": 4_000_000_000_000,
+        }})
+
+    def _fetch(self, last_usage, *, enabled=True, version="2.1.336", now=1_796_000_000.0):
+        seen = []
+
+        def urlopen(req, timeout):
+            seen.append((req.full_url, req.get_header("User-agent")))
+            body = {"five_hour": {"utilization": 5.0, "resets_at": None}}
+            if "cedar_ember=1" in req.full_url:
+                body["cedar_ember"] = self.BLOCK
+            resp = MagicMock()
+            resp.read.return_value = json.dumps(body).encode()
+            resp.__enter__ = lambda s: s
+            resp.__exit__ = MagicMock(return_value=False)
+            return resp
+
+        with patch("ccswap.oauth.urllib.request.urlopen", side_effect=urlopen), \
+                patch("ccswap.oauth.claude_code_version", return_value=version), \
+                patch("ccswap.oauth.time.time", return_value=now):
+            outcome = oauth.try_fetch_usage_for_account(
+                "1", "a@b.c", self._creds(), is_active=False,
+                last_usage=last_usage, reset_grants=enabled,
+            )
+        assert outcome.error is None
+        return outcome.usage, seen
+
+    def test_asks_as_claude_code_then_carries_until_six_hours_pass(self):
+        first, seen = self._fetch(None)
+        assert seen == [(
+            "https://api.anthropic.com/api/oauth/usage?cedar_ember=1",
+            "claude-cli/2.1.336 (external, cli)",
+        )]
+        assert first["reset_credits"]["available"] == 3
+        assert first["reset_credits_checked_at"] == 1_796_000_000.0
+
+        later = 1_796_000_000.0 + oauth.RESET_GRANTS_INTERVAL_S - 1
+        second, seen = self._fetch(first, now=later)
+        assert seen == [("https://api.anthropic.com/api/oauth/usage", USER_AGENT)]
+        assert second["reset_credits"] == first["reset_credits"]
+        assert second["reset_credits_checked_at"] == 1_796_000_000.0
+
+        _, seen = self._fetch(second, now=later + 1)
+        assert "cedar_ember=1" in seen[0][0]
+
+    def test_an_eligible_answer_without_grants_is_zero_and_still_waits(self):
+        self.BLOCK = {"eligible": True, "grants": []}
+        usage, _ = self._fetch(None)
+        assert usage["reset_credits"] == {"available": 0}
+        assert usage["reset_credits_checked_at"] == 1_796_000_000.0
+
+    def test_without_claude_code_installed_nothing_is_asked(self):
+        usage, seen = self._fetch(None, version=None)
+        assert seen == [("https://api.anthropic.com/api/oauth/usage", USER_AGENT)]
+        assert "reset_credits" not in usage
+        assert "reset_credits_checked_at" not in usage
+
+    def test_turning_it_off_drops_the_carried_answer(self):
+        last = {"reset_credits": {"available": 2}, "reset_credits_checked_at": 1_795_999_999.0}
+        usage, seen = self._fetch(last, enabled=False)
+        assert seen == [("https://api.anthropic.com/api/oauth/usage", USER_AGENT)]
+        assert "reset_credits" not in usage
+        assert "reset_credits_checked_at" not in usage
+
+    def test_an_expiry_after_the_last_answer_asks_again_early(self):
+        now = 1_796_000_000.0
+        expiry = datetime.fromtimestamp(now - 30, timezone.utc).isoformat()
+        last = {"reset_credits": {"available": 1, "expires_at": expiry},
+                "reset_credits_checked_at": now - 60}
+        _, seen = self._fetch(last, now=now)
+        assert "cedar_ember=1" in seen[0][0]
+        # Already past when the server answered: not a reason to ask again.
+        last["reset_credits_checked_at"] = now - 10
+        _, seen = self._fetch(last, now=now)
+        assert "cedar_ember=1" not in seen[0][0]
+
+    def test_version_is_cached_and_a_failure_retried_after_ten_minutes(self, monkeypatch):
+        monkeypatch.setattr(oauth, "_claude_code_version", None)
+        clock = [100.0]
+        monkeypatch.setattr(oauth.time, "monotonic", lambda: clock[0])
+        monkeypatch.setattr(oauth.shutil, "which", lambda _: "/bin/claude")
+        outputs = iter(["", "2.1.336 (Claude Code)\n"])
+        calls = []
+
+        def run(*args, **kwargs):
+            calls.append(args)
+            return MagicMock(stdout=next(outputs))
+
+        monkeypatch.setattr(oauth.subprocess, "run", run)
+        assert oauth.claude_code_version() is None
+        clock[0] += 599
+        assert oauth.claude_code_version() is None
+        assert len(calls) == 1
+        clock[0] += 1
+        assert oauth.claude_code_version() == "2.1.336"
+        clock[0] += oauth.RESET_GRANTS_INTERVAL_S - 1
+        assert oauth.claude_code_version() == "2.1.336"
+        assert len(calls) == 2

@@ -1390,6 +1390,9 @@ class UsageStore:
             fetched_at = now - max(0.0, age_s)
             stored = _num_or_none(row.get("fetchedAt"))
             if stored is None or fetched_at > stored:
+                # An import never carries this machine's banked-reset check;
+                # dropping it would send the 6-hourly ask on the next poll.
+                usage = oauth.carry_banked_resets(usage, row.get("lastGood"))
                 fresh.append((num, identities[num], usage, stored, fetched_at))
                 row["lastGood"] = usage
                 row["fetchedAt"] = fetched_at

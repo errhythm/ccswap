@@ -83,9 +83,10 @@ class TestConfigList:
             "usage.headerProbe",
             "usage.fableProbe",
             "usage.requestLog",
+            "usage.resetGrants",
         ):
             assert key in out
-        assert out.count("(default)") == 51
+        assert out.count("(default)") == 52
 
     def test_set_key_not_marked_default(self, temp_home, capsys):
         _run(["set", "autoswitch.cooldownSeconds", "600"], capsys)
@@ -112,7 +113,7 @@ class TestConfigList:
         assert payload["schemaVersion"] == 1
         assert payload["path"].endswith("settings.json")
         by_key = {entry["key"]: entry for entry in payload["settings"]}
-        assert len(by_key) == 51
+        assert len(by_key) == 52
         assert by_key["autoswitch.warmupFiveHour"]["value"] is False
         assert by_key["autoswitch.codexWarmup"]["value"] is False
         assert by_key["ui.starPrompt"]["value"] is True
