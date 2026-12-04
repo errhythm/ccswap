@@ -1378,6 +1378,9 @@ class TestAutoCommand:
 
             return type(self).tick_outcome or TickOutcome.NO_ACTION
 
+        def claim(self):
+            pass
+
         def run_loop(self):
             return 0
 

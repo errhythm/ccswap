@@ -437,6 +437,9 @@ class TestConfigMisc:
                          state_path=None, clock=None):
                 captured["settings"] = settings
 
+            def claim(self):
+                pass
+
             def tick(self):
                 from ccswap.autoswitch import TickOutcome
 
@@ -490,6 +493,9 @@ class TestWeeklyThresholdConfig:
             def __init__(self, switcher, settings, on_event, *, dry_run=False,
                          state_path=None, clock=None):
                 captured["settings"] = settings
+
+            def claim(self):
+                pass
 
             def tick(self):
                 from ccswap.autoswitch import TickOutcome

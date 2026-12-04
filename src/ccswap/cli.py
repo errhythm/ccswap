@@ -15,7 +15,7 @@ import threading
 import ccswap
 from ccswap import paths, printer
 from ccswap.codex import CodexAccountSwitcher
-from ccswap.exceptions import ClaudeSwitchError, ConfigError
+from ccswap.exceptions import ClaudeSwitchError, ConfigError, LockError
 from ccswap.json_output import error_envelope
 from ccswap.printer import (
     accent,
@@ -1109,6 +1109,7 @@ def _codex_command(argv: list[str]) -> None:
             engine = CodexAutoSwitchEngine(
                 switcher, settings, emit, dry_run=args.dry_run
             )
+            _claim_or_exit(engine, args.json)
             if args.once:
                 sys.exit(engine.tick().value)
             if not args.json:
@@ -1248,6 +1249,40 @@ def _emit_line(line: str) -> None:
 
 # How long shutdown waits quietly before saying it is waiting on Antigravity.
 _AGY_STOP_GRACE_S = 0.5
+
+
+def _claim_or_exit(engine, json_output: bool) -> None:
+    """Take the engine's lock before announcing a start, or stop here.
+
+    Exits 0, not 1: launchd relaunches a `ccswap auto` service that exits
+    non-zero every 10 seconds, and another engine running is not a fault."""
+    try:
+        engine.claim()
+    except LockError as e:
+        if json_output:
+            print(json.dumps(error_envelope(e)))
+        else:
+            error(f"Error: {e}")
+        sys.exit(0)
+
+
+def _claimed(agy_engine) -> bool:
+    """Whether the Antigravity engine got its lock; a busy one is reported
+    and skipped, so Claude switching keeps running."""
+    from ccswap.autoswitch import ErrorEvent
+
+    try:
+        agy_engine.claim()
+    except LockError as e:
+        agy_engine.on_event(ErrorEvent(message=str(e), transient=False))
+        return False
+    return True
+
+
+def _run_agy_loop(agy_engine) -> None:
+    """The Antigravity loop in its thread (see :func:`_claimed`)."""
+    if _claimed(agy_engine):
+        agy_engine.run_loop()
 
 
 def _stop_agy_thread(agy_engine, agy_thread, json_output: bool = False) -> None:
@@ -1511,9 +1546,10 @@ Defaults live in settings.json in the backup root; flags override them.
                 dry_run=args.dry_run,
             )
 
+        _claim_or_exit(engine, args.json)
         if args.once:
             outcome = engine.tick()
-            if agy_engine is not None:
+            if agy_engine is not None and _claimed(agy_engine):
                 agy_engine.tick()  # the exit code stays Claude's outcome
             sys.exit(outcome.value)
 
@@ -1540,7 +1576,7 @@ Defaults live in settings.json in the backup root; flags override them.
             # Antigravity lock for up to a minute and must not delay Claude.
             # Carry this invocation's quota direction into its output.
             agy_thread = threading.Thread(
-                target=contextvars.copy_context().run, args=(agy_engine.run_loop,),
+                target=contextvars.copy_context().run, args=(_run_agy_loop, agy_engine),
                 name="ccswap-agy-auto", daemon=True,
             )
             agy_thread.start()

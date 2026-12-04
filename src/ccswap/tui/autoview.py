@@ -23,6 +23,7 @@ from textual.binding import Binding
 from textual.containers import Horizontal, Vertical
 from textual.screen import ModalScreen, Screen
 from textual.widgets import Label, RichLog, Static
+from textual.worker import WorkerState
 
 from ccswap.autoswitch import (
     AutoSwitchEngine,
@@ -453,7 +454,7 @@ class AutoScreen(Screen):
             dry_run=dry_run,
         )
         self._engine = engine
-        self.run_worker(
+        self._engine_worker = self.run_worker(
             engine.run_loop,
             thread=True,
             group="engine",
@@ -514,7 +515,8 @@ class AutoScreen(Screen):
         self._repaint_log()
 
     def action_toggle_live(self) -> None:
-        if self._engine is None:
+        if self._engine is None:  # stopped by an error: watch again first
+            self._start_engine(dry_run=True)
             return
         if self._engine.dry_run:
             self.app.push_screen(
@@ -539,9 +541,21 @@ class AutoScreen(Screen):
             self._engine.stop()
         self._start_engine(dry_run=dry_run)
 
+    def on_worker_state_changed(self, event) -> None:
+        """An engine that ended in an error (another engine holds the
+        provider, say) no longer runs: the badge and log stop saying it does.
+        The app's own handler shows the error."""
+        if event.state is WorkerState.ERROR and event.worker is getattr(self, "_engine_worker", None):
+            self._engine = self._engine_worker = None
+            self._update_badge()
+            self._log_note(self.app.gettext("— engine stopped —"))
+
     def _update_badge(self) -> None:
         badge = self.query_one("#mode-badge", Static)
-        if self._engine is not None and not self._engine.dry_run:
+        if self._engine is None:
+            badge.update(self.app.gettext(" STOPPED "))
+            badge.set_classes("dry")
+        elif not self._engine.dry_run:
             badge.update(self.app.gettext(" LIVE "))
             badge.set_classes("live")
         else:
