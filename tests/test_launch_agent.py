@@ -283,7 +283,7 @@ def test_resolve_program_ignores_an_argv0_that_is_not_cswap(tmp_path):
 def test_menubar_login_switch_respects_an_existing_cli_registration(tmp_path):
     with patch.object(launch_agent, "_launchctl", return_value=_completed()) as launchctl:
         with patch.object(launch_agent, "is_loaded", return_value=False):
-            launch_agent.install(home=tmp_path, program=PROGRAM)
+            launch_agent.install(home=tmp_path, program=PROGRAM, uid=UID)
         launchctl.reset_mock()
         path = launch_agent.plist_path(home=tmp_path)
         original = path.read_bytes()
