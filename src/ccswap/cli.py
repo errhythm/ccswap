@@ -12,7 +12,8 @@ import os
 import sys
 import threading
 
-from ccswap import __version__, paths, printer
+import ccswap
+from ccswap import paths, printer
 from ccswap.codex import CodexAccountSwitcher
 from ccswap.exceptions import ClaudeSwitchError, ConfigError
 from ccswap.json_output import error_envelope
@@ -781,6 +782,14 @@ def _standby_command(argv: list[str]) -> None:
     except KeyboardInterrupt:
         print(f"\n{dimmed('Operation cancelled')}")
         sys.exit(130)
+
+
+class _LazyVersionAction(argparse._VersionAction):
+    """argparse's version action, but the version is read only when --version is passed."""
+
+    def __call__(self, parser, namespace, values, option_string=None):
+        self.version = f"%(prog)s {ccswap.__version__}"
+        super().__call__(parser, namespace, values, option_string)
 
 
 class _CodexRunParser(argparse.ArgumentParser):
@@ -2088,8 +2097,7 @@ The original flag spellings (%(prog)s --switch, %(prog)s --list, ...) keep worki
     # Version and debug flags (outside mutually exclusive group)
     parser.add_argument(
         "--version",
-        action="version",
-        version=f"%(prog)s {__version__}",
+        action=_LazyVersionAction,
     )
     parser.add_argument(
         "--debug",
@@ -2595,7 +2603,7 @@ The original flag spellings (%(prog)s --switch, %(prog)s --list, ...) keep worki
     ):
         from ccswap.update_check import ask_to_upgrade, check_for_update
 
-        msg = None if ask_to_upgrade(__version__) else check_for_update(__version__)
+        msg = None if ask_to_upgrade(ccswap.__version__) else check_for_update(ccswap.__version__)
         if msg:
             print(f"\n{muted(msg)}", file=sys.stderr)
 

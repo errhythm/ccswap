@@ -37,6 +37,7 @@ SAMPLE = {
 def backup(tmp_path, monkeypatch):
     """A backup root with two accounts, #2 active, usage cached for both."""
     monkeypatch.setenv("CLAUDE_CONFIG_DIR", str(tmp_path / "claude"))
+    monkeypatch.delenv("COLUMNS", raising=False)
     ident = {"organizationUuid": "o"}
     (tmp_path / "sequence.json").write_text(json.dumps({
         "activeAccountNumber": 2,
@@ -75,6 +76,7 @@ def test_render_dark_with_rate_limits(backup):
     assert "38;2;215;135;95mOpus" in out  # dark accent on the model
     assert "38;2;215;95;95m" in out  # 95% weekly is critical
     assert "$5.00/$20.00" in text  # extra usage comes from the cache
+    assert "" not in text.split("\n")  # Claude Code drops blank lines; print none
 
 
 def test_cli_quota_override_and_saved_default(backup, capsys, monkeypatch):
@@ -118,6 +120,75 @@ def test_falls_back_to_cache_without_rate_limits(backup):
     data = {k: v for k, v in SAMPLE.items() if k != "rate_limits"}
     text = plain(statusline.render(data, statusline.DARK, backup))
     assert re.search(r"5h .*  40%", text) and re.search(r"7d .*  60%", text)
+
+
+def test_context_uses_claude_codes_own_percentage(backup):
+    data = {**SAMPLE, "context_window": {**SAMPLE["context_window"], "used_percentage": 57.9}}
+    first = plain(statusline.render(data, statusline.DARK, backup)).splitlines()[0]
+    assert "57%" in first and "40%" not in first
+    # Older Claude Code without the field: our full-window sum.
+    assert "40%" in plain(statusline.render(SAMPLE, statusline.DARK, backup)).splitlines()[0]
+
+
+def test_active_account_is_the_sessions_login(backup):
+    """A ``ccswap run`` profile can run on another slot than ccswap's active one."""
+    no_rates = {k: v for k, v in SAMPLE.items() if k != "rate_limits"}
+    _login(backup, "a@x.io")
+    text = plain(statusline.render(no_rates, statusline.DARK, backup))
+    assert "#1 a@x.io" in text and "next: #2" in text
+    assert re.search(r"5h .*  12%", text)  # slot 1's cached figures, not slot 2's
+    _login(backup, "z@x.io")  # not a saved account: no slot, and no slot's figures
+    text = plain(statusline.render(no_rates, statusline.DARK, backup))
+    assert "b@x.io" not in text and "5h" not in text and "next: #1" in text
+
+
+def test_stale_cached_bars_are_dimmed(backup):
+    no_rates = {k: v for k, v in SAMPLE.items() if k != "rate_limits"}
+    assert "\033[2;" not in statusline.render(no_rates, statusline.DARK, backup)  # fetched just now
+    path = backup / "cache" / "usage.json"
+    table = json.loads(path.read_text())
+    table["accounts"]["2"]["fetchedAt"] = NOW - 3600
+    path.write_text(json.dumps(table))
+    assert "\033[2;" in statusline.render(no_rates, statusline.DARK, backup)
+    assert "\033[2;" not in statusline.render(SAMPLE, statusline.DARK, backup)  # live figures never are
+    # A fresh status-line reading laid over the old fetch is as old as the reading.
+    table["accounts"]["2"]["live"] = {"at": NOW - 10, "five_hour": {"pct": 45.0, "resets_at": "2030-01-01T00:00:00+00:00"}}
+    path.write_text(json.dumps(table))
+    lines = statusline.render(no_rates, statusline.DARK, backup).splitlines()
+    assert "45%" in plain(lines[-3]) and "\033[2;" not in lines[-3]  # 5h: the reading
+    assert "60%" in plain(lines[-2]) and "\033[2;" in lines[-2]  # 7d: still the old fetch
+
+
+def test_weekly_pace_marker(backup):
+    ahead = {**SAMPLE, "rate_limits": {
+        "five_hour": {"used_percentage": 90, "resets_at": NOW + 600},  # 5h never gets a marker
+        "seven_day": {"used_percentage": 60, "resets_at": NOW + 5 * 86400},  # 2 days in: ~29% expected
+    }}
+    lines = plain(statusline.render(ahead, statusline.DARK, backup)).splitlines()
+    assert any(re.match(r"7d .*60% \(ahead\)", line) for line in lines)
+    assert not any(line.startswith("5h") and "(ahead)" in line for line in lines)
+    # 95% with a day left is under the 15-point threshold.
+    assert "(ahead)" not in plain(statusline.render(SAMPLE, statusline.DARK, backup))
+
+
+def test_narrow_terminal_drops_effort_then_duration_then_next(backup, monkeypatch):
+    def lines(cols):
+        monkeypatch.setenv("COLUMNS", str(cols))
+        return plain(statusline.render(SAMPLE, statusline.DARK, backup)).splitlines()
+
+    assert "1h23m" in lines(200)[0] and "high" in lines(200)[0]
+    assert "1h23m" in lines(50)[0] and "high" not in lines(50)[0]
+    assert "1h23m" not in lines(40)[0] and "Opus" in lines(40)[0]
+    assert "next:" in lines(40)[1] and "next:" not in lines(26)[1] and "#2 b@x.io" in lines(26)[1]
+    for line in lines(50)[:2]:
+        assert statusline._width(line) <= 46
+
+
+def test_width_counts_emoji_as_two_columns():
+    assert statusline._width("✍️ 4%") == 5
+    assert statusline._width("⏱ 1m") == 5
+    assert statusline._width("\033[38;2;1;2;3m━━\033[0m") == 2
+    assert statusline._width("cafe\u0301") == 4  # a decomposed é: the accent adds no column
 
 
 def test_no_ccswap_state_still_renders(tmp_path):

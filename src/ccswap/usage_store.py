@@ -341,6 +341,9 @@ class UsageEntry:
     # ``last_good`` as the last fetch returned it, before a newer status-line
     # reading's 5h/7d (:meth:`UsageStore.observe`) is laid over it.
     fetched_last_good: dict | None = None
+    # The status-line reading (with its ``at``) laid over ``last_good``; None
+    # when ``last_good`` is the fetch alone.
+    live: dict | None = None
     fetched_at: float | None = None
     age_s: float | None = None
     last_attempt_at: float | None = None
@@ -1109,11 +1112,13 @@ class UsageStore:
                     or held
                 )
             )
+            shown = _overlay_live(last_good, row.get("live"), fetched_at)
             out[num] = UsageEntry(
                 # Trust above is judged on the fetched reading alone; a newer
                 # status-line reading only supplies the 5h/7d figures.
-                last_good=_overlay_live(last_good, row.get("live"), fetched_at),
+                last_good=shown,
                 fetched_last_good=last_good if isinstance(last_good, dict) else None,
+                live=row.get("live") if isinstance(shown, dict) and shown is not last_good else None,
                 fetched_at=fetched_at,
                 age_s=age_s,
                 last_attempt_at=last_attempt_at,
