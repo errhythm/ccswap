@@ -31,7 +31,7 @@ from ccswap.autoswitch import (
     binding_pct,
     weekly_capped,
 )
-from ccswap.codex_autoswitch import CodexAutoSwitchEngine
+from ccswap.codex_autoswitch import CodexAutoSwitchEngine, _codex_gates
 from ccswap.i18n import localize_bindings, mark
 from ccswap.models import AccountsSnapshot
 from ccswap.oauth import window_reset_passed
@@ -43,6 +43,7 @@ from ccswap.settings import (
     parse_model_names,
     parse_model_thresholds,
     parse_window_selection,
+    weekly_cap_map,
 )
 from ccswap.tui import data
 from ccswap.tui.modals import ConfirmModal
@@ -592,17 +593,15 @@ class AutoScreen(Screen):
             overrides = gate_thresholds(self._settings).overrides
         else:
             models = parse_model_names(self._settings.model) if self._settings else ()
-            overrides = {}
+            # The Codex engine's own gates, codexThreshold included.
+            overrides = _codex_gates(self._settings, self.provider) if self._settings else {}
         windows = (
             parse_window_selection(self._settings.windows)
             if self._settings
             else ("5h", "7d")
         )
         # Claude's weekly caps, as the engine applies them (``_decision_usage``).
-        caps = dict(
-            (name, pct) for name, pct in parse_model_thresholds(self._settings.weekly_caps)
-            if name.isdigit()
-        ) if claude else {}
+        caps = weekly_cap_map(self._settings.weekly_caps) if claude else {}
         ranked: list[tuple[float, str]] = []  # (sort key: pct used, number)
         lines: dict[str, Text] = {}
         for acc in snap.accounts:
@@ -613,9 +612,7 @@ class AutoScreen(Screen):
                 models,
                 windows,
                 gate_thresholds=overrides or None,
-                default_threshold=self._settings.threshold
-                if claude and overrides
-                else None,
+                default_threshold=self._settings.threshold if overrides else None,
             )
             entry = Text()
             entry.append(f"\n  {acc.number:>2}  ", style=palette.foreground)

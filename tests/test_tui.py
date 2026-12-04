@@ -2761,6 +2761,36 @@ class TestAutoScreen:
             plain = app.screen.query_one("#candidates", Static).render().plain
             assert plain.index("user2@example.com") < plain.index("user3@example.com")
 
+    async def test_codex_candidates_follow_the_codex_weekly_gate(self, tmp_path, fake_engine):
+        import json as _json
+
+        from textual.widgets import Static
+
+        (tmp_path / "settings.json").write_text(_json.dumps({
+            "schemaVersion": 1, "autoswitch": {"threshold": 90, "codexThreshold": 80},
+        }))
+
+        def codex_entry(pct5: float, weekly: float) -> UsageEntry:
+            return UsageEntry(
+                last_good={"five_hour": {"pct": pct5}, "weekly": {"pct": weekly}},
+                fetched_at=time.time() - 5, age_s=5.0,
+            )
+
+        claude = FakeSwitcher([make_account(1, active=True)], tmp_path)
+        codex = FakeSwitcher([
+            make_account(7, active=True, entry=codex_entry(95, 50)),
+            make_account(8, entry=codex_entry(10, 75)),  # 5 points under its 80% gate
+            make_account(9, entry=codex_entry(80, 10)),  # 10 points under the 90% gate
+        ], tmp_path)
+        app = make_app(claude, codex)
+        async with app.run_test(size=(100, 40)) as pilot:
+            await settle(pilot)
+            await menu_select(pilot, "auto")
+            await menu_select(pilot, "auto:codex")
+            await settle(pilot)
+            plain = app.screen.query_one("#candidates", Static).render().plain
+            assert plain.index("user9@example.com") < plain.index("user8@example.com")
+
     async def test_candidates_demote_and_mark_disabled_accounts(
         self, tmp_path, fake_engine
     ):

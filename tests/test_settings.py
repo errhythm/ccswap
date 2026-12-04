@@ -1110,6 +1110,11 @@ class TestRefreshAheadMinutes:
 
 
 class TestWeeklyCaps:
+    def test_a_leading_zero_names_the_same_slot(self):
+        from ccswap.settings import weekly_cap_map
+
+        assert weekly_cap_map("03=60, 5=80") == {"3": 60.0, "5": 80.0}
+
     def test_slot_pairs_are_saved_and_loaded(self, tmp_path: Path):
         from ccswap.settings import load_settings, set_setting
 

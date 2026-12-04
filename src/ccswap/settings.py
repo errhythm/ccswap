@@ -737,7 +737,8 @@ def _format_pct(pct: float) -> str:
 
 def weekly_cap_map(value: str | None) -> dict[str, float]:
     """``autoswitch.weeklyCaps`` as slot -> cap pct (non-slot names dropped)."""
-    return {name: pct for name, pct in parse_model_thresholds(value) if name.isdigit()}
+    # "03" names slot 3: slots are stored and looked up without leading zeros.
+    return {str(int(name)): pct for name, pct in parse_model_thresholds(value) if name.isdigit()}
 
 
 def parse_model_thresholds(value: str | None) -> tuple[tuple[str, float], ...]:
