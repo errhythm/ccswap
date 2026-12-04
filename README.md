@@ -74,7 +74,7 @@ Optional [five-hour window warming](docs/auto-switching.md#optional-five-hour-wi
 
 **Dashboard.** Run `ccswap` for the dashboard above, or `ccswap watch` for a live usage monitor. [Dashboard and menu bar](https://github.com/errhythm/ccswap/blob/main/docs/dashboard.md)
 
-**Menu bar (macOS).** `ccswap menubar` puts every provider's usage one click away: switch or add accounts, pick a switch strategy, turn auto-switch on and change settings from the popover. `ccswap menubar --install-service` starts it at login. It needs the extra: `uv tool install --force "ccswap[menubar]"`. Prefer a plain text menu? Set `menubar.style` to `classic`.
+**Menu bar (macOS).** `ccswap menubar` puts every provider's usage one click away: switch or add accounts, pick a switch strategy, turn auto-switch on and change settings from the popover. Turn on **Launch at login** in Settings to start the menu bar automatically when you sign in. It needs the extra: `uv tool install --force "ccswap[menubar]"`. Prefer a plain text menu? Set `menubar.style` to `classic`.
 
 <p align="center">
   <img src="https://raw.githubusercontent.com/errhythm/ccswap/main/assets/menubar-popover.png" width="360" alt="ccswap menu bar popover: Claude Code, Codex and Antigravity cards, each with a usage ring and a Switch button per account">

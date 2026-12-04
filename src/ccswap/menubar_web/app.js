@@ -438,8 +438,8 @@
     return h("div", { class: "set" + (stacked ? " col" : "") },
       h("div", { class: "tx" }, h("span", { text }), sub ? h("small", { text: sub }) : null), control);
   }
-  function sw(on, onclick) {
-    return h("button", { class: "sw", role: "switch", "aria-checked": on ? "true" : "false", onclick });
+  function sw(on, onclick, label) {
+    return h("button", { class: "sw", role: "switch", "aria-label": label, "aria-checked": on ? "true" : "false", onclick });
   }
   function seg(options, current, onpick, full) {
     return h("div", { class: "seg" + (full ? " full" : "") }, options.map(([v, text, id]) =>
@@ -477,10 +477,13 @@
         return setRow("Switch at", null, h("div", { class: "row" }, rng, out));
       })()));
     const ci = s.claudeIntegrations || {};
+    const launchAtLogin = s.launchAtLogin === "on" || s.launchAtLogin === "requiresApproval";
     const names = { statusline: "Claude Code statusline", mod: "Claude Code mod" };
     const iv = REFRESH.includes(s.refreshInterval) ? REFRESH : REFRESH.concat(s.refreshInterval).sort((a, b) => a - b);
     wrap.append(group("General",
       selectRow("Refresh every", iv.map((v) => [v, `${v} s`]), s.refreshInterval, "setInterval"),
+      setRow("Launch at login", s.launchAtLogin === "requiresApproval" ? "Allow ccswap in System Settings › General › Login Items." : null,
+        sw(launchAtLogin, () => post({ action: "setLaunchAtLogin", value: !launchAtLogin }), "Launch at login")),
       setRow("Style", null, seg([["popover", "Popover"], ["classic", "Classic"]], s.style, (v) => post({ action: "setStyle", value: v }))),
       ...Object.keys(ci).map((key) => setRow(names[key] || `Claude ${key}`, null, sw(ci[key], () => post({ action: "toggleIntegration", key }))))));
     const lines = Array.isArray(data.history) ? data.history : [];

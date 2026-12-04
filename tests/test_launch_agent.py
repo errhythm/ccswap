@@ -54,6 +54,7 @@ def _router(responses: dict[str, subprocess.CompletedProcess]):
 def test_build_plist_is_parseable_and_runs_the_menubar_subcommand(tmp_path):
     parsed = plistlib.loads(launch_agent.build_plist(PROGRAM, home=tmp_path))
     assert parsed["Label"] == launch_agent.LABEL
+    assert parsed["AssociatedBundleIdentifiers"] == ["com.ccswap.menubar"]
     assert parsed["ProgramArguments"] == [*PROGRAM, "menubar"]
     assert parsed["RunAtLoad"] is True
 
@@ -251,6 +252,19 @@ def test_resolve_program_falls_back_to_the_interpreter_without_a_script(tmp_path
             assert launch_agent.resolve_program() == [sys.executable, "-m", "ccswap"]
 
 
+def test_menu_bar_without_a_console_script_uses_the_original_install(tmp_path, monkeypatch):
+    from ccswap.update_check import INSTALL_PREFIX_ENV
+
+    python = tmp_path / "bin" / "python"
+    python.parent.mkdir()
+    python.touch()
+    monkeypatch.setenv(INSTALL_PREFIX_ENV, str(tmp_path))
+    monkeypatch.setattr("ccswap.app_bundle.in_bundle", lambda: True)
+    monkeypatch.setattr(launch_agent.sys, "argv", ["__main__.py"])
+    monkeypatch.setattr(launch_agent.shutil, "which", lambda name: None)
+    assert launch_agent.resolve_program() == [str(python), "-m", "ccswap"]
+
+
 def test_resolve_program_ignores_an_argv0_that_is_not_cswap(tmp_path):
     # Running through pytest, argv[0] is the test runner — not a thing launchd
     # should be pointed at.
@@ -264,6 +278,21 @@ def test_resolve_program_ignores_an_argv0_that_is_not_cswap(tmp_path):
 
 
 # --- install ---------------------------------------------------------------
+
+
+def test_menubar_login_switch_respects_an_existing_cli_registration(tmp_path):
+    with patch.object(launch_agent, "_launchctl", return_value=_completed()) as launchctl:
+        with patch.object(launch_agent, "is_loaded", return_value=False):
+            launch_agent.install(home=tmp_path, program=PROGRAM)
+        launchctl.reset_mock()
+        path = launch_agent.plist_path(home=tmp_path)
+        original = path.read_bytes()
+        launch_agent.set_menubar_login(True, tmp_path)
+        assert path.read_bytes() == original
+        launch_agent.set_menubar_login(False, tmp_path)
+        launch_agent.set_menubar_login(False, tmp_path)
+        assert not path.exists()
+        launchctl.assert_not_called()
 
 
 def test_install_writes_the_plist_and_bootstraps_it(tmp_path):

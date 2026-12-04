@@ -415,7 +415,7 @@ def test_payload_keys_and_provider_entries(env):
     assert set(p["title"]) == {"setting", "resolved", "text"}
     assert set(p["settings"]) == {
         "style", "titleProvider", "titlePct", "showAccountName", "titleScoped",
-        "refreshInterval", "threshold", "strategy", "claudeIntegrations",
+        "refreshInterval", "launchAtLogin", "threshold", "strategy", "claudeIntegrations",
     }
     assert p["settings"]["claudeIntegrations"] == {"statusline": False, "mod": False}
     assert [e["id"] for e in p["providers"]] == ["claude", "codex", "agy"]
@@ -504,6 +504,25 @@ def test_set_display_rejects_bogus_and_persists(env):
     assert (loaded.title_provider, loaded.style, loaded.title_pct) == ("auto", "classic", "5h")
     assert (loaded.show_account_name, loaded.title_scoped, loaded.refresh_interval) == (False, True, 300)
     assert (env.root / "settings.json").exists()
+
+
+def test_login_switch_controls_shared_agent_from_both_menus(env, temp_home, monkeypatch):
+    from ccswap import launch_agent, menubar_classic, menubar_popover
+
+    monkeypatch.setattr(launch_agent.sys, "platform", "darwin")
+    monkeypatch.setattr(launch_agent, "_launchctl", lambda *args: pytest.fail(str(args)))
+    ctl = env.ctl
+    assert ctl.payload()["settings"]["launchAtLogin"] == "off"
+    assert not menubar_popover.dispatch(ctl, {"action": "setLaunchAtLogin", "value": "yes"})["ok"]
+    assert menubar_popover.dispatch(ctl, {"action": "setLaunchAtLogin", "value": True})["ok"]
+    assert launch_agent.plist_path(home=temp_home).is_file()
+    assert ctl.payload()["settings"]["launchAtLogin"] == "on"
+    menu = menubar_classic._settings_menu(ctl, ctl.payload())
+    row = next(r for r in menu.children if r.label == "Launch at login")
+    assert row.state is True
+    assert getattr(ctl, row.action)(*row.args)
+    assert not launch_agent.plist_path(home=temp_home).exists()
+    assert ctl.payload()["settings"]["launchAtLogin"] == "off"
 
 
 def test_history_reads_switch_lines(env):

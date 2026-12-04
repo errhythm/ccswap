@@ -56,6 +56,7 @@ classifiers = [
 [project.optional-dependencies]
 menubar = [
     "pyobjc-framework-Cocoa>=12",
+    "pyobjc-framework-ServiceManagement>=12",
     "pyobjc-framework-WebKit>=12",
     "rumps>=0.4.0",  # classic text menu only
 ]

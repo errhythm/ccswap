@@ -104,6 +104,7 @@ def _settings_menu(controller, payload) -> MenuRow:
     s = controller.settings
     pset = payload.get("settings") or {}
     integrations = pset.get("claudeIntegrations") or {}
+    login = pset.get("launchAtLogin", "off")
     items = [
         MenuRow("Title shows", children=tuple(
             MenuRow(label, action="set_display", args=("title_provider", value),
@@ -124,6 +125,9 @@ def _settings_menu(controller, payload) -> MenuRow:
                     args=("refresh_interval", n), state=s.refresh_interval == n)
             for n in menubar.REFRESH_CHOICES
         )),
+        MenuRow("Launch at login", action="set_launch_at_login", args=(login == "off",),
+                state=login != "off", tooltip="Allow ccswap in System Settings › General › Login Items."
+                if login == "requiresApproval" else ""),
     ]
     auto = {e.get("id"): e.get("autoSwitch") for e in payload.get("providers") or []}
     for pid, spec in PROVIDERS.items():

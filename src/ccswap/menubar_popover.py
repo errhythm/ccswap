@@ -22,7 +22,7 @@ BRIDGE_ACTIONS = frozenset({
     "ready", "refresh", "switch", "rotate", "toggleAuto", "restartEngine",
     "toggleDisabled", "remove", "addLogin", "addToken", "setTitleProvider",
     "setTitlePct", "setInterval", "setThreshold", "toggleName", "toggleScoped",
-    "setStyle", "toggleIntegration", "refreshCreds", "openLog", "upgrade", "quit",
+    "setStyle", "setLaunchAtLogin", "toggleIntegration", "refreshCreds", "openLog", "upgrade", "quit",
 })
 
 WEB_DIR = Path(__file__).with_name("menubar_web")
@@ -160,6 +160,10 @@ def dispatch(controller, body, confirm=None) -> dict | None:
                 return bad()
             field = "show_account_name" if action == "toggleName" else "title_scoped"
             reply["ok"] = bool(controller.set_display(field, value))
+        elif action == "setLaunchAtLogin":
+            if not isinstance(value, bool):
+                return bad()
+            reply["ok"] = bool(controller.set_launch_at_login(value))
         elif action == "setStyle":
             if value not in ("popover", "classic"):
                 return bad()
