@@ -187,6 +187,18 @@ def _usage_rows(usage: dict, fetched_at: float | None = None, mode: QuotaDisplay
             rows.append(("$$", f"{pct:>3.0f}%   resets {cell[1]:<12}  ${used:,.2f} / ${limit:,.2f}"))
         else:
             rows.append(("$$", f"{pct:>3.0f}%   ${used:,.2f} / ${limit:,.2f}"))
+        if spend.get("limit_reached"):
+            label, body = rows[-1]
+            rows[-1] = (label, body + "  (!)")
+    elif isinstance(usage.get("spend_off"), dict):
+        off = usage["spend_off"]
+        if off.get("user_disabled"):
+            why = "   (turned off)"
+        elif off.get("reason"):
+            why = f"   ({str(off['reason']).replace('_', ' ')})"
+        else:
+            why = ""
+        rows.append(("$$", f"off{why}"))
     for label, w in (
         ("5h", usage.get("five_hour")),
         ("7d", usage.get("seven_day")),
@@ -226,6 +238,8 @@ def _usage_rows(usage: dict, fetched_at: float | None = None, mode: QuotaDisplay
         # Per-model weekly limits (e.g. Fable). Flag ones at/over the limit so a
         # maxed model — the usual reason to switch — stands out.
         marker = "  (!)" if w["pct"] >= 100 else _pace_marker(w, fetched_at)
+        if "share" in w:
+            marker += f"  max {w['share']:.0f}% of 7d"
         cell = oauth.fresh_reset_strings(w)
         if cell:
             countdown, clock = cell
@@ -238,6 +252,14 @@ def _usage_rows(usage: dict, fetched_at: float | None = None, mode: QuotaDisplay
         cell = oauth.fresh_reset_strings(rejected)
         body = f"rejected   until {cell[1]:<12}  in {cell[0]}" if cell else "rejected"
         rows.append(("probe", body))
+    if binding := oauth.current_binding(usage):
+        rows = [(l, b + "  binding" if l == binding else b) for l, b in rows]
+    for early in oauth.recent_early_resets(usage):
+        try:
+            clock = oauth.format_reset(early["due"])[1]
+        except (KeyError, ValueError, TypeError):
+            continue
+        rows.append(("Early", f"{early['window']} reset early, was due {clock}"))
     return rows
 
 

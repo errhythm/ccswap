@@ -2836,3 +2836,213 @@ class TestBankedResets:
         clock[0] += oauth.RESET_GRANTS_INTERVAL_S - 1
         assert oauth.claude_code_version() == "2.1.336"
         assert len(calls) == 2
+
+
+class TestUsageDetails:
+    """Display-only fields from extra_usage, limits and weekly_scoped_shares."""
+
+    LIMITS = [
+        {"kind": "session", "percent": 0, "resets_at": None, "scope": None, "is_active": False},
+        {"kind": "weekly_all", "percent": 0, "resets_at": None, "scope": None, "is_active": False},
+        {"kind": "weekly_scoped", "percent": 10, "resets_at": None,
+         "scope": {"model": {"id": None, "display_name": "Fable"}}, "is_active": True},
+    ]
+    BASE = {"five_hour": {"utilization": 1.0, "resets_at": None}}
+
+    def _build(self, **extra):
+        return oauth.build_usage_result({**self.BASE, **extra})
+
+    def test_spend_off_with_reason(self):
+        eu = {"is_enabled": False, "disabled_reason": "out_of_credits", "user_disabled": False}
+        assert self._build(extra_usage=eu)["spend_off"] == {"reason": "out_of_credits", "user_disabled": False}
+
+    def test_spend_off_user_disabled_without_reason(self):
+        eu = {"is_enabled": False, "disabled_reason": None, "user_disabled": True}
+        assert self._build(extra_usage=eu)["spend_off"] == {"reason": None, "user_disabled": True}
+
+    def test_spend_off_needs_a_reason_or_user_choice(self):
+        eu = {"is_enabled": False, "disabled_reason": None, "user_disabled": False}
+        assert "spend_off" not in self._build(extra_usage=eu)
+
+    def test_spend_limit_reached(self):
+        eu = {"is_enabled": True, "used_credits": 500, "monthly_limit": 500,
+              "utilization": 100.0, "spend_limit_reached": True}
+        usage = self._build(extra_usage=eu)
+        assert usage["spend"]["limit_reached"] is True
+        assert "spend_off" not in usage
+
+    def test_binding_names(self):
+        assert self._build(limits=self.LIMITS)["binding"] == "Fable"
+        limits = [{**l, "is_active": l["kind"] == "session"} for l in self.LIMITS]
+        assert self._build(limits=limits)["binding"] == "5h"
+        limits = [{**l, "is_active": l["kind"] == "weekly_all"} for l in self.LIMITS]
+        assert self._build(limits=limits)["binding"] == "7d"
+
+    def test_binding_omitted_unless_exactly_one_active(self):
+        none = [{**l, "is_active": False} for l in self.LIMITS]
+        two = [{**l, "is_active": True} for l in self.LIMITS]
+        assert "binding" not in self._build(limits=none)
+        assert "binding" not in self._build(limits=two)
+
+    def test_share_set_on_the_matching_scoped_entry(self):
+        shares = [{"limit_index": 2, "used_percent_of_weekly": 0, "allowance_percent_of_weekly": 50}]
+        assert self._build(limits=self.LIMITS, weekly_scoped_shares=shares)["scoped"][0]["share"] == 50.0
+
+    @pytest.mark.parametrize("item", [
+        {"limit_index": 1, "allowance_percent_of_weekly": 50},
+        {"limit_index": True, "allowance_percent_of_weekly": 50},
+        {"limit_index": 9, "allowance_percent_of_weekly": 50},
+        {"limit_index": 2, "allowance_percent_of_weekly": 150},
+        {"limit_index": 2, "allowance_percent_of_weekly": True},
+        {"limit_index": 2, "allowance_percent_of_weekly": "50"},
+        {"limit_index": 2, "allowance_percent_of_weekly": float("nan")},
+        "junk",
+    ])
+    def test_malformed_shares_are_skipped_silently(self, item):
+        usage = self._build(limits=self.LIMITS, weekly_scoped_shares=[item])
+        assert "share" not in usage["scoped"][0]
+
+    def test_a_huge_share_is_skipped_not_raised(self):
+        data = {
+            "limits": [{"kind": "weekly_scoped", "percent": 1, "is_active": False,
+                        "scope": {"model": {"display_name": "Fable"}}}],
+            "weekly_scoped_shares": [{"limit_index": 0, "allowance_percent_of_weekly": 10**400}],
+        }
+        assert "share" not in oauth.build_usage_result(data)["scoped"][0]
+
+    def test_junk_blocks_never_raise(self):
+        usage = self._build(limits="x", weekly_scoped_shares=5, extra_usage={"is_enabled": False})
+        assert "binding" not in usage and "spend_off" not in usage
+
+
+class TestEarlyResets:
+    NOW = 1_800_000_000.0
+
+    @staticmethod
+    def _iso(epoch):
+        return datetime.fromtimestamp(epoch, tz=timezone.utc).isoformat()
+
+    def _win(self, pct, due_offset=None):
+        w = {"pct": pct}
+        if due_offset is not None:
+            w["resets_at"] = self._iso(self.NOW + due_offset)
+        return w
+
+    def _run(self, old, new, last_extra=None):
+        last = {"five_hour": old, **(last_extra or {})}
+        return oauth._with_early_resets({"five_hour": new}, last, self.NOW, "2")
+
+    def test_flags_a_drop_when_reset_was_far_off_and_moved(self):
+        usage = self._run(self._win(80, 3 * 3600), self._win(5, 5 * 3600 + 3600 * 3))
+        assert usage["early_resets"] == [
+            {"window": "5h", "due": self._iso(self.NOW + 3 * 3600), "seen_at": self.NOW}
+        ]
+
+    def test_missing_new_reset_time_counts(self):
+        assert self._run(self._win(80, 3600), self._win(5))["early_resets"]
+
+    def test_ten_minute_boundary(self):
+        assert "early_resets" not in self._run(self._win(80, 600), self._win(5))
+        assert self._run(self._win(80, 601), self._win(5))["early_resets"]
+
+    def test_one_hour_boundary(self):
+        old = self._win(80, 7200)
+        assert "early_resets" not in self._run(old, self._win(5, 7200 + 3600))
+        assert self._run(old, self._win(5, 7200 + 3601))["early_resets"]
+
+    def test_pct_must_drop(self):
+        assert "early_resets" not in self._run(self._win(5, 7200), self._win(5))
+        assert "early_resets" not in self._run(self._win(None, 7200), self._win(0))
+
+    def test_scoped_entry_is_matched_by_name(self):
+        old = {"scoped": [{"name": "Fable", "pct": 90.0, "resets_at": self._iso(self.NOW + 86400)}]}
+        new = {"scoped": [{"name": "Fable", "pct": 0.0}]}
+        usage = oauth._with_early_resets(new, old, self.NOW, "2")
+        assert usage["early_resets"][0]["window"] == "Fable"
+
+    def test_carry_forward_expires_after_a_day_and_never_duplicates(self):
+        due = self._iso(self.NOW + 3 * 3600)
+        recent = {"window": "7d", "due": "x", "seen_at": self.NOW - 86400}
+        old = {"window": "7d", "due": "y", "seen_at": self.NOW - 86401}
+        usage = self._run(self._win(80, 3 * 3600), self._win(5),
+                          {"early_resets": [recent, old]})
+        assert usage["early_resets"] == [recent, {"window": "5h", "due": due, "seen_at": self.NOW}]
+        # The same (window, due) is not recorded twice.
+        again = self._run(self._win(80, 3 * 3600), self._win(5),
+                          {"early_resets": usage["early_resets"]})
+        assert len(again["early_resets"]) == 2
+
+    def test_no_previous_reading_changes_nothing(self):
+        usage = {"five_hour": {"pct": 1.0}}
+        assert oauth._with_early_resets(usage, None, self.NOW, "2") == usage
+
+    def test_logs_once_without_email(self, caplog):
+        with caplog.at_level(logging.INFO, logger="ccswap"):
+            self._run(self._win(80, 3 * 3600), self._win(5))
+        lines = [r.getMessage() for r in caplog.records if "early" in r.getMessage()]
+        assert len(lines) == 1 and "Account 2" in lines[0]
+
+    def test_seven_day_window_is_checked_too(self):
+        last = {"seven_day": self._win(60, 3 * 86400)}
+        usage = oauth._with_early_resets({"seven_day": self._win(2, 7 * 86400)}, last, self.NOW, "2")
+        assert [e["window"] for e in usage["early_resets"]] == ["7d"]
+
+    @pytest.mark.parametrize("last", [
+        {"scoped": ["x"]},
+        {"scoped": {"Fable": {}}},
+        {"early_resets": 5},
+        {"early_resets": [{"seen_at": True}]},
+        {"five_hour": {"pct": 80, "resets_at": "soon"}},
+    ])
+    def test_a_malformed_stored_reading_never_raises(self, last):
+        usage = {"five_hour": self._win(5), "scoped": [{"name": "Fable", "pct": 1.0}]}
+        assert oauth._with_early_resets(usage, last, self.NOW, "2") == usage
+
+    def test_the_same_due_time_with_other_microseconds_is_one_flag(self):
+        due = self.NOW + 3 * 3600
+        first = self._run(self._win(80, 3 * 3600), self._win(5))
+        # Another replica reports the old window again, then the reset again.
+        old = {"pct": 80, "resets_at": self._iso(due + 0.2)}
+        again = self._run(old, self._win(5), {"early_resets": first["early_resets"]})
+        assert len(again["early_resets"]) == 1
+
+    def test_a_fetch_flags_an_early_reset(self, tmp_path):
+        creds = json.dumps({"claudeAiOauth": {
+            "accessToken": "tok", "refreshToken": "r", "expiresAt": 4_000_000_000_000}})
+        body = {"seven_day": {"utilization": 3.0, "resets_at": self._iso(self.NOW + 7 * 86400)}}
+
+        def urlopen(req, timeout):
+            resp = MagicMock()
+            resp.read.return_value = json.dumps(body).encode()
+            resp.__enter__ = lambda s: s
+            resp.__exit__ = MagicMock(return_value=False)
+            return resp
+
+        last = {"seven_day": self._win(70, 2 * 86400)}
+        with patch("ccswap.oauth.urllib.request.urlopen", side_effect=urlopen), \
+                patch("ccswap.oauth.time.time", return_value=self.NOW):
+            outcome = oauth.try_fetch_usage_for_account(
+                "1", "a@b.c", creds, is_active=False, last_usage=last,
+                reset_asks_path=tmp_path / "asks.json",
+            )
+        assert outcome.usage["early_resets"] == [
+            {"window": "7d", "due": last["seven_day"]["resets_at"], "seen_at": self.NOW}]
+
+    def test_readers_drop_flags_older_than_a_day(self):
+        fresh = {"window": "5h", "due": "d", "seen_at": self.NOW - 60}
+        usage = {"early_resets": [
+            fresh,
+            {"window": "7d", "due": "d", "seen_at": self.NOW - 86401},
+            {"window": "7d", "due": "d", "seen_at": self.NOW + 3600},  # clock ahead
+        ]}
+        assert oauth.recent_early_resets(usage, self.NOW) == [fresh]
+
+    @pytest.mark.parametrize("bad", [
+        {"window": [], "due": "d"}, {"due": "d"}, {"window": "5h"}, {"window": "", "due": "d"},
+    ])
+    def test_a_recent_flag_with_a_bad_window_or_due_is_dropped(self, bad):
+        last = {"five_hour": self._win(5), "early_resets": [{**bad, "seen_at": self.NOW - 60}]}
+        usage = {"five_hour": self._win(5)}
+        assert oauth._with_early_resets(usage, last, self.NOW, "2") == usage
+        from ccswap.json_output import usage_to_json
+        assert "earlyResets" not in usage_to_json({**usage, "early_resets": last["early_resets"]})

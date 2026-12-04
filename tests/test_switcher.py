@@ -39,6 +39,7 @@ from ccswap.switcher import (
     SECURITY_SERVICE,
     SETUP_TOKEN_SCOPES,
     _format_usage_lines,
+    _usage_rows,
     _usage_entry_lines,
 )
 
@@ -15698,3 +15699,39 @@ class TestStandbyAccount:
         s = self._three(temp_home)
         record = s._get_sequence_data()["accounts"]["3"]
         assert ClaudeAccountSwitcher._carried_settings(record) == {"standby": True}
+
+
+class TestUsageDetailRows:
+    def _rows(self, **usage):
+        return dict(_usage_rows({"five_hour": {"pct": 5.0}, **usage}))
+
+    def test_spend_off_rows(self):
+        off = lambda **k: self._rows(spend_off=k)["$$"]
+        assert off(reason="out_of_credits", user_disabled=False) == "off   (out of credits)"
+        assert off(reason="out_of_credits", user_disabled=True) == "off   (turned off)"
+        assert off(reason=None, user_disabled=False) == "off"
+
+    def test_limit_reached_marks_the_spend_row(self):
+        spend = {"used": 5.0, "limit": 5.0, "pct": 100.0, "currency": "USD", "limit_reached": True}
+        assert self._rows(spend=spend)["$$"].endswith("  (!)")
+
+    def test_binding_and_share_suffixes(self):
+        rows = self._rows(
+            binding="Fable",
+            scoped=[{"name": "Fable", "pct": 3.0, "share": 50.0}],
+        )
+        assert rows["Fable"].endswith("  max 50% of 7d  binding")
+        assert not rows["5h"].endswith("binding")
+        assert self._rows(binding="5h")["5h"].endswith("  binding")
+
+    def test_early_reset_row(self):
+        due = "2099-01-01T12:00:00+00:00"
+        rows = self._rows(early_resets=[{"window": "5h", "due": due, "seen_at": time.time()}])
+        assert rows["Early"] == f"5h reset early, was due {oauth.format_reset(due)[1]}"
+        # A flag older than a day is gone even when the reading was never refetched.
+        stale = self._rows(early_resets=[{"window": "5h", "due": due, "seen_at": time.time() - 86401}])
+        assert "Early" not in stale
+
+    def test_binding_is_dropped_once_that_window_has_reset(self):
+        rows = self._rows(binding="5h", five_hour={"pct": 5.0, "resets_at": "2000-01-01T00:00:00+00:00"})
+        assert not rows["5h"].endswith("binding")
