@@ -87,6 +87,17 @@ def test_saves_the_new_login_to_the_slot_and_cleans_up(switcher, monkeypatch):
     assert leftovers == []
 
 
+def test_the_file_backend_on_macos_still_reads_the_keychain(switcher):
+    """Claude Code keeps a macOS login in the Keychain whatever ccswap's backend is."""
+    switcher.platform = Platform.MACOS
+    switcher.credential_backend = "file"
+    run, _ = _login_as("old@x.com")
+    with patch("ccswap.session.read_config_dir_credentials", return_value=_creds("kc")) as read:
+        _relogin(switcher, "2", run)
+    assert read.call_args.kwargs == {"strict_keychain": False, "use_keychain": True}
+    assert switcher._read_account_credentials("2", "old@x.com") == _creds("kc")
+
+
 @pytest.mark.parametrize("email, org", [("other@x.com", ORG), ("old@x.com", "org-2")])
 def test_a_different_account_is_refused(switcher, email, org):
     run, _ = _login_as(email, org)

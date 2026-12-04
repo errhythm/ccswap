@@ -4829,9 +4829,11 @@ class ClaudeAccountSwitcher:
                     f"That login is {who}, not account {account_num} "
                     f"({email}). Account {account_num} was not changed."
                 )
+            # Claude Code saves a macOS login to the Keychain even when
+            # ccswap's own backend is the file; the profile is new, so no stale seed.
             creds = read_config_dir_credentials(
-                str(profile), strict_keychain=True,
-                use_keychain=self._store._keychain_platform(),
+                str(profile), strict_keychain=self._store._keychain_platform(),
+                use_keychain=self.platform == Platform.MACOS,
             )
             oauth_data = oauth.extract_oauth_data(creds) if creds else None
             if not oauth_data or not oauth_data.get("refreshToken"):
