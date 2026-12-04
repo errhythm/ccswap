@@ -140,7 +140,10 @@ def resolve_program() -> list[str]:
     if which:
         return [str(Path(os.path.abspath(which)))]
 
-    return [sys.executable, "-m", "ccswap"]
+    # From the menu bar, sys.executable is the copy inside the wrapper .app.
+    from ccswap.update_check import install_python
+
+    return [install_python(), "-m", "ccswap"]
 
 
 def _path_env(program: list[str]) -> str:
@@ -196,6 +199,7 @@ def build_plist(
     return plistlib.dumps(
         {
             "Label": label,
+            **({"AssociatedBundleIdentifiers": [LABEL]} if label == LABEL else {}),
             "ProgramArguments": [*program, *subcommand, *extra_args],
             "RunAtLoad": True,
             # Restart a crash, but respect a deliberate Quit. The menu bar's
@@ -334,6 +338,43 @@ def status(label: str = LABEL, uid: int | None = None, home: Path | None = None)
     }
 
 
+def _write_plist(label: str, home: Path | None, program: list[str],
+                 extra_args: tuple[str, ...] = ()) -> Path:
+    target = plist_path(label, home)
+    target.parent.mkdir(parents=True, exist_ok=True)
+    stdout, _ = log_paths(label, home)
+    stdout.parent.mkdir(parents=True, exist_ok=True)
+    # A forwarded proxy URL may contain credentials. Publish atomically, owner-only.
+    atomic_write_bytes(target, build_plist(program, label, home, extra_args=extra_args))
+    return target
+
+
+def menubar_login_status(home: Path | None = None) -> str:
+    """Whether the menu bar is configured for the next login, even if it was quit."""
+    path = plist_path(LABEL, home)
+    if sys.platform != "darwin" or not path.is_file():
+        return "off"
+    try:
+        from Foundation import NSURL
+        from ServiceManagement import SMAppService, SMAppServiceStatusRequiresApproval
+    except ImportError:  # macOS before Ventura, or a CLI-only install
+        return "on"
+    url = NSURL.fileURLWithPath_(str(path))
+    if SMAppService.statusForLegacyURL_(url) == SMAppServiceStatusRequiresApproval:
+        return "requiresApproval"
+    return "on"
+
+
+def set_menubar_login(enabled: bool, home: Path | None = None) -> None:
+    """Change the next login without starting a second menu bar or stopping this one."""
+    _require_macos()
+    target = plist_path(LABEL, home)
+    if not enabled:
+        target.unlink(missing_ok=True)
+    elif not target.is_file():
+        _write_plist(LABEL, home, resolve_program())
+
+
 def install(
     label: str = LABEL,
     home: Path | None = None,
@@ -349,15 +390,8 @@ def install(
     """
     _require_macos()
     program = program or resolve_program()
-    target_plist = plist_path(label, home)
+    target_plist = _write_plist(label, home, program, extra_args)
     out_log, err_log = log_paths(label, home)
-
-    target_plist.parent.mkdir(parents=True, exist_ok=True)
-    out_log.parent.mkdir(parents=True, exist_ok=True)
-    # Owner-only and atomic, not the umask's 0644 via write_bytes: a forwarded
-    # proxy URL can carry credentials, and a write cut short by Ctrl-C must
-    # not leave a truncated plist for the next login to choke on.
-    atomic_write_bytes(target_plist, build_plist(program, label, home, extra_args=extra_args))
 
     settled = True
     if is_loaded(label, uid):

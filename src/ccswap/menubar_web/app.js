@@ -453,8 +453,8 @@
     return h("div", { class: "set" + (stacked ? " col" : "") },
       h("div", { class: "tx" }, h("span", { text }), sub ? h("small", { text: sub }) : null), control);
   }
-  function sw(on, onclick) {
-    return h("button", { class: "sw", role: "switch", "aria-checked": on ? "true" : "false", onclick });
+  function sw(on, onclick, label) {
+    return h("button", { class: "sw", role: "switch", "aria-label": label, "aria-checked": on ? "true" : "false", onclick });
   }
   function seg(options, current, onpick, full) {
     return h("div", { class: "seg" + (full ? " full" : "") }, options.map(([v, text, id]) =>
@@ -473,6 +473,7 @@
     const s = data.settings;
     const wrap = h("div", {}, h("div", { class: "row phead" }, h("span", { class: "title", text: "Settings" })));
     const ci = s.claudeIntegrations || {};
+    const launchAtLogin = s.launchAtLogin === "on" || s.launchAtLogin === "requiresApproval";
     const names = { statusline: "Claude Code statusline", mod: "Claude Code mod" };
     const iv = REFRESH.includes(s.refreshInterval) ? REFRESH : REFRESH.concat(s.refreshInterval).sort((a, b) => a - b);
     wrap.append(group("General",
@@ -485,6 +486,8 @@
             onclick: () => post({ action: "toggleQuotaLabel", value: word }) });
         }))),
       selectRow("Refresh every", iv.map((v) => [v, `${v} s`]), s.refreshInterval, "setInterval"),
+      setRow("Launch at login", s.launchAtLogin === "requiresApproval" ? "Allow ccswap in System Settings › General › Login Items." : null,
+        sw(launchAtLogin, () => post({ action: "setLaunchAtLogin", value: !launchAtLogin }), "Launch at login")),
       setRow("Style", null, seg([["popover", "Popover"], ["classic", "Classic"]], s.style, (v) => post({ action: "setStyle", value: v }))),
       ...Object.keys(ci).map((key) => setRow(names[key] || `Claude ${key}`, null, sw(ci[key], () => post({ action: "toggleIntegration", key }))))));
     wrap.append(group("Menu bar title",

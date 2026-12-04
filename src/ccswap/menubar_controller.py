@@ -15,7 +15,7 @@ Payload (``build_payload``), pushed to the popover page as JSON::
      "health": {"label": str, "attention": bool},
      "title": {"setting": str, "resolved": str, "text": str},
      "settings": {"style", "titleProvider", "titlePct", "showAccountName",
-                  "titleScoped", "refreshInterval", "threshold", "strategy",
+                  "titleScoped", "refreshInterval", "launchAtLogin", "threshold", "strategy",
                   "claudeIntegrations": {"statusline": bool, "mod": bool}},
      "history": [str, ...],                  # Claude switch log lines
      "providers": [
@@ -45,7 +45,7 @@ from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Callable
 
-from ccswap import oauth, subscription
+from ccswap import launch_agent, oauth, subscription
 from ccswap.exceptions import ClaudeSwitchError, CredentialReadError
 from ccswap.json_output import provider_entry, usage_row_fields
 from ccswap.menubar import (
@@ -911,6 +911,14 @@ class MenuBarController:
         setattr(self.settings, field, value)
         return True
 
+    def set_launch_at_login(self, enabled: bool) -> bool:
+        try:
+            launch_agent.set_menubar_login(enabled)
+        except (ClaudeSwitchError, OSError) as e:
+            self.alert(APP, f"Couldn't change Launch at login: {e}")
+            return False
+        return True
+
     def toggle_claude_integration(self, key: str) -> bool:
         key = CLAUDE_INTEGRATIONS.get(key, key)
         if key not in self._claude_state or self._claude_busy:
@@ -1027,6 +1035,7 @@ def build_payload(controller: MenuBarController) -> dict:
             "showAccountName": settings.show_account_name,
             "titleScoped": settings.title_scoped,
             "refreshInterval": settings.refresh_interval,
+            "launchAtLogin": launch_agent.menubar_login_status(),
             "threshold": controller.threshold(),
             "strategy": controller.strategy(),
             "claudeIntegrations": {

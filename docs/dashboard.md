@@ -20,7 +20,9 @@ Shows every account's 5h / 7d / spend usage and switches with a click (specific 
 
 The icon is owned by a small wrapper bundle, `/Applications/ccswap Menubar.app`, that `ccswap menubar` builds (and refreshes after upgrades) on every start before hopping into it. That gives the process the bundle identifier `com.ccswap.menubar`, which is what menu bar managers (Dimble, Ice, Bartender, SaneBar) key on to list, hide and order an icon; a bare Python process has none and is invisible to them. It has to be `/Applications`: macOS resolves a status item's owner from the app's location, and for an app anywhere else the item's identity is nil, so the first time a manager hides anything the icon goes down with it. If `/Applications` is not writable the bundle lands in the data directory and you get a one-line warning. Set `CCSWAP_NO_BUNDLE=1` to run in the plain interpreter instead.
 
-**Keep it running without a terminal.** `ccswap menubar` runs in the foreground, so the status item dies with the terminal that started it and does not come back after a reboot. `--install-service` hands it to launchd instead — starts at login, restarts on crash, no `.app` bundle:
+**Launch at login.** In the menu bar, open **Settings → General** and turn on **Launch at login**. In the classic menu, the switch is directly under **Settings**. At your next sign-in, macOS starts the menu bar without opening Terminal. Turn the switch off to skip future logins. You can keep using the menu bar for the rest of the session either way.
+
+The CLI manages the same login agent and can also start or stop it immediately.
 
 ```bash
 ccswap menubar --install-service     # start now, and at every login

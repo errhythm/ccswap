@@ -242,6 +242,22 @@ test("sparse payload still lists the provider error", () => {
   assert.match($("#view").textContent, /usage fetch failed/);
 });
 
+test("Launch at login posts the desired state and shows when macOS requires approval", () => {
+  const p = payload();
+  boot(p);
+  click($("#f-settings"));
+  const toggle = () => $('[role="switch"][aria-label="Launch at login"]');
+  assert.equal(toggle().getAttribute("aria-checked"), "false");
+  click(toggle());
+  assert.deepEqual(lastPost(), { action: "setLaunchAtLogin", value: true });
+  p.settings.launchAtLogin = "requiresApproval";
+  w.ccswap.render(p);
+  assert.match(toggle().closest(".set").textContent, /System Settings/);
+  assert.equal(toggle().getAttribute("aria-checked"), "true");
+  click(toggle());
+  assert.deepEqual(lastPost(), { action: "setLaunchAtLogin", value: false });
+});
+
 test("settings gear is sel while Settings is open; second click returns to All", () => {
   boot();
   const gear = $("#f-settings");

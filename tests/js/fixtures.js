@@ -19,7 +19,7 @@ function payload() {
     health: { label: "", attention: false },
     title: { setting: "auto", resolved: "claude", text: "12%" },
     settings: { style: "popover", titleProvider: "auto", titlePct: "both", showAccountName: false,
-      titleScoped: false, refreshInterval: 60, threshold: 90, strategy: "consume-first",
+      titleScoped: false, refreshInterval: 60, launchAtLogin: "off", threshold: 90, strategy: "consume-first",
       claudeIntegrations: { statusline: true, mod: false } },
     history: ["2026-01-01 a@example.com -> b@example.com"],
     providers: [
