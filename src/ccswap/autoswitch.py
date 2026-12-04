@@ -40,6 +40,7 @@ import enum
 import json
 import logging
 import math
+import os
 import random
 import threading
 import time
@@ -50,7 +51,7 @@ from pathlib import Path
 from typing import ClassVar
 
 from ccswap import oauth, poll_policy
-from ccswap.exceptions import ClaudeSwitchError
+from ccswap.exceptions import ClaudeSwitchError, LockError
 from ccswap.json_output import SCHEMA_VERSION, USAGE_TOKEN_EXPIRED
 from ccswap.locking import FileLock
 from ccswap.notify import EventNotifier
@@ -834,6 +835,43 @@ def _reading_verified(entry: UsageEntry | None, now: float) -> bool:
         and entry.consecutive_failures == 0
         and entry.fresh(now)
     )
+
+
+_ENGINE_LABELS = {"claude": "Claude", "codex": "Codex", "agy": "Antigravity"}
+# How long a restarted engine waits for the one it replaces to finish a tick.
+ENGINE_RESTART_WAIT_S = 120.0
+
+
+def hold_engine_lock(root: Path, provider: str, dry_run: bool) -> FileLock | None:
+    """The one-live-engine-per-provider lock, held for a ``run_loop``.
+
+    The menu bar, the dashboard's Auto screen and ``ccswap auto`` can each
+    host an engine; two live ones on a provider switch over each other. A
+    dry run never switches, so it neither takes nor waits for the lock.
+    Raises :class:`LockError` naming the holder's process when it is taken.
+    """
+    if dry_run:
+        return None
+    lock = FileLock(root / f".autoswitch-{provider}.lock")
+    owner = root / f".autoswitch-{provider}.pid"
+    if not lock.acquire(timeout=0):
+        try:
+            holder = int(owner.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            holder = None
+        # This process holding it means a restart: the engine it just stopped
+        # releases the lock once its current tick returns.
+        if holder != os.getpid() or not lock.acquire(timeout=ENGINE_RESTART_WAIT_S):
+            raise LockError(
+                f"Another {_ENGINE_LABELS.get(provider, provider)} auto-switch is "
+                f"already running{f' (process {holder})' if holder else ''}. "
+                "Stop it before starting this one."
+            )
+    try:
+        owner.write_text(str(os.getpid()), encoding="utf-8")
+    except OSError:
+        pass  # only names the holder in the refusal
+    return lock
 
 
 class AutoSwitchEngine:
@@ -3464,6 +3502,23 @@ class AutoSwitchEngine:
 
     def run_loop(self) -> int:
         """Tick forever (until :meth:`stop`); a failing tick never kills it."""
+        self.claim()
+        try:
+            return self._run_loop()
+        finally:
+            if self._engine_lock is not None:
+                self._engine_lock.release()
+                self._engine_lock = None
+
+    _engine_lock: FileLock | None = None
+
+    def claim(self) -> None:
+        """Take the provider's engine lock now (:func:`hold_engine_lock`), so a
+        host can refuse before announcing a start; ``run_loop`` keeps it."""
+        if self._engine_lock is None:
+            self._engine_lock = hold_engine_lock(self.switcher.backup_dir, "claude", self.dry_run)
+
+    def _run_loop(self) -> int:
         # Once per loop, not per tick: a settings key nothing reads would
         # otherwise leave the loop running on a default with no trace of why.
         log_unrecognized_keys(self.switcher.backup_dir)

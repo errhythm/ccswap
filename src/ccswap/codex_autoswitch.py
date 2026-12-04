@@ -28,6 +28,7 @@ from ccswap.autoswitch import (
     TickOutcome,
     WarmupEvent,
     binding_pct,
+    hold_engine_lock,
 )
 from ccswap.codex import CodexAccountSwitcher, _codex_restart_hint
 from ccswap.locking import FileLock
@@ -430,14 +431,27 @@ class CodexAutoSwitchEngine:
         """TUI gate or strategy edit."""
         self.settings = settings
 
+    _engine_lock: FileLock | None = None
+
+    def claim(self) -> None:
+        """See :meth:`AutoSwitchEngine.claim`."""
+        if self._engine_lock is None:
+            self._engine_lock = hold_engine_lock(self._settings_root(), self.PROVIDER, self.dry_run)
+
     def run_loop(self) -> int:
-        # Never clear _stop: a stop() before the thread gets here must stick
-        # (engines are single-use, as in AutoSwitchEngine).
-        while True:
-            # Clear before the tick, not after the wait, as AutoSwitchEngine
-            # does: a wake() racing the wait's timeout is never lost.
-            self._wake.clear()
-            if self._stop.is_set():
-                return 0
-            self.tick()
-            self._wake.wait(self.settings.interval_seconds)
+        self.claim()
+        try:
+            # Never clear _stop: a stop() before the thread gets here must stick
+            # (engines are single-use, as in AutoSwitchEngine).
+            while True:
+                # Clear before the tick, not after the wait, as AutoSwitchEngine
+                # does: a wake() racing the wait's timeout is never lost.
+                self._wake.clear()
+                if self._stop.is_set():
+                    return 0
+                self.tick()
+                self._wake.wait(self.settings.interval_seconds)
+        finally:
+            if self._engine_lock is not None:
+                self._engine_lock.release()
+                self._engine_lock = None

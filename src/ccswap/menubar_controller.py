@@ -46,7 +46,7 @@ from pathlib import Path
 from typing import Callable
 
 from ccswap import launch_agent, oauth, subscription
-from ccswap.exceptions import ClaudeSwitchError, CredentialReadError
+from ccswap.exceptions import ClaudeSwitchError, CredentialReadError, LockError
 from ccswap.json_output import provider_entry, usage_row_fields
 from ccswap.menubar import (
     EMPTY_SNAPSHOT,
@@ -550,6 +550,8 @@ class MenuBarController:
         error = None
         try:
             engine.run_loop()
+        except LockError as e:  # another engine runs this provider
+            error = str(e)
         except Exception as e:
             error = f"{type(e).__name__}: {e}"
             self._logger.debug("%s auto-switch engine crashed", pid, exc_info=True)
@@ -611,7 +613,7 @@ class MenuBarController:
                     self.notify(
                         APP,
                         f"{own}auto-switch stopped" if own else "Auto-switch stopped",
-                        f"{state.engine_failure}. Open the menu to restart it.",
+                        f"{state.engine_failure.rstrip('.')}. Open the menu to restart it.",
                     )
                     self.refresh(pid)  # display fetching resumes on its own
             else:

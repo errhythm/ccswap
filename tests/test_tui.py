@@ -2398,6 +2398,28 @@ class TestAutoScreen:
 
             assert len(app.screen.query_one("#event-log", RichLog).lines) > 0
 
+    async def test_an_engine_refused_by_another_shows_stopped(
+        self, tmp_path, fake_engine, monkeypatch
+    ):
+        from ccswap.exceptions import LockError
+
+        def refuse(self):
+            raise LockError("Another Claude auto-switch is already running (process 7).")
+
+        monkeypatch.setattr(fake_engine, "run_loop", refuse)
+        app = make_app(FakeSwitcher([make_account(1, active=True)], tmp_path))
+        async with app.run_test(size=(100, 40)) as pilot:
+            await self._open(pilot)
+            await settle(pilot)
+            assert app.screen._engine is None
+            assert "STOPPED" in str(app.screen.query_one("#mode-badge").render())
+            # `l` watches again in dry run (and the engine is refused again here).
+            before = len(fake_engine.instances)
+            await pilot.press("l")
+            await settle(pilot)
+            assert len(fake_engine.instances) == before + 1
+            assert fake_engine.instances[-1].dry_run is True
+
     async def test_auto_view_store_only_is_scoped(self, tmp_path, fake_engine):
         claude = FakeSwitcher(
             [make_account(1, active=True), make_account(2)], tmp_path
