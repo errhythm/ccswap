@@ -238,6 +238,10 @@ class AgyAccountSwitcher:
             emails.add(account["email"])
         return data
 
+    @property
+    def _stale_fallback_path(self) -> Path:
+        return self.backup_dir / "stale-fallback.json"
+
     def _credential_path(self, number: str) -> Path:
         return self.backup_dir / f"account-{number}.json"
 
@@ -320,10 +324,25 @@ class AgyAccountSwitcher:
             credential = Credential.parse(document)
         if fallback.exists():
             file_credential = Credential.parse(_json_file(fallback))
-            if credential is None or file_credential.document != credential.document:
+            if (
+                credential is None
+                or file_credential.email != credential.email
+                or file_credential.document["token"]["refresh_token"]
+                != credential.document["token"]["refresh_token"]
+            ):
                 raise AgyError("Antigravity Keychain and fallback file conflict")
-            # A stale duplicate would become active if the Keychain later failed.
-            raise AgyError("Antigravity has both Keychain and fallback credentials; backend is ambiguous")
+            # Same login as the Keychain: agy leaves this behind after one failed
+            # Keychain save and never removes it. Left in place it would become
+            # active after a switch if the Keychain ever failed, so keep a private
+            # copy and remove it.
+            self._write(self._stale_fallback_path, file_credential.document)
+            # agy shares no lock with ccswap; never delete a login it wrote since.
+            if fallback.exists() and _json_file(fallback) != file_credential.document:
+                raise AgyError("Antigravity Keychain and fallback file conflict")
+            try:
+                fallback.unlink(missing_ok=True)
+            except OSError:
+                raise AgyError("Cannot move aside the stale Antigravity fallback file") from None
         return NativeLogin("keychain", credential)
 
     @staticmethod
@@ -415,10 +434,16 @@ class AgyAccountSwitcher:
             number = self._resolve(identifier, data)
             if not assume_yes and input(f"Remove saved Antigravity account {number}? [y/N] ").lower() != "y":
                 return
-            del data["accounts"][number]
+            email = data["accounts"].pop(number)["email"]
             self._write(self.sequence_file, data)
             for path in (self._credential_path(number), self.backup_dir / f"usage-{number}.json"):
                 path.unlink(missing_ok=True)
+            stale = self._stale_fallback_path
+            try:  # the set-aside fallback may hold this account's login too
+                if stale.exists() and Credential.parse(_json_file(stale)).email == email:
+                    stale.unlink()
+            except (AgyError, OSError):
+                pass
         print(f"Removed saved Antigravity account {number}")
 
     def set_account_standby(self, identifier: str, standby: bool) -> tuple[str, str]:

@@ -33,6 +33,8 @@ Banked resets show a countdown and the earliest expiry in this machine's local t
 
 Codex must use its documented file credential store. If your `~/.codex/config.toml` says `cli_auth_credentials_store = "keyring"`, change it to `"file"`, run `codex login`, then add the account. This deliberate restriction avoids writing a guessed OS-keyring entry.
 
+Usage checks, banked-reset calls and warm-up requests carry the saved account's login, so ccswap sends them only over HTTPS to `chatgpt.com` or `chat.openai.com`. A `chatgpt_base_url` in `config.toml` that points anywhere else turns those calls into an error instead. If a server answers with a redirect, the login headers are not sent on to the new address.
+
 ## Usage snapshots on disk
 
 After a Codex quota fetch, ccswap saves a sanitized snapshot to `<backup>/codex/usage-N.json`, where `N` is the saved account number. This follows Antigravity's per-slot `usage-N.json` convention and keeps the file beside Codex's `sequence.json`. A dashboard that only reads files can read these snapshots without opening credentials or calling an API. See [storage locations](how-it-works.md#where-ccswap-stores-data) for `<backup>` on each platform.

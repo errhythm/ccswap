@@ -141,8 +141,8 @@ def login_expires_at_iso(credentials: str) -> str | None:
 
     Claude Code stores ``refreshTokenExpiresAt`` (epoch milliseconds) next to the
     access token's ``expiresAt``. The two age differently: the access token is
-    renewed from the refresh token on its own, while the refresh token is only
-    ever replaced by a fresh ``/login``. Once it lapses the slot reports
+    renewed from the refresh token on its own, while the login expiry moves only
+    when a ``/login`` or a refresh response sets a new one. Once it lapses the slot reports
     ``relogin_required`` and nothing short of logging in again fixes it, so this
     is the date worth showing *before* that happens. Logins issued before Claude
     Code recorded the field carry nothing, which means "unknown", never "now".
@@ -321,6 +321,14 @@ def try_refresh_oauth_credentials(
         oauth["expiresAt"] = now_ms + resp_data["expires_in"] * 1000
         if resp_data.get("refresh_token"):
             oauth["refreshToken"] = resp_data["refresh_token"]
+        # Same rule as Claude Code: a numeric lifetime replaces the stored
+        # login expiry, anything else keeps the old one.
+        lifetime = resp_data.get("refresh_token_expires_in")
+        if (
+            isinstance(lifetime, (int, float)) and not isinstance(lifetime, bool)
+            and math.isfinite(lifetime) and lifetime > 0
+        ):
+            oauth["refreshTokenExpiresAt"] = now_ms + int(lifetime * 1000)
         if resp_data.get("scope"):
             oauth["scopes"] = resp_data["scope"].split()
 

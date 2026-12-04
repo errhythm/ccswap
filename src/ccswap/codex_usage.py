@@ -6,6 +6,7 @@ import http.client
 import json
 import math
 import urllib.error
+import urllib.parse
 import urllib.request
 from datetime import datetime, timezone
 from typing import Any
@@ -99,6 +100,39 @@ def _headers(auth: dict[str, Any]) -> dict[str, str]:
     ):
         headers["X-OpenAI-Fedramp"] = "true"
     return headers
+
+
+_OPENAI_HOSTS = frozenset({"chatgpt.com", "chat.openai.com"})
+
+
+def is_openai_url(url: str) -> bool:
+    """Whether ``url`` is HTTPS on one of OpenAI's own ChatGPT hosts."""
+    parts = urllib.parse.urlsplit(url)
+    try:
+        port = parts.port
+    except ValueError:
+        return False
+    return (parts.scheme == "https" and parts.hostname in _OPENAI_HOSTS
+            and port in (None, 443) and "@" not in parts.netloc)
+
+
+def authorized_request(url: str, auth: dict[str, Any], **kwargs: Any) -> urllib.request.Request:
+    """A request that carries ``auth``'s login, built only for OpenAI's own hosts.
+
+    ccswap sends every saved account's token here, not only the live one, so a
+    ``chatgpt_base_url`` that points anywhere else is refused. The login
+    headers are unredirected because urllib copies ordinary ones to wherever
+    a redirect points.
+    """
+    if not is_openai_url(url):
+        raise CodexUsageError(
+            "ccswap only sends Codex logins to chatgpt.com; remove the custom "
+            "chatgpt_base_url from Codex's config.toml"
+        )
+    request = urllib.request.Request(url, **kwargs)
+    for name, value in _headers(auth).items():
+        request.add_unredirected_header(name, value)
+    return request
 
 
 def _window(window: object) -> dict[str, Any] | None:
@@ -344,8 +378,7 @@ def fetch_codex_usage(
     timeout: float = 10.0,
 ) -> dict[str, Any]:
     """Fetch normalized Codex quota windows and earned-reset availability."""
-    url = usage_url(base_url)
-    request = urllib.request.Request(url, headers=_headers(auth))
+    request = authorized_request(usage_url(base_url), auth)
     try:
         with urllib.request.urlopen(request, timeout=timeout) as response:
             payload = json.loads(response.read().decode("utf-8"))
@@ -372,10 +405,8 @@ def fetch_codex_usage(
     # failure here must not hide otherwise valid quota data.
     reset_credits = usage.get("reset_credits")
     if isinstance(reset_credits, dict) and reset_credits.get("available", 0) > 0:
-        detail_headers = _headers(auth)
-        detail_headers["OpenAI-Beta"] = "codex-1"
-        detail_request = urllib.request.Request(
-            reset_credits_url(base_url), headers=detail_headers
+        detail_request = authorized_request(
+            reset_credits_url(base_url), auth, headers={"OpenAI-Beta": "codex-1"}
         )
         try:
             with urllib.request.urlopen(detail_request, timeout=timeout) as response:
@@ -396,9 +427,9 @@ def list_reset_credits(
     auth: dict[str, Any], *, base_url: str, timeout: float = 10.0
 ) -> list[dict[str, Any]]:
     """Return available cards, ordered by expiry (undated cards last)."""
-    headers = _headers(auth)
-    headers["OpenAI-Beta"] = "codex-1"
-    request = urllib.request.Request(reset_credits_url(base_url), headers=headers)
+    request = authorized_request(
+        reset_credits_url(base_url), auth, headers={"OpenAI-Beta": "codex-1"}
+    )
     try:
         with urllib.request.urlopen(request, timeout=timeout) as response:
             payload = json.loads(response.read().decode("utf-8"))
@@ -424,14 +455,14 @@ def consume_reset_credit(
     credit_id: str | None = None, timeout: float = 10.0,
 ) -> dict[str, Any]:
     """Explicitly redeem one reset card; never retry an uncertain request."""
-    headers = _headers(auth)
-    headers.update({"Content-Type": "application/json", "OpenAI-Beta": "codex-1"})
     body = {"redeem_request_id": redeem_request_id}
     if credit_id is not None:
         body["credit_id"] = credit_id
-    request = urllib.request.Request(
-        reset_credits_url(base_url) + "/consume",
-        data=json.dumps(body).encode("utf-8"), headers=headers, method="POST",
+    request = authorized_request(
+        reset_credits_url(base_url) + "/consume", auth,
+        data=json.dumps(body).encode("utf-8"),
+        headers={"Content-Type": "application/json", "OpenAI-Beta": "codex-1"},
+        method="POST",
     )
     try:
         with urllib.request.urlopen(request, timeout=timeout) as response:

@@ -63,10 +63,16 @@ def _codex_restart_hint() -> str:
     A running Codex holds the previous login in memory and never re-reads
     ``auth.json``, so the swap only takes effect on its next launch.
     """
-    if is_codex_running():
+    running = is_codex_running()
+    if running:
         return (
             "Codex is running — quit and relaunch it (or start a new session) "
             "to use the selected account."
+        )
+    if running is None:
+        return (
+            "Couldn't tell whether Codex is running — restart any open Codex "
+            "session to use the selected account."
         )
     return "The selected account is ready and takes effect the next time you start Codex."
 

@@ -74,6 +74,29 @@ class TestIsCodexRunning:
             timeout=5,
         )
 
+    @pytest.mark.parametrize("returncode,stdout,expected", [
+        (0, "4242\n", True), (1, "", False), (2, "", None), (3, "", None),
+    ])
+    def test_pgrep_errors_are_unknown_not_stopped(self, returncode, stdout, expected):
+        with patch("ccswap.process_detection.sys.platform", "darwin"), \
+             patch("ccswap.process_detection.subprocess.run", return_value=CompletedProcess(
+                 args=[], returncode=returncode, stdout=stdout,
+             )):
+            assert is_codex_running() is expected
+
+    @pytest.mark.parametrize("platform", ["darwin", "win32"])
+    def test_scan_that_cannot_run_is_unknown(self, platform):
+        with patch("ccswap.process_detection.sys.platform", platform), \
+             patch("ccswap.process_detection.subprocess.run", side_effect=OSError("no pgrep")):
+            assert is_codex_running() is None
+
+    def test_failed_tasklist_is_unknown(self):
+        with patch("ccswap.process_detection.sys.platform", "win32"), \
+             patch("ccswap.process_detection.subprocess.run", return_value=CompletedProcess(
+                 args=[], returncode=1, stdout=b"",
+             )):
+            assert is_codex_running() is None
+
 
 # --- is_pid_alive ---
 

@@ -119,12 +119,15 @@ def _token_usable(auth: dict, now: float) -> bool:
 
 def _send(auth: dict, base_url: str) -> int | None:
     """POST one warm-up request; the HTTP status, or None if none arrived."""
-    headers = codex_usage._headers(auth)
-    headers.update({"Content-Type": "application/json", "Accept": "text/event-stream"})
-    request = urllib.request.Request(
-        responses_url(base_url), data=json.dumps(build_payload()).encode("utf-8"),
-        headers=headers, method="POST",
-    )
+    try:
+        request = codex_usage.authorized_request(
+            responses_url(base_url), auth, data=json.dumps(build_payload()).encode("utf-8"),
+            method="POST",
+        )
+    except codex_usage.CodexUsageError:
+        return None  # not an OpenAI host: nothing is sent
+    request.add_unredirected_header("Accept", "text/event-stream")
+    request.add_unredirected_header("Content-type", "application/json")
     # The socket timeout bounds each wait; the deadline bounds a stream that
     # keeps sending. read1 returns per chunk, so the deadline is checked
     # between chunks (read(n) would block until n bytes arrive).
@@ -194,6 +197,8 @@ class CodexWarmupEngine:
             if (identity["email"] != account.email.strip().casefold()
                     or identity["workspaceId"] != account.org_uuid):
                 return False
+            if not codex_usage.is_openai_url(responses_url(effective["base_url"])):
+                return False  # a custom chatgpt_base_url; usage polling reports it
             key = _identity_key(identity)
             now = self.clock()
             claims = _read_claims(path)

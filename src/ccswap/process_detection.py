@@ -373,13 +373,13 @@ def get_running_instances(
     return list_sessions(resolved), list_ide_instances(resolved)
 
 
-def is_codex_running() -> bool:
-    """Best-effort check for a live Codex CLI process.
+def is_codex_running() -> bool | None:
+    """Whether a Codex CLI process is live, or ``None`` when that is unknown.
 
     Codex writes no PID or lock file we can trust for liveness, so this scans
-    the OS process table by executable name. It is only used to phrase the
-    post-switch reminder ("Codex is running, restart it" vs "ready on next
-    launch"); any failure returns ``False`` so detection never blocks a switch.
+    the OS process table by executable name. It only phrases the post-switch
+    reminder, so it never blocks a switch; ``None`` keeps a failed scan from
+    reading as "Codex is not running".
     """
     try:
         if sys.platform == "win32":
@@ -389,19 +389,24 @@ def is_codex_running() -> bool:
                 capture_output=True,
                 timeout=5,
             )
+            if completed.returncode != 0:
+                return None
             return b"codex.exe" in completed.stdout.lower()
         # pgrep -x matches the executable name exactly, so it won't fire on
         # ccswap itself or on unrelated paths that merely contain "codex".
+        # Exit 1 is "no match"; anything else is an error.
         completed = subprocess.run(
             ["pgrep", "-x", "codex"],
             capture_output=True,
             text=True,
             timeout=5,
         )
-        return completed.returncode == 0 and bool(completed.stdout.strip())
+        if completed.returncode == 0:
+            return bool(completed.stdout.strip())
+        return False if completed.returncode == 1 else None
     except (OSError, subprocess.SubprocessError) as exc:
         logger.debug("Codex process detection failed: %s", exc)
-        return False
+        return None
 
 
 def _codex_boot_id(proc_root: Path) -> str:

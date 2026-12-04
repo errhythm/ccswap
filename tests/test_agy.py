@@ -224,6 +224,37 @@ def test_list_shows_cached_accounts_when_native_backend_conflicts(provider, monk
         provider.switch_to("1")
 
 
+def test_leftover_fallback_of_the_same_login_is_moved_aside(provider):
+    """agy writes the fallback file after one failed Keychain save and never removes it."""
+    two_accounts(provider)
+    fallback = Path.home() / agy._RELATIVE_AUTH
+    leftover = auth("two@example.com", token={
+        "access_token": "older-access", "refresh_token": "synthetic-refresh",
+        "expiry": "1999-01-01T00:00:00Z"})
+    provider._write(fallback, leftover)
+
+    provider.switch_to("1")
+
+    assert read_native()["id_token_email"] == "one@example.com"
+    assert not fallback.exists()
+    kept = provider.backup_dir / "stale-fallback.json"
+    assert json.loads(kept.read_text()) == leftover
+
+    provider.remove_account("2", assume_yes=True)  # its login goes with it
+    assert not kept.exists()
+
+
+def test_fallback_with_another_refresh_token_still_blocks(provider):
+    two_accounts(provider)
+    fallback = Path.home() / agy._RELATIVE_AUTH
+    provider._write(fallback, auth("two@example.com", token={
+        "access_token": "a", "refresh_token": "other-refresh"}))
+    with pytest.raises(agy.AgyError, match="conflict"):
+        provider.switch_to("1")
+    assert fallback.exists()
+    assert read_native()["id_token_email"] == "two@example.com"
+
+
 def test_combined_list_json_keeps_the_conflict_warning(provider):
     from ccswap.json_output import provider_entry
 
