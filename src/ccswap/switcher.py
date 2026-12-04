@@ -6752,7 +6752,9 @@ class ClaudeAccountSwitcher:
         # of autoswitch.windows: excluding a window here would make polling
         # itself blind to it, not just the switch decision, and users can
         # still see the ignored window's usage in `ccswap list`.
-        threshold, models, _account_windows, gate_overrides, caps = self._load_poll_inputs()
+        threshold, models, account_windows, gate_overrides, caps = self._load_poll_inputs()
+        if "7d" not in account_windows:
+            caps = {}  # autoswitch.windows 5h: the weekly cap doesn't count, so it can't steer cadence
         plans: dict[str, tuple[float | None, float | None]] = {}
         for num, rec in records.items():
             if rec.sentinel is not None or rec.error is not None:

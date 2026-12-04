@@ -9194,6 +9194,18 @@ class TestCreditFallback:
         }) is TickOutcome.SWITCHED
         assert h.active_number() == 2
 
+    def test_an_unreadable_reading_keeps_the_park(self, h):
+        self._park(h)
+        h.tick_with_usage({
+            "1": self._usage(100), "2": self._usage(100), "3": USAGE_TOKEN_EXPIRED,
+        })
+        assert h.state()["creditFallbackParked"] == "3"
+        # Readable again: the park still holds against a peer at 85%.
+        assert h.tick_with_usage({
+            "1": self._usage(100), "2": self._usage(85), "3": self._usage(100, 50),
+        }) is TickOutcome.NO_ACTION
+        assert h.active_number() == 3
+
     def test_reached_by_normal_rotation_it_is_an_ordinary_account(self, h):
         assert h.tick_with_usage({
             "1": self._usage(100), "2": self._usage(100), "3": self._usage(50, 40),

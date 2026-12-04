@@ -51,7 +51,6 @@ from pathlib import Path
 from typing import ClassVar
 
 from ccswap import oauth, poll_policy
-from ccswap.poll_policy import weekly_capped
 from ccswap.exceptions import ClaudeSwitchError, LockError
 from ccswap.json_output import SCHEMA_VERSION, USAGE_TOKEN_EXPIRED
 from ccswap.locking import FileLock
@@ -61,6 +60,7 @@ from ccswap.poll_policy import (
     ESCALATION_MARGIN_PCT,
     RESET_SLACK_S,
     binding_pct,
+    weekly_capped,
 )
 from ccswap.settings import (
     AutoSwitchSettings,
@@ -618,6 +618,12 @@ def _window_pcts(
 _limiting_reset_ts = poll_policy.limiting_reset_ts
 _earliest_future_reset_ts = poll_policy.earliest_future_reset_ts
 _parse_reset_ts = poll_policy.parse_reset_ts
+
+
+def _credits_confirmed_out(value: dict | str | None) -> bool:
+    """A reading shows extra usage off or at its monthly limit. An unreadable
+    one (an expired token, a failed fetch) shows nothing either way."""
+    return isinstance(value, dict) and not _spend_has_room(value)
 
 
 def _spend_has_room(value: dict | str | None) -> bool:
@@ -1513,7 +1519,7 @@ class AutoSwitchEngine:
         if parked_on is not None and (
             parked_on != current
             or self._clears_gates(usage.get(current), headroom.get(current), settings.threshold)
-            or not _spend_has_room(usage.get(current))
+            or _credits_confirmed_out(usage.get(current))
         ):
             # Left by hand, back under its gates on free quota, or out of
             # credits: the park is over, and a later credit top-up must not revive it.
