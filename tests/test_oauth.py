@@ -3036,3 +3036,13 @@ class TestEarlyResets:
             {"window": "7d", "due": "d", "seen_at": self.NOW + 3600},  # clock ahead
         ]}
         assert oauth.recent_early_resets(usage, self.NOW) == [fresh]
+
+    @pytest.mark.parametrize("bad", [
+        {"window": [], "due": "d"}, {"due": "d"}, {"window": "5h"}, {"window": "", "due": "d"},
+    ])
+    def test_a_recent_flag_with_a_bad_window_or_due_is_dropped(self, bad):
+        last = {"five_hour": self._win(5), "early_resets": [{**bad, "seen_at": self.NOW - 60}]}
+        usage = {"five_hour": self._win(5)}
+        assert oauth._with_early_resets(usage, last, self.NOW, "2") == usage
+        from ccswap.json_output import usage_to_json
+        assert "earlyResets" not in usage_to_json({**usage, "early_resets": last["early_resets"]})

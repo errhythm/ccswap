@@ -252,11 +252,7 @@ def _usage_rows(usage: dict, fetched_at: float | None = None, mode: QuotaDisplay
         cell = oauth.fresh_reset_strings(rejected)
         body = f"rejected   until {cell[1]:<12}  in {cell[0]}" if cell else "rejected"
         rows.append(("probe", body))
-    binding = usage.get("binding")
-    bound = {"5h": usage.get("five_hour"), "7d": usage.get("seven_day")}.get(binding) or next(
-        (w for w in usage.get("scoped") or [] if w.get("name") == binding), None)
-    # A window that has since reset no longer binds; its row shows the reset.
-    if isinstance(bound, dict) and not oauth.window_reset_passed(bound):
+    if binding := oauth.current_binding(usage):
         rows = [(l, b + "  binding" if l == binding else b) for l, b in rows]
     for early in oauth.recent_early_resets(usage):
         try:

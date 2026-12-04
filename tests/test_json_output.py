@@ -1122,3 +1122,11 @@ class TestUsageDetailsJson:
         spend = {"pct": 1, "used": 1, "limit": 5, "currency": "USD", "limitReached": "yes"}
         with pytest.raises(ValueError, match="limitReached"):
             usage_from_json({"spend": spend})
+
+    def test_binding_is_not_exported_once_that_window_has_reset(self):
+        from ccswap.json_output import usage_to_json
+
+        passed = {"five_hour": {"pct": 5.0, "resets_at": "2000-01-01T00:00:00+00:00"}, "binding": "5h"}
+        assert "binding" not in usage_to_json(passed)
+        live = {"five_hour": {"pct": 5.0, "resets_at": "2099-01-01T00:00:00+00:00"}, "binding": "5h"}
+        assert usage_to_json(live)["binding"] == "5h"

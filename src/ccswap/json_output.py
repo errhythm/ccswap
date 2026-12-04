@@ -191,8 +191,8 @@ def usage_to_json(usage: dict, fetched_at: float | None = None) -> dict:
     if isinstance(usage.get("spend_off"), dict):
         off = usage["spend_off"]
         out["spendOff"] = {"reason": off.get("reason"), "userDisabled": bool(off.get("user_disabled"))}
-    if usage.get("binding"):
-        out["binding"] = usage["binding"]
+    if binding := oauth.current_binding(usage):
+        out["binding"] = binding
     if early := oauth.recent_early_resets(usage):
         out["earlyResets"] = [
             {"window": e["window"], "due": e["due"], "seenAt": e["seen_at"]}

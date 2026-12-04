@@ -1877,9 +1877,24 @@ def recent_early_resets(usage: dict, now: float | None = None) -> list[dict]:
     flags = usage.get("early_resets")
     return [
         e for e in (flags if isinstance(flags, list) else ())
-        if isinstance(e, dict) and isinstance(e.get("seen_at"), (int, float))
+        if isinstance(e, dict) and isinstance(e.get("window"), str) and e["window"]
+        and isinstance(e.get("due"), str)
+        and isinstance(e.get("seen_at"), (int, float))
         and not isinstance(e["seen_at"], bool) and 0 <= now - e["seen_at"] <= EARLY_RESET_KEEP_S
     ]
+
+
+def current_binding(usage: dict) -> str | None:
+    """``usage``'s binding limit, or None once that window's reset has passed
+    (a cached reading served after the reset no longer says what binds)."""
+    binding = usage.get("binding")
+    if not isinstance(binding, str):
+        return None
+    scoped = usage.get("scoped")
+    window = {"5h": usage.get("five_hour"), "7d": usage.get("seven_day")}.get(binding) or next(
+        (w for w in (scoped if isinstance(scoped, list) else ())
+         if isinstance(w, dict) and w.get("name") == binding), None)
+    return binding if isinstance(window, dict) and not window_reset_passed(window) else None
 
 
 def _early_key(window: object, due: object) -> tuple:
