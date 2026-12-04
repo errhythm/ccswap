@@ -39,7 +39,7 @@ def test_menubar_skips_the_check_when_updates_are_off(checked):
 
 def test_successful_upgrade_restarts_into_the_new_version(checked, monkeypatch):
     restarts = []
-    monkeypatch.setattr(update_check, "upgrade_quietly", lambda current: ("9.0.0", "Updated ccswap to 9.0.0."))
+    monkeypatch.setattr(update_check, "upgrade_quietly", lambda current, *, classic: ("9.0.0", "Updated ccswap to 9.0.0."))
     monkeypatch.setattr(mc.MenuBarController, "_restart_after_update", lambda self, v: restarts.append(v))
     checked.ctl.tick()
     reply = menubar_popover.dispatch(checked.ctl, {"action": "upgrade"})
@@ -84,7 +84,7 @@ def test_a_restart_request_waits_for_a_popover_switch(env, execs):  # noqa: F811
 def test_a_restart_request_waits_for_the_classic_menus_install(env, execs, monkeypatch):  # noqa: F811
     gate = threading.Event()
     monkeypatch.setattr(update_check, "upgrade_quietly",
-                        lambda current: (gate.wait(5), execs.append("installed"), (None, "x"))[-1])
+                        lambda current, *, classic: (gate.wait(5), execs.append("installed"), (None, "x"))[-1])
     assert env.ctl.start_upgrade()
     env.ctl.request_restart()
     threading.Timer(0.2, gate.set).start()
@@ -100,7 +100,7 @@ def test_quiesce_ignores_restart_requests_before_the_execv(env, execs):  # noqa:
 
 
 def test_failed_upgrade_alerts_and_keeps_the_banner(checked, monkeypatch):
-    monkeypatch.setattr(update_check, "upgrade_quietly", lambda current: (None, "uv tool upgrade ccswap failed: boom"))
+    monkeypatch.setattr(update_check, "upgrade_quietly", lambda current, *, classic: (None, "uv tool upgrade ccswap failed: boom"))
     checked.ctl.tick()
     assert menubar_popover.dispatch(checked.ctl, {"action": "upgrade"})["ok"] is False
     assert checked.alerts[-1][1].endswith("boom")
@@ -116,6 +116,54 @@ def test_upgrade_quietly_reports_what_landed(monkeypatch, on_disk, version):
     got, message = update_check.upgrade_quietly("1.0.0")
     assert got == version
     assert ("still at" in message) is (version is None)
+
+
+@pytest.mark.parametrize("receipt, command", [
+    ({"requirements": [{"name": "ccswap"}]},
+     ["uv", "tool", "install", "--upgrade", "ccswap[menubar]"]),
+    ({"requirements": [{"name": "ccswap", "specifier": "<2"}], "python": "3.13"},
+     ["uv", "tool", "install", "--upgrade", "--python", "3.13", "ccswap[menubar]<2"]),
+    ({"requirements": [{"name": "ccswap", "extras": ["menubar"]}]},
+     ["uv", "tool", "upgrade", "ccswap"]),
+    ({"requirements": [{"name": "ccswap"}], "options": {"exclude-newer-span": "P14D"}},
+     ["uv", "tool", "upgrade", "ccswap"]),
+    ({"requirements": [{"name": "ccswap"}, {"name": "rumps"}]},
+     ["uv", "tool", "upgrade", "ccswap"]),
+])
+def test_menu_upgrade_preserves_uv_requirements(monkeypatch, receipt, command):
+    monkeypatch.setattr(update_check, "_read_receipt", lambda: receipt)
+    assert update_check._uv_menubar_upgrade_command() == command
+
+
+@pytest.mark.parametrize("after", ["1.3.0", "1.4.0"])
+def test_missing_gui_in_upgraded_install_keeps_the_menu_open(checked, monkeypatch, after):
+    monkeypatch.setattr(update_check, "_detect_install_method", lambda: "uv")
+    monkeypatch.setattr(sys, "platform", "darwin")
+    monkeypatch.setattr(update_check, "install_python", lambda: "/tool/bin/python")
+    monkeypatch.setattr(update_check, "_installed_version_on_disk", lambda: after)
+    monkeypatch.setattr("ccswap.__version__", "1.3.0")
+    monkeypatch.setattr(checked.ctl, "_restart_after_update", lambda *a: pytest.fail("restarted"))
+
+    def run(cmd, **kwargs):
+        if cmd[0] == "/tool/bin/python":
+            raise subprocess.CalledProcessError(1, cmd, stderr="No module named 'AppKit'")
+        return subprocess.CompletedProcess(cmd, 0, "", "")
+
+    monkeypatch.setattr(subprocess, "run", run)
+    checked.ctl.tick()
+    assert not menubar_popover.dispatch(checked.ctl, {"action": "upgrade"})["ok"]
+    assert after in checked.alerts[-1][1] and "ccswap[menubar]" in checked.alerts[-1][1]
+    assert checked.ctl.update and not checked.notes
+
+
+def test_update_relaunch_preserves_explicit_classic_mode(env, monkeypatch):  # noqa: F811
+    execs = []
+    monkeypatch.setattr(sys, "argv", ["ccswap", "menubar", "--classic"])
+    monkeypatch.setattr(update_check, "install_python", lambda: "/tool/bin/python")
+    monkeypatch.setattr(env.ctl, "quiesce", lambda: True)
+    monkeypatch.setattr(mc.os, "execv", lambda *args: execs.append(args))
+    env.ctl._restart_after_update("1.4.0")
+    assert execs == [("/tool/bin/python", ["/tool/bin/python", "-m", "ccswap", "menubar", "--classic"])]
 
 
 @pytest.mark.parametrize("answer, upgraded", [("y", True), ("", False)])
