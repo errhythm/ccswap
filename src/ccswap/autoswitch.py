@@ -1523,9 +1523,18 @@ class AutoSwitchEngine:
             or self._clears_gates(usage.get(current), headroom.get(current), settings.threshold)
         ):
             # Left by hand, or back under its gates on free quota: the park is over.
-            parked_on = None
+            stale, parked_on = parked_on, None
+            left = stale != current
             if not self.dry_run:
-                state = self._mutate_state(lambda s: s.pop("creditFallbackParked", None))
+                def end_park(s: dict) -> None:
+                    if s.get("creditFallbackParked") != stale:
+                        return
+                    # Another engine (a cron --once) may have parked on it again since we read.
+                    if left and self.switcher.current_account_number() == stale:
+                        return
+                    s.pop("creditFallbackParked")
+
+                state = self._mutate_state(end_park)
 
         home_num = self._account_slot(settings.home_account, "autoswitch.homeAccount")
         if (

@@ -9200,6 +9200,23 @@ class TestCreditFallback:
         })
         assert "creditFallbackParked" not in h.state()
 
+    def test_a_park_written_by_another_engine_mid_tick_survives(self, h):
+        self._park(h)
+        h.switcher.switch_to("2", json_output=True)
+        original = h.engine._mutate_state
+
+        def reparked_first(mutator):
+            # A cron --once parks on 3 again after this tick read the active account.
+            h.switcher.switch_to("3", json_output=True)
+            h.engine._mutate_state = original
+            return original(mutator)
+
+        h.engine._mutate_state = reparked_first
+        h.tick_with_usage({
+            "1": self._usage(100), "2": self._usage(50), "3": self._usage(100, 40),
+        })
+        assert h.state()["creditFallbackParked"] == "3"
+
     def test_a_weekly_cap_does_not_make_the_fallback_spent(self, h):
         h.settings = replace(h.settings, weekly_caps="3=50")
         h.engine = h._make_engine()
