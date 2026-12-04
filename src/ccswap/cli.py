@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import argparse
 import contextlib
+import contextvars
 import json
 import logging
 import math
@@ -1528,8 +1529,10 @@ Defaults live in settings.json in the backup root; flags override them.
         if agy_engine is not None:
             # Its own thread: an Antigravity usage read can hold the
             # Antigravity lock for up to a minute and must not delay Claude.
+            # Carry this invocation's quota direction into its output.
             agy_thread = threading.Thread(
-                target=agy_engine.run_loop, name="ccswap-agy-auto", daemon=True
+                target=contextvars.copy_context().run, args=(agy_engine.run_loop,),
+                name="ccswap-agy-auto", daemon=True,
             )
             agy_thread.start()
         try:

@@ -1549,6 +1549,40 @@ class TestAutoCommand:
         _, agy_engines = self._run_with_agy(["--once", "--no-antigravity"], temp_home)
         assert agy_engines == []
 
+    @pytest.mark.parametrize(("flag", "saved", "expected", "label"), [
+        ("--remaining", "used", "12%", "left"),
+        ("--used", "remaining", "88%", "used"),
+    ])
+    def test_antigravity_loop_honors_quota_flag_and_live_labels(
+        self, temp_home, monkeypatch, capsys, flag, saved, expected, label
+    ):
+        from ccswap.autoswitch import PollEvent
+        from ccswap.paths import get_backup_root
+
+        root = get_backup_root()
+        set_setting(root, "ui.quotaDisplay", saved)
+        set_setting(root, "ui.quotaLabels", "none")
+
+        class AgyEngine(self.FakeEngine):
+            def run_loop(self):
+                event = PollEvent({"number": 1, "email": "agy@example.com"}, {"1": 12}, 90)
+                self.on_event(event)
+                set_setting(root, "ui.quotaLabels", "both")
+                self.on_event(event)
+                return 0
+
+        monkeypatch.setattr("ccswap.autoswitch.AutoSwitchEngine", self.FakeEngine)
+        monkeypatch.setattr("ccswap.agy_autoswitch.AgyAutoSwitchEngine", AgyEngine)
+        monkeypatch.setattr(os, "geteuid", lambda: 1000, raising=False)
+        monkeypatch.setattr(sys, "argv", ["ccswap", flag, "auto", "--antigravity"])
+        with pytest.raises(SystemExit) as exited:
+            cli.main()
+        assert exited.value.code == 0
+        lines = [line for line in capsys.readouterr().out.splitlines() if "Antigravity:" in line]
+        assert len(lines) == 2
+        assert f"(agy@example.com): {expected} (switch at" in lines[0]
+        assert f"(agy@example.com): {expected} {label} (switch at" in lines[1]
+
     def test_json_lines_stay_whole_with_both_engines_emitting(
         self, temp_home, monkeypatch
     ):
