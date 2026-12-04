@@ -8,7 +8,7 @@ from types import SimpleNamespace
 
 import pytest
 
-from ccswap import json_output, menubar, menubar_controller as mc
+from ccswap import json_output, menubar, menubar_controller as mc, menubar_popover, settings
 from ccswap.exceptions import ClaudeSwitchError
 from ccswap.menubar import EngineStoppedEvent, MenuBarSettings
 from ccswap.models import AccountSnapshot, AccountsSnapshot
@@ -120,7 +120,7 @@ class Ev:
     message: str = "msg"
     dry_run: bool = False
 
-    def human(self):
+    def human(self, mode=None):
         return self.text
 
 
@@ -371,9 +371,9 @@ def test_threshold_restarts_running_engines(env):
     ctl._spawn = lambda fn, *a: None
     ctl.set_auto("claude", True)
     old = ctl.states["claude"].engine
-    assert ctl.set_threshold(95) is True
+    assert ctl.set_threshold(99.9) is True
     assert old.stopped and ctl.states["claude"].engine is not old
-    assert ctl.threshold() == 95
+    assert ctl.threshold() == 99.9
 
 
 # ---- watchers -----------------------------------------------------------------------
@@ -414,7 +414,7 @@ def test_payload_keys_and_provider_entries(env):
     assert set(p["health"]) == {"label", "attention"}
     assert set(p["title"]) == {"setting", "resolved", "text"}
     assert set(p["settings"]) == {
-        "style", "titleProvider", "titlePct", "showAccountName", "titleScoped",
+        "style", "titleProvider", "titlePct", "quotaDisplay", "quotaLabels", "showAccountName", "titleScoped",
         "refreshInterval", "threshold", "strategy", "claudeIntegrations",
     }
     assert p["settings"]["claudeIntegrations"] == {"statusline": False, "mod": False}
@@ -478,6 +478,29 @@ def test_title_provider_follows_setting_including_auto(env):
     assert ctl.payload()["title"]["resolved"] == "codex"
     ctl.settings.title_provider = "claude"
     assert ctl.title_label() == "Claude Code"
+
+
+def test_quota_display_applies_to_the_title_and_saves_the_default(env):
+    ctl = refreshed(env)
+    ctl.states["claude"].adapted.update(
+        active_email="a@example.com",
+        active_usage={"five_hour": {"pct": 95}, "seven_day": {"pct": 101}},
+    )
+    assert menubar_popover.dispatch(ctl, {"action": "setQuotaDisplay", "value": "remaining"})["ok"]
+    assert "5% left · 0% left" in ctl.title()
+    assert ctl.payload()["settings"]["quotaDisplay"] == "remaining"
+    assert settings.load_ui_settings(ctl.backup_root).quota_display == "remaining"
+    assert menubar_popover.dispatch(ctl, {"action": "toggleQuotaLabel", "value": "used"})["ok"]
+    assert "5% left · 0% left" in ctl.title() and "used" not in ctl.title()
+    assert menubar_popover.dispatch(ctl, {"action": "toggleQuotaLabel", "value": "left"})["ok"]
+    assert "5% · 0%" in ctl.title() and "left" not in ctl.title()
+    assert ctl.set_quota_display("used")
+    assert "95% used · 101% used" in ctl.title()
+    settings.set_setting(ctl.backup_root, "ui.quotaLabels", "none")
+    assert ctl.tick()
+    assert "95% · 101%" in ctl.title()
+    prefs = ctl.payload()["settings"]
+    assert prefs["quotaDisplay"] == "used" and prefs["quotaLabels"] == "none"
 
 
 def test_set_display_rejects_bogus_and_persists(env):

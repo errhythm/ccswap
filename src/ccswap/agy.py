@@ -17,6 +17,7 @@ from collections.abc import Callable
 from pathlib import Path
 
 from ccswap import macos_keychain, paths, spawn, usage_history
+from ccswap.settings import load_ui_settings
 from ccswap.exceptions import ClaudeSwitchError
 from ccswap.fsutil import atomic_write_text
 from ccswap.json_output import SCHEMA_VERSION, usage_row_fields
@@ -501,12 +502,13 @@ class AgyAccountSwitcher:
         if not payload["accounts"]:
             print("No managed Antigravity accounts")
         else:
+            mode = load_ui_settings(self.backup_dir.parent).effective_quota_display
             for account in payload["accounts"]:
                 marker = " ● active" if account["active"] else ""
                 marker += " (standby)" if account["standby"] else ""
                 print(f"{account['number']:>2}  {account['email']}  [Antigravity]{marker}")
                 for window in (account["usage"] or account.get("lastGoodUsage") or {}).get("scoped", []):
-                    print(f"    {window['name']}: {window['pct']:.0f}% used")
+                    print(f"    {window['name']}: {mode.label(window['pct'])}")
                 if account["error"]:
                     print(f"    {account['error']}")
         return payload
@@ -906,10 +908,11 @@ class AgyAccountSwitcher:
         elif not snapshot.accounts:
             print("No managed Antigravity accounts")
         else:
+            mode = load_ui_settings(self.backup_dir.parent).effective_quota_display
             for account in snapshot.accounts:
                 print(f"{account.number}  {account.email}")
                 for window in (account.usage.last_good or {}).get("scoped", []):
-                    print(f"  {window['name']}: {window['pct']:.0f}% used; resets {window['resets_at']}")
+                    print(f"  {window['name']}: {mode.label(window['pct'])}; resets {window['resets_at']}")
                 if account.usage.last_error:
                     print(f"  {account.usage.last_error}")
         return payload

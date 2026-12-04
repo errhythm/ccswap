@@ -18,6 +18,9 @@ import {
   label,
   listAccounts,
   ProviderData,
+  QuotaDisplay,
+  quotaDisplay,
+  quotaLabel,
   resolveBinary,
   run,
   switchArgs,
@@ -25,32 +28,45 @@ import {
   windowsOf,
 } from "./ccswap";
 
-function windowTag(window: AccountWindow): List.Item.Accessory {
+function windowTag(window: AccountWindow, mode: QuotaDisplay): List.Item.Accessory {
   const name = window.label;
   // null: the API reported the window without a utilization figure.
   if (window.pct === null) return { tag: `${name} ?`, tooltip: window.countdown && `Resets in ${window.countdown}` };
   const pct = Math.round(window.pct);
   const color = pct >= 90 ? Color.Red : pct >= 70 ? Color.Orange : undefined;
-  return { tag: { value: `${name} ${pct}%`, color }, tooltip: window.countdown && `Resets in ${window.countdown}` };
+  return {
+    tag: { value: `${name} ${quotaLabel(window.pct, mode)}`, color },
+    tooltip: window.countdown && `Resets in ${window.countdown}`,
+  };
 }
 
-function windowAccessories(windows: AccountWindow[]): List.Item.Accessory[] {
+function windowAccessories(windows: AccountWindow[], mode: QuotaDisplay): List.Item.Accessory[] {
   const { shown, rest } = rowWindows(windows);
-  const more = rest.map((w) => `${w.label} ${w.pct === null ? "?" : `${Math.round(w.pct)}%`}`).join("\n");
-  return [...shown.map(windowTag), ...(rest.length ? [{ tag: `+${rest.length}`, tooltip: more }] : [])];
+  const more = rest.map((w) => `${w.label} ${quotaLabel(w.pct, mode)}`).join("\n");
+  return [...shown.map((w) => windowTag(w, mode)), ...(rest.length ? [{ tag: `+${rest.length}`, tooltip: more }] : [])];
 }
 
-function accessories(account: Account): List.Item.Accessory[] {
+function accessories(account: Account, mode: QuotaDisplay): List.Item.Accessory[] {
   return [
     ...(account.disabled ? [{ tag: "Disabled" }] : []),
-    ...windowAccessories(windowsOf(account)),
+    ...windowAccessories(windowsOf(account), mode),
     ...(account.active ? [{ icon: { source: Icon.CheckCircle, tintColor: Color.Green }, tooltip: "Active" }] : []),
   ];
 }
 
+async function listView(bin: string) {
+  const [providers, mode, labels] = await Promise.all([
+    listAccounts(bin),
+    // Versions before ui.quotaDisplay always showed utilization.
+    run(bin, ["config", "get", "ui.quotaDisplay"]).catch(() => "used"),
+    run(bin, ["config", "get", "ui.quotaLabels"]).catch(() => undefined),
+  ]);
+  return { providers, mode: mode.trim(), labels: labels?.trim() };
+}
+
 export default function Command() {
   const bin = resolveBinary(getPreferenceValues<Preferences>().ccswapPath || undefined);
-  const { data, error, isLoading, revalidate } = useCachedPromise(listAccounts, [bin ?? ""], { execute: !!bin });
+  const { data, error, isLoading, revalidate } = useCachedPromise(listView, [bin ?? ""], { execute: !!bin });
 
   async function switchTo(provider: ProviderData, number?: number) {
     const toast = await showToast({ style: Toast.Style.Animated, title: "Switching…" });
@@ -112,7 +128,7 @@ export default function Command() {
 
   return (
     <List isLoading={isLoading} searchBarPlaceholder="Search accounts…">
-      {data && !data.some((p) => p.accounts.length) && (
+      {data && !data.providers.some((p) => p.accounts.length) && (
         <List.EmptyView
           icon={Icon.PersonCircle}
           title="No Accounts Yet"
@@ -125,7 +141,7 @@ export default function Command() {
           }
         />
       )}
-      {(data ?? []).map((provider) => (
+      {(data?.providers ?? []).map((provider) => (
         <List.Section key={provider.id} title={provider.label}>
           {provider.error && (
             <List.Item
@@ -147,7 +163,7 @@ export default function Command() {
               title={label(account)}
               subtitle={account.alias ? account.email : account.organizationName}
               keywords={[account.email, String(account.number)]}
-              accessories={accessories(account)}
+              accessories={accessories(account, quotaDisplay(data?.mode, data?.labels))}
               actions={
                 <ActionPanel>
                   {/* Raycast hides shortcuts on the first two actions, so ⌘B sits third. */}

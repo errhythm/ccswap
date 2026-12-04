@@ -536,7 +536,7 @@ def test_usage_text_output_includes_reset_countdown(switcher, monkeypatch, capsy
     instance.usage_status()
 
     out = capsys.readouterr().out
-    assert "47% used" in out
+    assert "5h: 47% · resets" in out
     assert "resets in" in out
     assert "Credits: 2,500.00 available" in out
     assert "Credit allowance: 4,678.45 remaining · 5,000.00 limit" in out
@@ -964,7 +964,7 @@ def test_redeem_usage_formats_windows_and_expiry(switcher, monkeypatch, capsys):
         "reset_credits": {"available": 2, "expires_at": "expiry-time"},
     })
     assert capsys.readouterr().out.splitlines() == [
-        "  5h: 13% used · resets in 2h (14:00)",
+        "  5h: 13% · resets in 2h (14:00)",
         "  Banked resets: 2 · earliest expires in 2h (14:00)",
     ]
     assert calls == ["reset-time", "expiry-time"]

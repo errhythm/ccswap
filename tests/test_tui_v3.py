@@ -359,7 +359,7 @@ async def test_settings_rows_show_values_hints_and_config_line(tmp_path):
         screen = app.screen
         rows = {r.action_id: r for r in screen.query("SettingRow")}
         assert rows["setting:threshold5h"].value == "80%"
-        await pilot.press(*["down"] * 4)  # Display rows, then Threshold
+        await pilot.press(*["down"] * 6)  # Display rows, then Threshold
         await pilot.press("down")  # 5h gate
         await settle(pilot)
         line = str(rows["setting:threshold5h"].query_one("Static").render())
@@ -373,7 +373,7 @@ async def test_settings_rows_show_values_hints_and_config_line(tmp_path):
         assert str(screen.query_one("#setting-help").render()).endswith(
             "$ ccswap config unset autoswitch.threshold7d   # inherits 90%"
         )
-        await pilot.press(*["up"] * 4)  # Mask account info: an on/off row
+        await pilot.press(*["up"] * 6)  # Mask account info: an on/off row
         await settle(pilot)
         assert "[  off]" in str(rows["setting:mask"].query_one("Static").render())
         await pilot.press("enter")
@@ -796,7 +796,7 @@ async def test_left_moves_to_the_section_pane_and_back(tmp_path):
         await pilot.press("left")
         await settle(pilot)
         assert screen._pane == "sections" and menu.index is None  # one highlight: the section
-        assert _shown_rows(screen) == ["setting:theme", "setting:view", "setting:mask", "setting:star"]
+        assert _shown_rows(screen) == ["setting:theme", "setting:view", "setting:mask", "setting:star", "setting:quota", "setting:quotaLabels"]
         await pilot.press("down")
         await settle(pilot)
         assert _shown_rows(screen)[0] == "setting:threshold"  # the rows follow the section
@@ -871,7 +871,7 @@ async def test_enter_edits_a_row_and_esc_restores_it(tmp_path):
     app = make_app(FakeSwitcher([make_account(1, active=True)], tmp_path))
     async with app.run_test(size=(132, 40)) as pilot:
         screen = await _open_settings(pilot)
-        await pilot.press("down", "down", "down", "down")  # Threshold (unset: 90)
+        await pilot.press(*["down"] * 6)  # Threshold (unset: 90)
         await pilot.press("enter")
         await settle(pilot)
         row = next(r for r in screen.query(SettingRow) if r.action_id == "setting:threshold")
@@ -889,7 +889,7 @@ async def test_enter_edits_a_row_and_esc_restores_it(tmp_path):
         after.pop("schemaVersion")  # set_setting stamps it on any write
         assert after.get("autoswitch", {}) == {} and after["ui"] == json.loads(before)["ui"]
         assert type(app.screen).__name__ == "SettingsScreen"  # Esc cancelled, didn't leave
-        await pilot.press("up", "up", "up", "up", "enter", "right", "enter")  # Theme: dark → light, kept
+        await pilot.press(*["up"] * 6, "enter", "right", "enter")  # Theme: dark → light, kept
         await settle(pilot)
         assert app._theme_name == "light" and screen._editing is None
         assert json.loads((tmp_path / "settings.json").read_text())["ui"]["theme"] == "light"
@@ -897,6 +897,34 @@ async def test_enter_edits_a_row_and_esc_restores_it(tmp_path):
         await settle(pilot)
         assert app._theme_name == "light"
         assert json.loads((tmp_path / "settings.json").read_text())["ui"]["theme"] == "light"
+
+
+@pytest.mark.asyncio
+async def test_quota_choice_and_threshold_use_the_same_units(tmp_path):
+    from tests.test_tui import setting_values
+
+    app = make_app(FakeSwitcher([make_account(1, active=True)], tmp_path))
+    async with app.run_test(size=(132, 40)) as pilot:
+        screen = await _open_settings(pilot)
+        await pilot.press(*["down"] * 4, "enter", "right", "enter")
+        await settle(pilot)
+        assert setting_values(screen)["setting:threshold"] == "10% left"
+        await pilot.press("down", "enter", "right", "right", "enter")  # Left → Both → Neither
+        await settle(pilot)
+        assert setting_values(screen)["setting:quotaLabels"] == "Neither"
+        assert setting_values(screen)["setting:threshold"] == "10%"
+        await pilot.press("down", "enter", "right", "enter")
+        await settle(pilot)
+        saved = json.loads((tmp_path / "settings.json").read_text())
+        assert saved["ui"]["quotaDisplay"] == "remaining" and saved["ui"]["quotaLabels"] == "none"
+        assert saved["autoswitch"]["threshold"] == 85
+        assert setting_values(screen)["setting:threshold"] == "15%"
+        await pilot.press("up", "enter", "left", "enter")  # Both labels enabled
+        await settle(pilot)
+        assert setting_values(screen)["setting:threshold"] == "15% left"
+        await pilot.press("up", "enter", "left", "enter")  # Count up with the same labels
+        await settle(pilot)
+        assert setting_values(screen)["setting:threshold"] == "85% used"
 
 
 @pytest.mark.asyncio
@@ -1079,7 +1107,7 @@ async def test_inherit_labels_show_weekly_threshold(tmp_path):  # 5
         assert values["setting:threshold5h"] == "inherit (90%)"
         assert values["setting:threshold7d"] == "inherit (80%)"
         assert values["setting:fable"] == "inherit (80%)"
-        await pilot.press("down", "down", "down", "down", "down", "down")  # Weekly gate
+        await pilot.press(*["down"] * 8)  # Weekly gate
         await settle(pilot)
         assert str(screen.query_one("#setting-help").render()).endswith(
             "ccswap config unset autoswitch.threshold7d   # inherits 80%"

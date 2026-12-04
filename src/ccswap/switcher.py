@@ -96,6 +96,7 @@ from ccswap.paths import (
 )
 from ccswap.process_detection import get_running_instances
 from ccswap import poll_policy
+from ccswap.quota_display import QuotaDisplay
 from ccswap.settings import (
     UsageSettings,
     effective_model_names,
@@ -167,7 +168,7 @@ def _passed_reset_body(window: dict) -> str:
     return f"   ?   {'reset':<6} {clock}"
 
 
-def _usage_rows(usage: dict, fetched_at: float | None = None) -> list[tuple[str, str]]:
+def _usage_rows(usage: dict, fetched_at: float | None = None, mode: QuotaDisplay = QuotaDisplay()) -> list[tuple[str, str]]:
     """(label, body) rows for one usage measurement, unpadded.
 
     Shared by ``_format_usage_lines`` (pads and joins these alone) and
@@ -197,7 +198,7 @@ def _usage_rows(usage: dict, fetched_at: float | None = None) -> list[tuple[str,
             # Pace only applies to weekly windows, never 5h (issue #125).
             marker = _pace_marker(w, fetched_at) if label != "5h" else ""
             # ``pct`` None (utilization unavailable) renders as ``?``, never 0%.
-            pct = f"{w['pct']:>3.0f}%" if isinstance(w.get("pct"), (int, float)) else "   ?"
+            pct = mode.label(w.get("pct"), width=3)
             cell = oauth.fresh_reset_strings(w)
             if cell:
                 countdown, clock = cell
@@ -227,9 +228,9 @@ def _usage_rows(usage: dict, fetched_at: float | None = None) -> list[tuple[str,
         cell = oauth.fresh_reset_strings(w)
         if cell:
             countdown, clock = cell
-            rows.append((w["name"], f"{w['pct']:>3.0f}%   resets {clock:<12}  in {countdown}{marker}"))
+            rows.append((w["name"], f"{mode.label(w['pct'], width=3)}   resets {clock:<12}  in {countdown}{marker}"))
         else:
-            rows.append((w["name"], f"{w['pct']:>3.0f}%{marker}"))
+            rows.append((w["name"], f"{mode.label(w['pct'], width=3)}{marker}"))
     rejected = usage.get("rejected")
     if isinstance(rejected, dict):
         # A refused header probe (setup-tokens): at its limit until it ends.
@@ -248,6 +249,7 @@ def _format_usage_lines(
     usage: dict,
     fetched_at: float | None = None,
     extra_rows: tuple[tuple[str, str], ...] = (),
+    mode: QuotaDisplay = QuotaDisplay(),
 ) -> list[str]:
     """Padded "label: body" lines for one usage measurement.
 
@@ -255,7 +257,7 @@ def _format_usage_lines(
     join the width computation and the output, appended after the usage
     rows, so a wider label there still lines every column up.
     """
-    rows = [*_usage_rows(usage, fetched_at), *extra_rows]
+    rows = [*_usage_rows(usage, fetched_at, mode), *extra_rows]
     width = max((len(label) for label, _ in rows), default=0) + 1  # label + ':'
     return [_pad_row(label, body, width) for label, body in rows]
 
@@ -344,7 +346,7 @@ SENTINEL_NOTES = {
 }
 
 
-def last_seen_note(entry: UsageEntry) -> str | None:
+def last_seen_note(entry: UsageEntry, mode: QuotaDisplay = QuotaDisplay()) -> str | None:
     """"last seen 53% used · 12m ago" from an entry's last-good measurement.
 
     Public: the TUI renders the same note under sentinel states (see
@@ -356,7 +358,7 @@ def last_seen_note(entry: UsageEntry) -> str | None:
     if headroom is None:
         return None
     return (
-        f"last seen {100 - headroom:.0f}% used · "
+        f"last seen {mode.label(100 - headroom)} · "
         f"{format_age(int(entry.fetched_at * 1000))}"
     )
 
@@ -382,7 +384,7 @@ def _plan_marker(record: dict | None, now: float) -> str:
 
 
 def _usage_entry_lines(
-    entry: UsageEntry, login_expires_at: float | None = None
+    entry: UsageEntry, login_expires_at: float | None = None, mode: QuotaDisplay = QuotaDisplay()
 ) -> list[str]:
     """Styled usage lines (sans indent) for one account's entry.
 
@@ -408,7 +410,7 @@ def _usage_entry_lines(
     login_line = muted(_pad_row(*login_row, len(login_row[0]) + 1)) if login_row else None
     if entry.sentinel is not None:
         out = [dimmed(SENTINEL_NOTES.get(entry.sentinel, entry.sentinel))]
-        last_seen = last_seen_note(entry)
+        last_seen = last_seen_note(entry, mode)
         children = []
         if last_seen is not None and entry.sentinel != USAGE_API_KEY:
             children.append(muted(last_seen))
@@ -421,7 +423,7 @@ def _usage_entry_lines(
         return out
     if entry.last_good is not None:
         extra = (login_row,) if login_row is not None else ()
-        lines = _format_usage_lines(entry.last_good, entry.fetched_at, extra_rows=extra)
+        lines = _format_usage_lines(entry.last_good, entry.fetched_at, extra_rows=extra, mode=mode)
         usage_count = len(lines) - len(extra)
         out = []
         if (
@@ -7139,11 +7141,11 @@ class ClaudeAccountSwitcher:
             return self._build_list_payload(accounts_info, entries, plans)
 
         seq_data = self._get_sequence_data() or {}
-        tag_mode = load_ui_settings(self.backup_dir).org_tag
+        ui = load_ui_settings(self.backup_dir)
         emails = [info[1] for info in accounts_info]
         print(bolded("Accounts:"))
         for i, (num, email, org_name, org_uuid, is_active, creds, alias) in enumerate(accounts_info):
-            tag = self._tag_suffix(tag_mode, emails, email, org_name, org_uuid)
+            tag = self._tag_suffix(ui.org_tag, emails, email, org_name, org_uuid)
             label = f"{accent(alias)} ({email})" if alias else email
             markers = ""
             if is_active:
@@ -7155,7 +7157,7 @@ class ClaudeAccountSwitcher:
             markers += _plan_marker(plans.get(str(num)), self._usage_store.clock())
             print(f"  {num}: {label}{tag}{markers}")
             login_expires_at = oauth.login_expires_at_epoch(creds)
-            for line in _usage_entry_lines(entries[str(num)], login_expires_at):
+            for line in _usage_entry_lines(entries[str(num)], login_expires_at, ui.effective_quota_display):
                 print(f"     {line}")
 
             if show_token_status:
@@ -7325,8 +7327,9 @@ class ClaudeAccountSwitcher:
 
         if account_num:
             emails = [a.get("email", "") for a in data.get("accounts", {}).values()]
+            ui = load_ui_settings(self.backup_dir)
             tag = self._tag_suffix(
-                load_ui_settings(self.backup_dir).org_tag,
+                ui.org_tag,
                 emails, current_email, org_name, current_org_uuid,
             )
             total = len(data.get("accounts", {}))
@@ -7339,7 +7342,7 @@ class ClaudeAccountSwitcher:
             entry, login_expires_at = self._active_account_usage(
                 account_num, current_email, current_org_uuid
             )
-            for line in _usage_entry_lines(entry, login_expires_at):
+            for line in _usage_entry_lines(entry, login_expires_at, ui.effective_quota_display):
                 print(f"  {line}")
         else:
             print(f"{bolded('Status:')} {current_email} {dimmed('(not managed)')}")

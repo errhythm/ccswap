@@ -25,6 +25,7 @@ from ccswap.models import AccountsSnapshot
 from ccswap.tui import overview
 from ccswap.tui.data import PROVIDERS, capabilities
 from ccswap.tui.overview import account_windows, clock_at, short_label
+from ccswap.quota_display import QuotaDisplay
 from ccswap.tui.theme import Palette
 
 if TYPE_CHECKING:
@@ -151,7 +152,7 @@ def when(at: float, now: float) -> str:
     return then.strftime("%b %d")
 
 
-def up_next_text(rows: list[UpNext], palette: Palette, tr: Callable[[str], str] = str) -> Text:
+def up_next_text(rows: list[UpNext], palette: Palette, tr: Callable[[str], str] = str, mode: QuotaDisplay = QuotaDisplay()) -> Text:
     name_w = max((len(short_label(r.provider)) for r in rows), default=0)
     text = Text(no_wrap=True, overflow="ellipsis")
     for i, row in enumerate(rows):
@@ -167,13 +168,13 @@ def up_next_text(rows: list[UpNext], palette: Palette, tr: Callable[[str], str] 
             text.append(f"#{row.active} → #{row.target}", style=palette.foreground)
             if row.gate is not None:
                 text.append(
-                    tr(" at {gate}% of {window}").format(gate=f"{row.gate:g}", window=row.window),
+                    tr(" at {gate} of {window}").format(gate=mode.label(row.gate, number_format="g"), window=row.window),
                     style=palette.muted,
                 )
         else:
             text.append(tr("stays on #{n}").format(n=row.active), style=palette.foreground)
             if row.pct is not None:
-                text.append(f" · {row.pct:.0f}% {row.window}", style=palette.muted)
+                text.append(f" · {mode.label(row.pct)} {row.window}", style=palette.muted)
         if row.eta is not None:
             text.append("\n" + " " * (name_w + 2))
             text.append(
@@ -225,6 +226,7 @@ class Sidebar(Vertical):
         self.query_one("#recent-switches").border_title = tr("Recent switches")
         self.watch(self.app, "snapshots", lambda _s: self.update_panels())
         self.watch(self.app, "theme", lambda _t: self.update_panels())
+        self.watch(self.app, "quota_display", lambda _: self.update_panels(), init=False)
         self.set_interval(30.0, self.update_panels)
 
     def update_panels(self) -> None:
@@ -298,7 +300,7 @@ class Sidebar(Vertical):
             self.update_panels()
         palette = Palette.from_theme(self.app.current_theme)
         tr = self.app.gettext
-        self.query_one("#up-next", Static).update(up_next_text(rows, palette, tr))
+        self.query_one("#up-next", Static).update(up_next_text(rows, palette, tr, self.app.quota_display))
         self.query_one("#recent-switches", Static).update(
             recent_text(recent, palette, overview.clock(), tr, empty=empty)
         )

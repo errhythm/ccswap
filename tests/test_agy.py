@@ -217,7 +217,7 @@ def test_list_shows_cached_accounts_when_native_backend_conflicts(provider, monk
     assert all((a["usage"] or a.get("lastGoodUsage"))["scoped"] for a in payload["accounts"])
     out = capsys.readouterr().out
     if not json_output:
-        assert "switching stays blocked" in out and "one@example.com" in out and "% used" in out
+        assert "switching stays blocked" in out and "one@example.com" in out and ": 25%\n" in out
     assert before == (read_native(), fallback.read_bytes(),
                       {p.name: p.read_bytes() for p in provider.backup_dir.glob("*.json")})
     with pytest.raises(agy.AgyError, match="conflict"):

@@ -5,10 +5,24 @@ import {
   errorMessage,
   parseList,
   partialList,
+  quotaDisplay,
+  quotaLabel,
   rowWindows,
   switchArgs,
   windowsOf,
 } from "../raycast/src/ccswap.ts";
+
+test("quota tags support both, neither, and older CLI settings", () => {
+  for (const labels of ["used", "left", "both", "none"]) {
+    const used = quotaDisplay("used", labels);
+    const left = quotaDisplay("remaining", labels);
+    assert.equal(quotaLabel(88, used), labels === "used" || labels === "both" ? "88% used" : "88%");
+    assert.equal(quotaLabel(88, left), labels === "left" || labels === "both" ? "12% left" : "12%");
+    assert.equal(quotaLabel(null, left), "?");
+  }
+  assert.equal(quotaLabel(95, quotaDisplay("used")), "95%");
+  assert.equal(quotaLabel(95, quotaDisplay("remaining")), "5% left");
+});
 
 // Trimmed from real `ccswap list --json` output, with fake emails.
 const LIST = JSON.stringify({

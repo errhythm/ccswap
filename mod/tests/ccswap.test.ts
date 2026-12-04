@@ -113,6 +113,25 @@ test('ui.mask hides emails in the list and switch output', async ($, on) => {
   expect(best.text).toContain('Switched to Account-1 (o•e@e•••.com)')
 })
 
+test('quota labels affect only the suffix on the reading and switch point', async ($, on) => {
+  let direction = 'remaining', labels = 'left'
+  on('process.run', ($, e) => {
+    const [, verb, , key] = e.argv
+    const values: Record<string, string | number> = { 'ui.quotaDisplay': direction, 'ui.quotaLabels': labels, 'autoswitch.threshold': 90 }
+    const stdout = verb === 'list' ? listJson(2, TWO) : JSON.stringify({ key, value: values[key] ?? null })
+    return { value: { exitCode: 0, stdout, stderr: '', isStdoutTruncated: false, isStderrTruncated: false } }
+  })
+  for (direction of ['remaining', 'used']) {
+    for (labels of ['both', 'left', 'used', 'none']) {
+      const word = direction === 'remaining' ? 'left' : 'used'
+      const suffix = labels === word || labels === 'both' ? ' ' + word : ''
+      const { text } = await slash($, '')
+      expect(text).toContain((direction === 'remaining' ? '78%' : '22%') + suffix + ' (')
+      expect(text).toContain('switch threshold ' + (direction === 'remaining' ? '10%' : '90%') + suffix + ')')
+    }
+  }
+})
+
 test('maskEmail matches the TUI mask', () => {
   expect(maskEmail('alice@acme.com')).toBe('a•••e@a•••.com')
   expect(maskEmail('ab@x')).toBe('a•@•')

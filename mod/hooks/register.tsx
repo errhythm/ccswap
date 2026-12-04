@@ -13,6 +13,7 @@ import type {
   CcswapTab,
   CcswapTone,
   CcswapWindow,
+  QuotaDisplay,
 } from '../types'
 
 type $ = EngineInterface
@@ -148,7 +149,7 @@ async function loadMask($: $): Promise<void> {
   masking = (await readConfig($, 'ui.mask'))?.value === true
 }
 
-function toSnapshot(data: any, gates: CcswapGates): CcswapSnapshot {
+function toSnapshot(data: any, gates: CcswapGates, quotaDisplay: QuotaDisplay): CcswapSnapshot {
   const accounts: CcswapAccount[] = (Array.isArray(data?.accounts) ? data.accounts : []).map((a: any) => ({
     number: Number(a.number),
     email: shown(String(a.email ?? '')),
@@ -159,7 +160,7 @@ function toSnapshot(data: any, gates: CcswapGates): CcswapSnapshot {
     scoped: toScoped(a.usage?.scoped),
   }))
   const active = typeof data?.activeAccountNumber === 'number' ? data.activeAccountNumber : null
-  return { active, threshold: gates.threshold, gates, accounts, error: null }
+  return { active, threshold: gates.threshold, gates, accounts, quotaDisplay: quotaDisplay.direction, quotaLabels: quotaDisplay.labels, error: null }
 }
 
 function parseModels(value: unknown): string[] {
@@ -285,9 +286,11 @@ let applied = 0
 
 async function poll($: $): Promise<CcswapSnapshot> {
   const gen = ++issued
-  const [list, gates] = await Promise.all([
+  const [list, gates, display, labels] = await Promise.all([
     ccswap($, ['list', '--provider', 'claude', '--json']),
     loadGates($),
+    readConfig($, 'ui.quotaDisplay'),
+    readConfig($, 'ui.quotaLabels'),
     loadMask($),
   ])
   const threshold = gates.threshold
@@ -303,7 +306,7 @@ async function poll($: $): Promise<CcswapSnapshot> {
     }
     applied = gen
     snap = list.ok
-      ? toSnapshot(list.data, gates)
+      ? toSnapshot(list.data, gates, quotaPreferences(display?.value, labels?.value))
       : { active: p?.active ?? null, threshold, gates, accounts: [], error: list.error }
     return snap
   })
@@ -313,7 +316,8 @@ async function poll($: $): Promise<CcswapSnapshot> {
 
   if (was && was.active !== null && now.active !== null && was.active !== now.active) {
     const acct = now.accounts.find(a => a.number === now.active)
-    const five = acct?.fiveHour ? ` (5h ${acct.fiveHour.pct}%)` : ''
+    const mode = snapshotMode(now)
+    const five = acct?.fiveHour ? ` (5h ${quotaLabel(acct.fiveHour.pct, mode)})` : ''
     $.ui.toast(`ccswap: now on #${now.active} ${acct?.email ?? ''}${five}`)
   }
   return now
@@ -376,7 +380,9 @@ async function loadSettings($: $): Promise<void> {
   const rows: any[] = ran.ok && Array.isArray(ran.data?.settings) ? ran.data.settings : []
   const value = (key: string) => rows.find(r => r?.key === key)?.value
   const rawThresholds = value('autoswitch.modelThresholds')
+  const mode = quotaPreferences(value('ui.quotaDisplay'), value('ui.quotaLabels'))
   const view: CcswapSettingsView = {
+    quotaDisplay: mode.direction, quotaLabels: mode.labels,
     threshold: Number(value('autoswitch.threshold') ?? 90),
     threshold5h: finiteOrNull(value('autoswitch.threshold5h')),
     threshold7d: finiteOrNull(value('autoswitch.threshold7d')),
@@ -426,7 +432,7 @@ async function setSetting($: $, key: string, value: string | null): Promise<void
   if (!out.ok) $.ui.toast(`ccswap: ${out.error}`)
   else if (out.exitCode !== 0) $.ui.toast(`ccswap: ${(out.stderr.trim() || out.stdout.trim()).split('\n')[0]}`)
   await loadSettings($)
-  if (key.startsWith('autoswitch.')) await poll($).catch(() => undefined)
+  if (key.startsWith('autoswitch.') || key === 'ui.quotaDisplay' || key === 'ui.quotaLabels') await poll($).catch(() => undefined)
 }
 
 async function readTone($: $): Promise<CcswapTone> {
@@ -441,21 +447,46 @@ async function readTone($: $): Promise<CcswapTone> {
   return 'theme'
 }
 
-function cell(w: CcswapWindow | null): string {
-  if (w === null) return '  -'
-  return `${String(w.pct).padStart(3)}%${w.countdown ? ` (${w.countdown})` : ''}`
+function quotaPreferences(direction: unknown, labels: unknown): QuotaDisplay {
+  const legacyLabels = direction === 'both' || direction === 'none' ? direction : 'left'
+  return {
+    direction: direction === 'remaining' ? 'remaining' : 'used',
+    labels: labels === 'used' || labels === 'left' || labels === 'both' || labels === 'none' ? labels : legacyLabels,
+  }
+}
+
+function snapshotMode(snap: CcswapSnapshot): QuotaDisplay {
+  return quotaPreferences(snap.quotaDisplay ?? (snap.showRemaining ? 'remaining' : 'used'), snap.quotaLabels)
+}
+
+function displayPct(used: number, mode: QuotaDisplay): number {
+  return mode.direction === 'remaining' ? Math.max(0, Math.min(100, 100 - used)) : used
+}
+
+function quotaLabel(used: number, mode: QuotaDisplay, width = 0): string {
+  const pct = String(Number(displayPct(used, mode).toFixed(10))).padStart(width)
+  const word = mode.direction === 'remaining' ? 'left' : 'used'
+  return `${pct}%${mode.labels === 'both' || mode.labels === word ? ' ' + word : ''}`
+}
+
+function cell(label: string, w: CcswapWindow | null, mode: QuotaDisplay): string {
+  if (w === null) return `${label}   -`
+  return `${label} ${quotaLabel(w.pct, mode, 3)}${w.countdown ? ` (${w.countdown})` : ''}`
 }
 
 function listText(snap: CcswapSnapshot): string {
   if (snap.error) return snap.error
   if (snap.accounts.length === 0) return 'ccswap manages no Claude accounts yet. Run: ccswap add'
   const width = Math.max(...snap.accounts.map(a => a.email.length))
+  const mode = snapshotMode(snap)
   const rows = snap.accounts.map(a => {
     const mark = a.active ? '●' : '○'
-    const usage = a.status === 'ok' ? `5h ${cell(a.fiveHour)}   7d ${cell(a.sevenDay)}` : a.status
-    return `${mark} #${a.number}  ${a.email.padEnd(width)}  ${usage}`
+    const usage = a.status === 'ok'
+      ? [cell('5h', a.fiveHour, mode), cell('7d', a.sevenDay, mode)].join('   ') : a.status
+    return `${mark} #${a.number}  ${a.email.padEnd(width)}  ${usage}`.trimEnd()
   })
-  return [`accounts (● active, switch threshold ${snap.threshold}%)`, ...rows].join('\n')
+  const threshold = `, switch threshold ${quotaLabel(snap.threshold, mode)}`
+  return [`accounts (● active${threshold})`, ...rows].join('\n')
 }
 
 const BUSY = 'a switch is already running'
@@ -641,6 +672,10 @@ export const register: Register = on => {
       const view = await read($, settingsView)
       if (view === null) return page(<Text color={c.muted}>Reading ccswap settings…</Text>)
       if (view.error) return page(<Text color={c.crit}>{view.error}</Text>)
+      const mode = quotaPreferences(view.quotaDisplay, view.quotaLabels)
+      const gateLabel = (pct: number) => quotaLabel(pct, mode)
+      const modelGates = Object.entries(parseModelThresholds(view.modelThresholds))
+        .map(([model, pct]) => `${model} ${gateLabel(pct)}`).join(', ')
       const row = (key: string, hotkey: string, label: string, value: string, onPress: () => Promise<void>) => (
         <Box key={`setting-row-${key}`} flexDirection="row" columnGap={2}>
           <Button key={`setting-${key}`} label={label} hotkey={hotkey} plain onPress={() => onPress().catch(() => undefined)} />
@@ -648,18 +683,24 @@ export const register: Register = on => {
         </Box>
       )
       return page(
-        row('threshold', 't', 'Auto-switch threshold', `${view.threshold}%`, () =>
+        row('quota', 'u', 'Quota display', mode.direction === 'remaining' ? 'Count down' : 'Count up', () =>
+          setSetting($, 'ui.quotaDisplay', mode.direction === 'remaining' ? 'used' : 'remaining'),
+        ),
+        row('quotaLabels', 'q', 'Quota labels', { used: 'Used', left: 'Left', both: 'Both', none: 'Neither' }[mode.labels], () =>
+          setSetting($, 'ui.quotaLabels', nextOf(['none', 'used', 'left', 'both'], mode.labels)),
+        ),
+        row('threshold', 't', 'Auto-switch threshold', gateLabel(view.threshold), () =>
           setSetting($, 'autoswitch.threshold', String(nextOf(THRESHOLDS, view.threshold) ?? 90)),
         ),
-        row('threshold5h', '5', '5h gate', view.threshold5h === null ? 'inherit' : `${view.threshold5h}%`, () => {
+        row('threshold5h', '5', '5h gate', view.threshold5h === null ? 'inherit' : gateLabel(view.threshold5h), () => {
           const next = nextOf(GATE_PCTS, view.threshold5h)
           return setSetting($, 'autoswitch.threshold5h', next === null ? null : String(next))
         }),
-        row('threshold7d', '7', 'Weekly gate', view.threshold7d === null ? 'inherit' : `${view.threshold7d}%`, () => {
+        row('threshold7d', '7', 'Weekly gate', view.threshold7d === null ? 'inherit' : gateLabel(view.threshold7d), () => {
           const next = nextOf(GATE_PCTS, view.threshold7d)
           return setSetting($, 'autoswitch.threshold7d', next === null ? null : String(next))
         }),
-        row('fable', 'f', 'Fable gate', view.modelThresholds ?? 'inherit', () =>
+        row('fable', 'f', 'Fable gate', modelGates || 'inherit', () =>
           setSetting($, 'autoswitch.modelThresholds', nextFableThresholds(view.modelThresholds)),
         ),
         row('strategy', 'g', 'Auto-switch strategy', view.strategy, () =>
@@ -685,14 +726,15 @@ export const register: Register = on => {
       return page(<Text color={snap?.error ? c.crit : c.muted}>{snap?.error ?? 'Reading ccswap…'}</Text>)
     }
     const bar = (w: CcswapWindow | null, label: string) => {
+      const mode = snapshotMode(snap)
       if (w === null) return <Text color={c.muted}>{label} -   </Text>
-      const filled = Math.max(0, Math.min(10, Math.round(w.pct / 10)))
+      const filled = Math.max(0, Math.min(10, Math.round(displayPct(w.pct, mode) / 10)))
       return (
         <Text>
           <Text color={c.muted}>{label} </Text>
           <Text color={c[severity(w.pct, snap.threshold)]}>{'━'.repeat(filled)}</Text>
           <Text color={c.track}>{'─'.repeat(10 - filled)}</Text>
-          <Text color={c.fg}> {String(w.pct).padStart(3)}%  </Text>
+          <Text color={c.fg}> {quotaLabel(w.pct, mode, 3)}  </Text>
         </Text>
       )
     }
@@ -730,6 +772,8 @@ export const register: Register = on => {
     const busy = await read($, switching)
     const best = bestOther(snap)
     const bestPct = best ? binding(best, snap.gates ?? defaultGates(snap.threshold))?.pct : undefined
+    const mode = snapshotMode(snap)
+    const bestQuota = bestPct === undefined ? '' : quotaLabel(bestPct, mode)
     // Other mods' bands, or the engine's own, still draw beneath ours.
     const below = await next(e)
     return (
@@ -739,11 +783,11 @@ export const register: Register = on => {
             <Text color={c.accent} bold>ccswap</Text>
             <Text color={c.muted}> · </Text>
             <Text color={c[severity(bound.pct, bound.threshold)]}>
-              {bound.label} {bound.pct}%
+              {bound.label} {quotaLabel(bound.pct, mode)}
             </Text>
             <Text color={c.fg}> on #{active.number}</Text>
             <Text color={c.muted}> · </Text>
-            <Text color={best ? c.ok : c.muted}>{best ? `best: #${best.number} (${bestPct}%)` : 'no account with more headroom'}</Text>
+            <Text color={best ? c.ok : c.muted}>{best ? `best: #${best.number}${bestQuota ? ` (${bestQuota})` : ''}` : 'no account with more headroom'}</Text>
             <Text> </Text>
           </Text>
           {busy && <Text color={c.muted}>switching…</Text>}

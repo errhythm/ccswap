@@ -72,7 +72,7 @@ Optional [five-hour window warming](docs/auto-switching.md#optional-five-hour-wi
 
 **Codex.** `ccswap codex list`, `codex switch` and `codex auto` mirror the Claude commands. Codex must use its file credential store. [Codex accounts](https://github.com/errhythm/ccswap/blob/main/docs/codex.md)
 
-**Dashboard.** Run `ccswap` for the dashboard above, or `ccswap watch` for a live usage monitor. [Dashboard and menu bar](https://github.com/errhythm/ccswap/blob/main/docs/dashboard.md)
+**Dashboard.** Run `ccswap` for the dashboard above, or `ccswap watch` for a live usage monitor. In Settings, **Quota display** chooses whether percentages count up or down. **Quota labels** chooses when to append “used” or “left”. To count down with plain percentages, set `ui.quotaDisplay` to `remaining` and `ui.quotaLabels` to `none` with `ccswap config set`. [Dashboard and menu bar](https://github.com/errhythm/ccswap/blob/main/docs/dashboard.md)
 
 **Menu bar (macOS).** `ccswap menubar` puts every provider's usage one click away: switch or add accounts, pick a switch strategy, turn auto-switch on and change settings from the popover. `ccswap menubar --install-service` starts it at login. It needs the extra: `uv tool install --force "ccswap[menubar]"`. Prefer a plain text menu? Set `menubar.style` to `classic`.
 
