@@ -123,6 +123,7 @@ footer span { flex: 1; }
 .seg { display: flex; gap: 2px; padding: 2px; border-radius: 8px; background: var(--track); }
 .seg button { background: none; border: 0; padding: 3px 9px; font-size: 11px; display: flex; align-items: center; gap: 4px; }
 .seg button.sel { background: var(--glass); font-weight: 600; box-shadow: 0 0 0 1px var(--card-line); }
+.quota-labels button.sel { background: var(--text); color: var(--bg); }
 .seg img { width: 11px; height: 11px; }
 .seg.full { width: 100%; } .seg.full button { flex: 1; justify-content: center; }
 .col { display: block; } .col .tx { margin-bottom: 6px; }

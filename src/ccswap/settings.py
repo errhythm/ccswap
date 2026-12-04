@@ -36,6 +36,7 @@ from pathlib import Path
 from ccswap.exceptions import ConfigError
 from ccswap.fsutil import atomic_write_text, publish_target
 from ccswap.locking import FileLock
+from ccswap.quota_display import QuotaDirection, QuotaDisplay, QuotaLabels, quota_display_override
 
 SETTINGS_SCHEMA_VERSION = 1
 SETTINGS_FILENAME = "settings.json"
@@ -128,6 +129,12 @@ class UiSettings:
     mask: bool = False
     star_prompt: bool = True
     org_tag: str = "auto"
+    quota_display: QuotaDirection = QuotaDirection.USED
+    quota_labels: QuotaLabels = QuotaLabels.LEFT
+
+    @property
+    def effective_quota_display(self) -> QuotaDisplay:
+        return QuotaDisplay(quota_display_override.get() or self.quota_display, self.quota_labels)
 
 
 @dataclass(frozen=True)
@@ -425,6 +432,14 @@ SETTING_SPECS: dict[str, SettingSpec] = {
         SettingSpec(
             "ui", "theme", "theme", "choice", choices=("dark", "light", "auto"),
             help="Color theme; auto follows the terminal background",
+        ),
+        SettingSpec(
+            "ui", "quotaDisplay", "quota_display", "choice", choices=tuple(QuotaDirection),
+            help="Show the percentage of quota used or remaining",
+        ),
+        SettingSpec(
+            "ui", "quotaLabels", "quota_labels", "choice", choices=tuple(QuotaLabels),
+            help="Words to show after quota percentages: used, left, both, or none",
         ),
         SettingSpec(
             "ui", "orgTag", "org_tag", "choice", choices=("auto", "on", "off"),
@@ -937,6 +952,14 @@ def _read_raw(path: Path) -> dict:
     return _overlay(_read_file(path), _read_file(path.with_name(LOCAL_SETTINGS_FILENAME)))
 
 
+def _split_quota_preferences(raw: dict) -> dict:
+    # Earlier fork builds stored "both"/"none" in the direction field.
+    ui = raw.get("ui")
+    if isinstance(ui, dict) and ui.get("quotaDisplay") in ("both", "none"):
+        ui.setdefault("quotaLabels", ui.pop("quotaDisplay"))
+    return raw
+
+
 def _read_file(path: Path) -> dict:
     try:
         raw = json.loads(path.read_text(encoding="utf-8").strip() or "{}")
@@ -948,7 +971,7 @@ def _read_file(path: Path) -> dict:
     if not isinstance(raw, dict):
         _logger.warning("%s is not a JSON object; using defaults", path)
         return {}
-    return raw
+    return _split_quota_preferences(raw)
 
 
 def _nearest(name: str, valid: tuple[str, ...]) -> str | None:
@@ -1068,9 +1091,17 @@ def load_ui_settings(backup_root: Path) -> UiSettings:
             org_tag, default.org_tag,
         )
         org_tag = default.org_tag
+    quota_display = section.get("quotaDisplay", default.quota_display)
+    if quota_display not in SETTING_SPECS["ui.quotaDisplay"].choices:
+        _logger.warning("settings.json: unsupported ui.quotaDisplay %r; using used", quota_display)
+        quota_display = default.quota_display
+    quota_labels = section.get("quotaLabels", default.quota_labels)
+    if quota_labels not in SETTING_SPECS["ui.quotaLabels"].choices:
+        _logger.warning("settings.json: unsupported ui.quotaLabels %r; using left", quota_labels)
+        quota_labels = default.quota_labels
     return UiSettings(
         theme=theme, view=view, mask=mask, star_prompt=star_prompt,
-        org_tag=org_tag,
+        org_tag=org_tag, quota_display=QuotaDirection(quota_display), quota_labels=QuotaLabels(quota_labels),
     )
 
 
@@ -1427,7 +1458,7 @@ def _read_raw_for_write(path: Path) -> dict:
             f"{path} is not a JSON object; fix or delete it before "
             "changing settings"
         )
-    return raw
+    return _split_quota_preferences(raw)
 
 
 def set_setting(backup_root: Path, dotted_key: str, raw_value: str):

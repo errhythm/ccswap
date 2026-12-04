@@ -333,7 +333,7 @@ class CodexAutoSwitchEngine:
         overrides: dict[str, float],
         now: float,
     ) -> TickOutcome:
-        detail = f"{100.0 - active_headroom:.0f}% < {self.settings.threshold:.0f}%"
+        label, pct, threshold = "", 100.0 - active_headroom, self.settings.threshold
         if overrides:
             label, pct, _ = min(
                 self._gate_windows(usage, now),
@@ -342,8 +342,7 @@ class CodexAutoSwitchEngine:
                 ),
             )
             threshold = overrides.get(label.lower(), self.settings.threshold)
-            detail = f"{label} {pct:.0f}% < {threshold:.0f}%"
-        self._emit(NoSwitchEvent(reason="below-threshold", detail=detail))
+        self._emit(NoSwitchEvent.below_threshold(label, pct, threshold, number_format=".0f"))
         return TickOutcome.NO_ACTION
 
     def _perform(

@@ -78,6 +78,21 @@
 
   const level = (pct) => (pct >= 90 ? "bad" : pct >= 70 ? "warn" : "ok");
   const round = (n) => Math.round(n);
+  const remaining = () => data.settings.quotaDisplay === "remaining";
+  const displayPct = (used) => remaining() ? Math.max(0, Math.min(100, 100 - used)) : used;
+  // The slider can reach 99.9% used (0.1% left). Keep decimal subtraction out of the label and bridge.
+  const thresholdPct = (pct, left) => left ? Number((100 - pct).toFixed(10)) : pct;
+  const showLabel = (word) => {
+    const labels = data.settings.quotaLabels || "left";
+    return labels === "both" || labels === word;
+  };
+  const quotaSuffix = () => {
+    const word = remaining() ? "left" : "used";
+    return showLabel(word) ? " " + word : "";
+  };
+  const thresholdLabel = (value) => value + "%" + quotaSuffix();
+  const quotaLabel = (used) => `${round(displayPct(used))}%${quotaSuffix()}`;
+  const fillPct = (used) => typeof used === "number" ? Math.min(100, Math.max(0, displayPct(used))) : 0;
   const label = (acct) => acct.alias || acct.email || `#${acct.number}`;
   const hhmm = (d) => d.toLocaleTimeString([], { hour: "2-digit", minute: "2-digit", hour12: false });
 
@@ -160,7 +175,7 @@
     const line = w.resetsAt
       ? `Resets in ${countdown(w.resetsAt)} (${clock(w.resetsAt)})${ro ? `. Runs out around ${clock(ro.at)}` : lasts(w)}`
       : "No active window";
-    t.replaceChildren(h("b", { class: level(w.pct), text: `${name}` }), h("b", { class: level(w.pct), text: `${round(w.pct)}%` }), h("div", { text: line }));
+    t.replaceChildren(h("b", { class: level(w.pct), text: `${name}` }), h("b", { class: level(w.pct), text: quotaLabel(w.pct) }), h("div", { text: line }));
     t.style.display = "block";
     placeTip(anchor);
   }
@@ -195,8 +210,8 @@
       centre.className = "c " + (x ? level(x.w.pct) : "");
       centre.style.color = x ? "var(--level)" : "";
       centre.replaceChildren(
-        h("span", { class: "n" }, x ? String(round(x.w.pct)) : "–", x ? h("span", { class: "u", text: "%" }) : null),
-        h("small", { text: x ? text : "" }));
+        h("span", { class: "n" }, x ? String(round(displayPct(x.w.pct))) : "–", x ? h("span", { class: "u", text: "%" }) : null),
+        h("small", { text: x ? text + quotaSuffix() : "" }));
       fitCentre(centre);
     };
     const rest = () => { box.className = "ring"; setCentre(best, best ? (best.kind === "5h" ? "5h" : "wk") : ""); tip().style.display = "none"; };
@@ -204,10 +219,10 @@
     for (const [x, r, cls, sw, cls2, word] of [[outer, 24.5, "out", 4, "ho", "weekly"], [inner, 17.5, "in", 4, "hi", "5h"]]) {
       s.append(svg("circle", { class: "t", cx: C, cy: C, r, "stroke-width": sw }));
       if (!x) continue;
-      const used = Math.min(100, Math.max(0, x.w.pct));
-      const visible = used > 0; // a round cap would paint a dot at 0%
+      const fill = fillPct(x.w.pct);
+      const visible = fill > 0; // a round cap would paint a dot at 0%
       const arc = svg("circle", { class: `a ${cls} ${level(x.w.pct)}`, cx: C, cy: C, r, "stroke-width": sw, pathLength: 100,
-        "stroke-dasharray": `${Math.max(used, 2)} 100`, visibility: visible ? "visible" : "hidden" });
+        "stroke-dasharray": `${Math.max(fill, 2)} 100`, visibility: visible ? "visible" : "hidden" });
       const hit = svg("circle", { class: "hit", cx: C, cy: C, r });
       hit.addEventListener("mouseenter", () => { box.className = "ring " + cls2; setCentre(x, word); showTip(x, box); });
       hit.addEventListener("mouseleave", rest);
@@ -220,8 +235,8 @@
   }
 
   function bar(pct, notch) {
-    const kids = [h("i", { style: `width:${Math.min(100, Math.max(0, pct || 0))}%` })];
-    if (typeof notch === "number") kids.push(h("b", { style: `left:${Math.min(100, Math.max(0, notch))}%` }));
+    const kids = [h("i", { style: `width:${fillPct(pct)}%` })];
+    if (typeof notch === "number") kids.push(h("b", { style: `left:${fillPct(notch)}%` }));
     return h("div", { class: "bar " + (typeof pct === "number" ? level(pct) : "unknown") }, ...kids);
   }
   const chipWarn = (text) => h("span", { class: "chip warn" }, h("i"), text);
@@ -313,7 +328,7 @@
     const wrap = h("div", { class: "win " + (known ? level(w.pct) : "unknown") + (x.model ? " model" : "") },
       h("div", { class: "l" },
         h("span", { class: "n" }, name, x.model ? h("small", { text: "per-model" }) : (x.kind === "wk" ? h("small", { text: "all models" }) : null)),
-        h("span", { style: "color:var(--level);font-weight:600", text: known ? `${round(w.pct)}%` : "?" })),
+        h("span", { style: "color:var(--level);font-weight:600", text: known ? quotaLabel(w.pct) : "?" })),
       bar(w.pct, w.expectedPct),
       w.resetsAt ? h("div", { class: "muted", text: resetLine(w.resetsAt) }) : null);
     if (known && typeof w.expectedPct === "number" && !x.model) {
@@ -372,7 +387,7 @@
         card.append(h("div", { class: "head" },
           h("div", { class: "meta" }, h("div", { class: "name", text: hero.model ? hero.label : hero.kind === "5h" ? "Session" : "Weekly" }),
             h("div", { class: "sub", text: hero.kind === "5h" ? "5-hour window" : "weekly window" })),
-          h("div", { class: "pct" }, `${round(w.pct)}`, h("small", { text: "%" }))));
+          h("div", { class: "pct" }, `${round(displayPct(w.pct))}`, h("small", { text: "%" + quotaSuffix() }))));
         card.append(h("div", { style: "margin:10px 0 6px" }, bar(w.pct, w.expectedPct)));
         if (w.resetsAt) card.append(h("div", { class: "muted", text: `Resets in ${countdown(w.resetsAt)} (${clock(w.resetsAt)})` }));
         const chip = runsOutChip(w);
@@ -443,7 +458,7 @@
   }
   function seg(options, current, onpick, full) {
     return h("div", { class: "seg" + (full ? " full" : "") }, options.map(([v, text, id]) =>
-      h("button", { class: v === current ? "sel" : "", onclick: () => onpick(v) }, id ? logo(id) : null, text)));
+      h("button", { class: v === current ? "sel" : "", "aria-pressed": String(v === current), onclick: () => onpick(v) }, id ? logo(id) : null, text)));
   }
   function selectRow(text, options, current, action) {
     const sel = h("select", {}, options.map(([v, l]) => h("option", { value: v, text: l, selected: v === current })));
@@ -457,6 +472,24 @@
   function settingsTab() {
     const s = data.settings;
     const wrap = h("div", {}, h("div", { class: "row phead" }, h("span", { class: "title", text: "Settings" })));
+    const ci = s.claudeIntegrations || {};
+    const launchAtLogin = s.launchAtLogin === "on" || s.launchAtLogin === "requiresApproval";
+    const names = { statusline: "Claude Code statusline", mod: "Claude Code mod" };
+    const iv = REFRESH.includes(s.refreshInterval) ? REFRESH : REFRESH.concat(s.refreshInterval).sort((a, b) => a - b);
+    wrap.append(group("General",
+      setRow("Quota display", null, seg([["used", "Count up"], ["remaining", "Count down"]], s.quotaDisplay || "used",
+        (v) => post({ action: "setQuotaDisplay", value: v }))),
+      setRow("Quota labels", "Add the word after the percentage", h("div", { class: "seg quota-labels", role: "group", "aria-label": "Quota labels" },
+        ["used", "left"].map((word) => {
+          const on = showLabel(word);
+          return h("button", { class: on ? "sel" : "", text: word === "left" ? "Left" : "Used", "aria-pressed": String(on),
+            onclick: () => post({ action: "toggleQuotaLabel", value: word }) });
+        }))),
+      selectRow("Refresh every", iv.map((v) => [v, `${v} s`]), s.refreshInterval, "setInterval"),
+      setRow("Launch at login", s.launchAtLogin === "requiresApproval" ? "Allow ccswap in System Settings › General › Login Items." : null,
+        sw(launchAtLogin, () => post({ action: "setLaunchAtLogin", value: !launchAtLogin }), "Launch at login")),
+      setRow("Style", null, seg([["popover", "Popover"], ["classic", "Classic"]], s.style, (v) => post({ action: "setStyle", value: v }))),
+      ...Object.keys(ci).map((key) => setRow(names[key] || `Claude ${key}`, null, sw(ci[key], () => post({ action: "toggleIntegration", key }))))));
     wrap.append(group("Menu bar title",
       setRow("Show", "Auto follows the account closest to its limit",
         seg([["auto", "Auto"]].concat(data.providers.map((p) => [p.id, p.label.split(" ")[0], p.id])), data.title.setting,
@@ -470,22 +503,19 @@
       ...capable.map((p) => setRow(p.label, null, sw(p.autoSwitch.enabled,
         () => post({ action: "toggleAuto", provider: p.id, enabled: !p.autoSwitch.enabled })))),
       (() => {
-        const out = h("span", { class: "muted", text: `${round(s.threshold)}%` });
-        const rng = h("input", { type: "range", min: 40, max: 99, value: round(s.threshold) });
-        rng.addEventListener("input", () => { out.textContent = `${rng.value}%`; });
-        rng.addEventListener("change", () => post({ action: "setThreshold", value: Number(rng.value) }));
+        const left = remaining();
+        const value = thresholdPct(s.threshold, left);
+        const label = thresholdLabel(value);
+        const out = h("span", { class: "muted", text: label });
+        const rng = h("input", { type: "range", min: left ? 0.1 : 40, max: left ? 60 : 99.9, step: 0.1,
+          value, "aria-label": "Switch at", "aria-valuetext": label });
+        rng.addEventListener("input", () => {
+          out.textContent = thresholdLabel(rng.value);
+          rng.setAttribute("aria-valuetext", out.textContent);
+        });
+        rng.addEventListener("change", () => post({ action: "setThreshold", value: thresholdPct(Number(rng.value), left) }));
         return setRow("Switch at", null, h("div", { class: "row" }, rng, out));
       })()));
-    const ci = s.claudeIntegrations || {};
-    const launchAtLogin = s.launchAtLogin === "on" || s.launchAtLogin === "requiresApproval";
-    const names = { statusline: "Claude Code statusline", mod: "Claude Code mod" };
-    const iv = REFRESH.includes(s.refreshInterval) ? REFRESH : REFRESH.concat(s.refreshInterval).sort((a, b) => a - b);
-    wrap.append(group("General",
-      selectRow("Refresh every", iv.map((v) => [v, `${v} s`]), s.refreshInterval, "setInterval"),
-      setRow("Launch at login", s.launchAtLogin === "requiresApproval" ? "Allow ccswap in System Settings › General › Login Items." : null,
-        sw(launchAtLogin, () => post({ action: "setLaunchAtLogin", value: !launchAtLogin }), "Launch at login")),
-      setRow("Style", null, seg([["popover", "Popover"], ["classic", "Classic"]], s.style, (v) => post({ action: "setStyle", value: v }))),
-      ...Object.keys(ci).map((key) => setRow(names[key] || `Claude ${key}`, null, sw(ci[key], () => post({ action: "toggleIntegration", key }))))));
     const lines = Array.isArray(data.history) ? data.history : [];
     wrap.append(group("Switch history", ...lines.map((l) => h("div", { class: "logline", text: l })),
       lines.length ? null : h("div", { class: "muted", text: "No switches logged yet" }),
@@ -502,18 +532,24 @@
     const a = p && (p.accounts || []).find((x) => x.active);
     const ws = (a && a.windows) || [];
     const pcts = (ws.filter((w) => !w.scope).length ? ws.filter((w) => !w.scope) : ws).map((w) => w.pct).filter((x) => typeof x === "number");
-    const used = pcts.length ? Math.min(100, Math.max(0, Math.max(...pcts))) : 0;
+    const fill = pcts.length ? fillPct(Math.max(...pcts)) : 0;
     const s = svg("svg", { viewBox: "12.19 25.45 92.51 62.5", "aria-hidden": "true" },
       svg("path", { d: MARK_LOOP, class: "mt" }));
-    if (used > 0) s.append(svg("path", { d: MARK_LOOP, class: "mf", pathLength: 100, "stroke-dasharray": `${used} 101` }));
+    if (fill > 0) s.append(svg("path", { d: MARK_LOOP, class: "mf", pathLength: 100, "stroke-dasharray": `${fill} 101` }));
     return s;
   }
   function drawHead() {
     const head = document.getElementById("head");
     const any = data.providers.some(autoOn);
+    const left = remaining();
+    const threshold = thresholdLabel(thresholdPct(data.settings.threshold, left));
     head.replaceChildren(h("span", { class: "tile" }, headMark()), h("span", { class: "title", text: "ccswap" }),
       h("span", { class: "spacer" }),
-      any ? autoChip(`Auto at ${round(data.settings.threshold)}%`, () => { tab = "settings"; draw(); }, data.settings.strategy ? `Strategy: ${data.settings.strategy}` : null) : null,
+      h("button", { class: "chip", title: any ? `Auto-switch strategy: ${data.settings.strategy || "best"}` : "Auto-switch is off",
+        onclick: () => {
+          tab = "settings"; draw();
+          document.querySelector("input[type=range]").focus();
+        } }, any ? h("i") : null, `${any ? "Auto" : "Switch"} at ${threshold}`),
       h("button", { class: "ib" + (checking() ? " spin" : ""), title: "Refresh", "aria-label": checking() ? "Refreshing" : "Refresh",
         onclick: () => post({ action: "refresh" }) }, icon("refresh")));
   }
@@ -522,10 +558,10 @@
   function tabRing(p) {
     const a = (p.accounts || []).find((x) => x.active);
     const t = a && tight(a);
-    const used = t ? Math.min(100, Math.max(0, t.w.pct)) : 0;
+    const fill = t ? fillPct(t.w.pct) : 0;
     const s = svg("svg", { viewBox: "0 0 26 26", "aria-hidden": "true" }, svg("circle", { class: "t", cx: 13, cy: 13, r: 11.85 }));
-    if (used > 0) s.append(svg("circle", { class: "a", cx: 13, cy: 13, r: 11.85, pathLength: 100, "stroke-dasharray": `${Math.max(used, 2)} 100` }));
-    const tipText = t ? `${p.label}: ${round(t.w.pct)}% of the ${t.kind === "5h" ? "5-hour" : "weekly"} limit` : p.label;
+    if (fill > 0) s.append(svg("circle", { class: "a", cx: 13, cy: 13, r: 11.85, pathLength: 100, "stroke-dasharray": `${Math.max(fill, 2)} 100` }));
+    const tipText = t ? `${p.label} ${t.kind === "5h" ? "5-hour" : "weekly"} limit: ${quotaLabel(t.w.pct)}` : p.label;
     return { ring: h("span", { class: "tring " + (t ? level(t.w.pct) : "") }, s, logo(p.id)), tipText };
   }
   function drawTabs() {
@@ -576,8 +612,10 @@
 
   window.ccswap = {
     render(payload) {
+      const modeChanged = data && (data.settings.quotaDisplay !== payload.settings.quotaDisplay ||
+        data.settings.quotaLabels !== payload.settings.quotaLabels);
       data = payload;
-      if (editing()) { dirty = true; return; } // do not wipe a field the user is typing in
+      if (editing() && !modeChanged) { dirty = true; drawHead(); return; } // keep the field while its saved threshold updates the header
       draw();
     },
     reply(r) {

@@ -12,6 +12,8 @@ OPTION_HELP = {
     "back": "Return to the previous menu without changing a setting.",
     "setting:theme": "Cycle dark, light and auto. Auto follows the terminal background.",
     "setting:view": "Cycle all providers, Claude Code only, Codex only and Antigravity only. This filters the dashboard, Switch and Watch lists; administrative menus still show all accounts.",
+    "setting:quota": "Count up as quota is used or count down as quota runs out.",
+    "setting:quotaLabels": "Choose whether to add “used” or “left” after the percentage.",
     "setting:mask": "Hide account emails and organization names in supported displays. This does not remove credentials or change the active login.",
     "setting:star": "Show the ★ in the header that asks for a GitHub star. Pressing * or clicking it stars ccswap with the GitHub CLI, or opens the repo in your browser, then hides it for good.",
     "setting:threshold": "Cycle the default utilization threshold for automatic switching. More specific gates override it; weekly gates may inherit weeklyThreshold first. Disabled windows do not trigger switching.",

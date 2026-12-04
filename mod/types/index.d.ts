@@ -1,4 +1,7 @@
 export type CcswapWindow = { pct: number; countdown: string | null }
+export type QuotaDirection = 'used' | 'remaining'
+export type QuotaLabels = 'used' | 'left' | 'both' | 'none'
+export type QuotaDisplay = { direction: QuotaDirection; labels: QuotaLabels }
 
 export type CcswapScoped = { name: string; pct: number }
 
@@ -22,6 +25,10 @@ export type CcswapAccount = {
 }
 
 export type CcswapSnapshot = {
+  quotaDisplay?: QuotaDirection | 'both' | 'none'
+  quotaLabels?: QuotaLabels
+  // Snapshots stored by the previous mod version used this boolean.
+  showRemaining?: boolean
   active: number | null
   threshold: number
   gates: CcswapGates
@@ -43,6 +50,8 @@ export type CcswapSwitchEntry = { from: number; to: number; at: string }
 export type CcswapHistoryView = { entries: CcswapSwitchEntry[]; error: string | null }
 
 export type CcswapSettingsView = {
+  quotaDisplay?: QuotaDirection | 'both' | 'none'
+  quotaLabels?: QuotaLabels
   threshold: number
   threshold5h: number | null
   threshold7d: number | null

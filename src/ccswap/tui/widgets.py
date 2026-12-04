@@ -157,6 +157,7 @@ class AccountsPanel(VerticalScroll, can_focus=False):
         self.watch(self.app, "snapshots", lambda _snap: self._sync())
         self.watch(self.app, "theme", lambda _t: self._sync())
         self.watch(self.app, "mask_accounts", lambda _on: self._sync())
+        self.watch(self.app, "quota_display", lambda _: self.refresh(layout=True), init=False)
         self.set_interval(30.0, self._sync)
 
     def refresh(self, *args, **kwargs):  # noqa: D102 - repaint the panels too
@@ -225,6 +226,7 @@ class AccountCard(Static):
 
     def on_mount(self) -> None:
         self.watch(self.app, "mask_accounts", lambda _on: self.refresh(layout=True))
+        self.watch(self.app, "quota_display", lambda _: self.refresh(layout=True), init=False)
         self.set_interval(30.0, lambda: self.refresh(layout=True))
 
     def on_resize(self) -> None:
@@ -244,6 +246,7 @@ class AccountCard(Static):
             narrow=self.screen.has_class("-narrow"),
             marker="› " if highlighted else "  ",
             tag=self._tag,
+            mode=self.app.quota_display,
         )
 
 

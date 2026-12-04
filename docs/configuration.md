@@ -8,6 +8,8 @@ Tool preferences live in `settings.json` in the backup root; `ccswap config` rea
 ccswap config                              # list effective settings ("(default)" = not set)
 ccswap config get autoswitch.threshold
 ccswap config set autoswitch.threshold 80  # validated: rejects out-of-range values loudly
+ccswap config set ui.quotaDisplay remaining  # count down from 100%
+ccswap config set ui.quotaLabels none        # show a plain percentage in either direction
 ccswap config set ui.view codex             # combined (default), claude, or codex
 ccswap config set ui.mask on                # hide emails and org names in the TUI, mod and statusline
 ccswap config set ui.starPrompt off          # stop asking for a GitHub star after a switch
@@ -44,6 +46,21 @@ ccswap config path                         # the file `set` writes
 ```
 
 `ccswap config --help` lists every key with its valid range and default. Hand-editing the file still works — `ccswap config` is just a safer front door, and it points out any key in the file that nothing reads (a typo, say); `ccswap auto` logs the same keys when it starts. `list` and `get` take `--json` for scripting.
+
+## Quota direction and labels
+
+Open **Settings → General** in the macOS menu bar, or **Settings → Display** in the dashboard. **Quota display** chooses whether a window counts up as quota is used or counts down as quota runs out. Under **Quota labels**, toggle **Used** and **Left** to choose the words that appear after the number. Each quota window shows one percentage.
+
+| Quota labels | Count up | Count down |
+| --- | --- | --- |
+| Neither | 88% | 12% |
+| Used | 88% used | 12% |
+| Left (default) | 88% | 12% left |
+| Both | 88% used | 12% left |
+
+The same preferences apply to all providers and accounts. The switch point follows the chosen direction too. A switch point of 90% used appears as **10%** when counting down with labels off. Setting it to **15%** in that view switches at 85% used.
+
+To save a direction from the CLI, set `ui.quotaDisplay` to `used` (the default) or `remaining`. Set `ui.quotaLabels` to `none`, `used`, `left`, or `both`. The running menu bar and dashboard pick up changes automatically. For a one-time direction override, put `--used` or `--remaining` before the command, for example `ccswap --remaining list`. Stored history and JSON report percent used.
 
 ## Backup and migration
 

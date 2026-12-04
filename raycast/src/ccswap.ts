@@ -7,6 +7,21 @@ import { join } from "node:path";
 
 export const SCHEMA_VERSION = 1;
 
+export type QuotaDisplay = { remaining: boolean; suffix: string };
+
+export function quotaDisplay(direction?: string, labels?: string): QuotaDisplay {
+  const remaining = direction === "remaining";
+  const word = remaining ? "left" : "used";
+  const selected = labels ?? (direction === "both" || direction === "none" ? direction : "left");
+  return { remaining, suffix: selected === "both" || selected === word ? " " + word : "" };
+}
+
+export function quotaLabel(used: number | null, mode: QuotaDisplay): string {
+  if (used === null) return "?";
+  const pct = mode.remaining ? Math.min(100, Math.max(0, 100 - used)) : used;
+  return `${Math.round(pct)}%${mode.suffix}`;
+}
+
 export type Provider = string;
 
 export type UsageWindow = { pct: number | null; countdown?: string };

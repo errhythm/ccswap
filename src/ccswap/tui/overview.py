@@ -20,6 +20,7 @@ from textual.widgets import Static
 from ccswap import oauth, pace
 from ccswap.json_output import USAGE_API_KEY
 from ccswap.models import AccountSnapshot
+from ccswap.quota_display import QuotaDisplay
 from ccswap.reset_credit_display import reset_credit_display
 from ccswap.subscription import plan_label
 from ccswap.switcher import ERROR_NOTES
@@ -111,13 +112,14 @@ def gauge(
     palette: Palette,
     *,
     tick: float | None = None,
+    mode: QuotaDisplay = QuotaDisplay(),
     stale: bool = False,
 ) -> Text:
     """``━━━━╸─┃──``: used quota heavy (half-cell end), the rest a dim light
     track, ┃ at the auto-switch threshold (main's tick, same rounding)."""
     text = Text()
-    mark = None if tick is None else min(width - 1, max(0, round(tick / 100 * width)))
-    cells = 0.0 if pct is None else min(max(pct, 0.0), 100.0) / 100 * width
+    mark = None if tick is None else min(width - 1, max(0, round(mode.percent(tick) / 100 * width)))
+    cells = 0.0 if pct is None else min(max(mode.percent(pct), 0.0), 100.0) / 100 * width
     full = int(cells)
     half = cells - full >= 0.5 and full < width
     color = palette.severity(pct) if pct is not None else palette.dim
@@ -135,11 +137,14 @@ def gauge(
     return text
 
 
-def _pct_text(pct: float | None, palette: Palette, *, stale: bool = False, width: int = 4) -> Text:
+def _pct_text(
+    pct: float | None, palette: Palette, *, stale: bool = False, width: int = 4,
+    mode: QuotaDisplay = QuotaDisplay(),
+) -> Text:
     if pct is None:
         return Text("?".rjust(width), style=palette.muted)
     color = palette.severity(pct)
-    return Text(f"{pct:.0f}%".rjust(width), style=f"{color} dim" if stale else color)
+    return Text(mode.label(pct, width=width - 1), style=f"{color} dim" if stale else color)
 
 
 # ---------------------------------------------------------------------------
@@ -256,6 +261,7 @@ def _window_line(
     stale: bool,
     narrow: bool,
     tick: float | None = None,
+    mode: QuotaDisplay = QuotaDisplay(),
 ) -> Text:
     result = _pace(window, fetched_at)
     line = Text("  ")
@@ -267,6 +273,7 @@ def _window_line(
             gauge_w,
             palette,
             tick=tick,
+            mode=mode,
             stale=stale,
         )
     )
@@ -274,7 +281,7 @@ def _window_line(
         line.append("  usage unknown", style=palette.muted)  # main's wording
     else:
         line.append("  ")
-        line.append(_pct_text(window.pct, palette, stale=stale))
+        line.append(_pct_text(window.pct, palette, stale=stale, mode=mode))
     parts: list[str] = []
     if result is not None and result.ahead and window.pct is not None and window.pct < 100:
         parts.append("ahead of pace")
@@ -304,15 +311,17 @@ def _group_lines(
     palette: Palette,
     stale: bool,
     threshold_for: Callable[[str], float | None] | None = None,
+    mode: QuotaDisplay = QuotaDisplay(),
 ) -> list[Text]:
     """``Gemini models  5h ──── 4%  4h 44m   wk ━─── 22%  6d 10h``
 
     ``threshold_for`` gets each window's own name, as main's rows did."""
     name_w = min(24, max(len(name) for name, _ in groups))
     count_w = 7
+    pct_w = len(mode.label(100, width=4))
 
     def cell_w(bar: int, counts: bool) -> int:
-        return 3 + bar + 5 + (2 + count_w if counts else 0)
+        return 3 + bar + pct_w + (2 + count_w if counts else 0)
 
     for bar, counts in ((GROUP_GAUGE_W, True), (MIN_GAUGE_W, True), (MIN_GAUGE_W, False)):
         if 2 + name_w + 2 * (2 + cell_w(bar, counts)) <= width:
@@ -331,8 +340,8 @@ def _group_lines(
             pct = None if oauth.window_reset_passed(window, now) else float(window["pct"])
             line.append(f"{label} ", style=palette.dim)
             tick = threshold_for(window["name"]) if threshold_for is not None else None
-            line.append(gauge(pct, bar, palette, tick=tick, stale=stale))
-            line.append(_pct_text(pct, palette, stale=stale, width=5))
+            line.append(gauge(pct, bar, palette, tick=tick, stale=stale, mode=mode))
+            line.append(_pct_text(pct, palette, stale=stale, width=5, mode=mode))
             if counts:
                 left = (
                     "" if pct is None else data.reset_countdown(window, now) or ""
@@ -426,7 +435,7 @@ def _status_lines(acc: AccountSnapshot, now: float, palette: Palette, width: int
     return lines
 
 
-def _sentinel_lines(acc: AccountSnapshot, palette: Palette) -> list[Text]:
+def _sentinel_lines(acc: AccountSnapshot, palette: Palette, mode: QuotaDisplay) -> list[Text]:
     sentinel = acc.usage.sentinel
     if sentinel is None:
         return []
@@ -437,7 +446,7 @@ def _sentinel_lines(acc: AccountSnapshot, palette: Palette) -> list[Text]:
             style=palette.muted if api_key else palette.sev_warn,
         )
     ]
-    if not api_key and (last_seen := data.last_seen_note(acc.usage)) is not None:
+    if not api_key and (last_seen := data.last_seen_note(acc.usage, mode)) is not None:
         lines.append(Text(f"  └ {last_seen}", style=palette.muted))
     return lines
 
@@ -484,6 +493,7 @@ def account_block(
     marker: str | None = None,
     tag: str | None = None,
     threshold_for: Callable[[str], float | None] | None = None,
+    mode: QuotaDisplay = QuotaDisplay(),
 ) -> Text:
     """The full account: header line, then one gauge row per window.
     ``threshold_for`` (label -> pct) draws main's auto-switch tick."""
@@ -492,7 +502,7 @@ def account_block(
         body = account_block(
             acc, provider, width=width - len(marker), cols=cols, now=now,
             palette=palette, mask=mask, show_tag=show_tag, narrow=narrow, tag=tag,
-            threshold_for=threshold_for,
+            threshold_for=threshold_for, mode=mode,
         )
         lines = body.split("\n", allow_blank=True)
         out = Text(overflow="fold")
@@ -511,7 +521,7 @@ def account_block(
     ]
     lines += _status_lines(acc, now, palette, width)
     if acc.usage.sentinel is not None:
-        return _join(lines + _sentinel_lines(acc, palette), width)
+        return _join(lines + _sentinel_lines(acc, palette, mode), width)
     last_good = acc.usage.last_good
     windows = account_windows(last_good, now)
     groups = model_groups(last_good)
@@ -535,6 +545,7 @@ def account_block(
                 _window_line(
                     window, label_w=label_w, gauge_w=gauge_w, width=width, now=now,
                     palette=palette, fetched_at=acc.usage.fetched_at, stale=stale, narrow=narrow,
+                    mode=QuotaDisplay() if window.label == "$$" else mode,
                     tick=threshold_for("Weekly" if window.label == "wk" else window.label)
                     if threshold_for is not None
                     else None,
@@ -543,7 +554,7 @@ def account_block(
     if groups:
         lines += _group_lines(
             groups, width=width, now=now, palette=palette, stale=stale,
-            threshold_for=threshold_for,
+            threshold_for=threshold_for, mode=mode,
         )
     lines += money
     return _join(lines, width)
@@ -560,6 +571,7 @@ def compact_block(
     mask: bool = False,
     show_tag: bool = False,
     narrow: bool = False,
+    mode: QuotaDisplay = QuotaDisplay(),
 ) -> Text:
     """An inactive account on one line (Figma compact rows): its 5h/7d/wk
     windows as short gauges after the name. Extra lines only for what main's
@@ -587,8 +599,8 @@ def compact_block(
     for window in main:
         inline.append("   ")
         inline.append(f"{window.label} ", style=palette.dim)
-        inline.append(gauge(window.pct, MIN_GAUGE_W, palette, stale=stale))
-        inline.append(_pct_text(window.pct, palette, stale=stale, width=5))
+        inline.append(gauge(window.pct, MIN_GAUGE_W, palette, stale=stale, mode=mode))
+        inline.append(_pct_text(window.pct, palette, stale=stale, width=5, mode=mode))
         if window.pct is not None and window.pct >= 100:
             reset = data.reset_text(window.raw, now)
             if reset:
@@ -605,14 +617,14 @@ def compact_block(
     else:
         for window in scoped:
             line = Text(f"  {window.label} ", style=palette.muted)
-            line.append(gauge(window.pct, MIN_GAUGE_W, palette, stale=stale))
-            line.append(_pct_text(window.pct, palette, stale=stale, width=5))
+            line.append(gauge(window.pct, MIN_GAUGE_W, palette, stale=stale, mode=mode))
+            line.append(_pct_text(window.pct, palette, stale=stale, width=5, mode=mode))
             if window.pct is not None and window.pct >= 100:
                 line.append(" (!)", style=palette.sev_crit)
             sub.append(line)
     groups = model_groups(last_good)
     if groups:
-        sub += _group_lines(groups, width=width, now=now, palette=palette, stale=stale)
+        sub += _group_lines(groups, width=width, now=now, palette=palette, stale=stale, mode=mode)
     money = _money_lines(last_good, now, palette, compact=True)
     if head.cell_len + inline.cell_len <= width:
         head.append(inline)
@@ -824,7 +836,7 @@ class ProviderPanel(Static):
         for acc in shown:
             common = dict(
                 width=width, cols=cols, now=now, palette=palette,
-                mask=mask, show_tag=app.tag_shown(acc), narrow=narrow,
+                mask=mask, show_tag=app.tag_shown(acc), narrow=narrow, mode=app.quota_display,
             )
             if acc.is_active:
                 common["cols"] = Columns()

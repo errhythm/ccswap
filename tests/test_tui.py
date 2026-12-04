@@ -488,7 +488,7 @@ class TestFormatting:
         )
         full = card(make_account(1, active=True, entry=entry), 80).plain
         assert "token expired — refresh deferred this pass; retries automatically" in full
-        assert "last seen 53% used" in full
+        assert "last seen 53% ·" in full
 
         no_history = card(
             make_account(1, entry=UsageEntry(sentinel=USAGE_TOKEN_EXPIRED)), 80
@@ -3092,6 +3092,7 @@ class TestSettingsScreen:
             ("setting:view", "ui.view", "claude", "right"),
             ("setting:view", "ui.view", "agy", "left"),
             ("setting:mask", "ui.mask", "on", "enter"),
+            ("setting:quota", "ui.quotaDisplay", "remaining", "enter"),
             ("setting:threshold", "autoswitch.threshold", "95.0", "enter"),
             ("setting:threshold", "autoswitch.threshold", "85.0", "left"),
             ("setting:threshold5h", "autoswitch.threshold5h", "40.0", "enter"),

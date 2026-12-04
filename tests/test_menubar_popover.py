@@ -92,6 +92,8 @@ def test_tightest_used_pct_prefers_account_wide():
     payload = {"title": {"resolved": "claude"}, "providers": [{"id": "claude", "accounts": [
         {"active": True, "windows": [{"pct": 40, "scope": None}, {"pct": 95, "scope": {"model": "x"}}]}]}]}
     assert mp.tightest_used_pct(payload) == 40
+    payload["settings"] = {"quotaDisplay": "remaining"}
+    assert mp.title_ring_pct(payload) == 60
 
 
 def test_web_files_local_only():
