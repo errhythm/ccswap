@@ -14,6 +14,7 @@ import threading
 import time
 from collections.abc import Callable
 from dataclasses import replace
+from datetime import datetime, timezone
 from pathlib import Path
 
 from ccswap import oauth
@@ -140,6 +141,26 @@ class CodexAutoSwitchEngine:
     ) -> list[tuple[str, float, str | None]]:
         del now
         return oauth.relevant_windows(usage)
+
+    def _earliest_recovery(self, readings: list[dict | None], now: float) -> str | None:
+        """When the first exhausted account is usable again, as ISO UTC.
+
+        An account is usable once the last of its windows at 100% resets. An
+        exhausted window with no future reset time makes the answer unknown.
+        """
+        earliest: float | None = None
+        for usage in readings:
+            blocked = [parse_reset_ts(resets_at)
+                       for _, pct, resets_at in self._gate_windows(usage, now) if pct >= 100.0]
+            if not blocked:
+                continue
+            if any(ts is None or ts <= now for ts in blocked):
+                return None
+            usable_at = max(blocked)
+            earliest = usable_at if earliest is None else min(earliest, usable_at)
+        if earliest is None:
+            return None
+        return datetime.fromtimestamp(earliest, tz=timezone.utc).isoformat().replace("+00:00", "Z")
 
     def _restart_hint(self) -> str:
         return _codex_restart_hint()
@@ -318,7 +339,9 @@ class CodexAutoSwitchEngine:
                 candidate_headroom is not None and candidate_headroom <= 0
                 for candidate_headroom in (headroom[account.number] for account in candidates)
             ):
-                self._emit(AllExhaustedEvent(earliest_reset_at=None))
+                self._emit(AllExhaustedEvent(earliest_reset_at=self._earliest_recovery(
+                    [usage[current], *(usage[account.number] for account in candidates)], now,
+                )))
             else:
                 self._emit(NoSwitchEvent(reason="no-qualifying-candidate"))
             return TickOutcome.BLOCKED

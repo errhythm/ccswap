@@ -562,3 +562,28 @@ def test_agy_engine_shares_the_standby_ordering(tmp_path):
     ))
     assert _engine(switcher, [], strategy="best").tick() is TickOutcome.SWITCHED
     assert switcher.switched_to == ["3"]
+
+
+def _exhausted(number: str, resets: dict[str, str | None], *, active: bool = False) -> AccountSnapshot:
+    windows = {key: {"pct": 100.0, "resets_at": at} for key, at in resets.items()}
+    return replace(_account(number, 100, active=active), usage=UsageEntry(last_good=windows))
+
+
+@pytest.mark.parametrize("second,expected", [
+    # Account 2 waits for its later window; account 1's single window is sooner.
+    ({"five_hour": "2026-01-01T01:00:00Z", "seven_day": "2026-01-03T00:00:00Z"}, "2026-01-02T00:00:00Z"),
+    ({"five_hour": "2026-01-01T01:00:00Z"}, "2026-01-01T01:00:00Z"),
+    ({"five_hour": None}, None),  # an exhausted window with no reset time
+])
+def test_all_exhausted_reports_the_earliest_recovery(tmp_path, second, expected):
+    now = datetime(2026, 1, 1, tzinfo=timezone.utc).timestamp()
+    switcher = FakeCodexSwitcher(tmp_path, (
+        _exhausted("1", {"five_hour": "2026-01-02T00:00:00Z"}, active=True),
+        _exhausted("2", second),
+    ))
+    events = []
+    engine = CodexAutoSwitchEngine(switcher, AutoSwitchSettings(), events.append, clock=lambda: now)
+
+    assert engine.tick() is TickOutcome.BLOCKED
+    assert events[-1].kind == "all-exhausted"
+    assert events[-1].earliest_reset_at == expected
