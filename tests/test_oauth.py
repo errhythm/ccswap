@@ -411,6 +411,21 @@ class TestFetchUsage:
         assert result["seven_day"]["pct"] == 61.0
         assert "spend" not in result
 
+    @pytest.mark.parametrize("used, pct", [(0, 0.0), (12500, 25.0)])
+    def test_extra_usage_null_utilization_is_worked_out(self, used, pct):
+        """Before any credit is spent the API sends utilization null; the
+        spend row still shows, from the two amounts."""
+        result = self._fetch_with_response({
+            "five_hour": {"utilization": 22.0, "resets_at": None},
+            "extra_usage": {
+                "is_enabled": True, "used_credits": used, "monthly_limit": 50000,
+                "utilization": None, "currency": "USD",
+            },
+        })
+        assert result["spend"]["pct"] == pct
+        assert result["spend"]["used"] == used / 100
+        assert result["spend"]["limit"] == 500.0
+
     def test_extra_usage_partial_keeps_other_rows(self):
         """A null in used_credits leaves the rest of the response untouched."""
         result = self._fetch_with_response({

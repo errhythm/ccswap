@@ -377,3 +377,12 @@ def plan_after_fetch(
         if reset_ts is not None:
             next_poll = min(next_poll, reset_ts + RESET_SLACK_S)
     return next_poll, interval
+
+
+def weekly_capped(value: dict | str | None, cap: float | None) -> dict | str | None:
+    """``value`` with its 7d ``pct`` scaled so ``cap`` reads as 100%."""
+    window = value.get("seven_day") if isinstance(value, dict) else None
+    pct = window.get("pct") if isinstance(window, dict) else None
+    if cap is None or isinstance(pct, bool) or not isinstance(pct, (int, float)):
+        return value
+    return {**value, "seven_day": {**window, "pct": min(100.0, pct * 100.0 / cap)}}

@@ -60,6 +60,7 @@ from ccswap.poll_policy import (
     ESCALATION_MARGIN_PCT,
     RESET_SLACK_S,
     binding_pct,
+    weekly_capped,
 )
 from ccswap.settings import (
     AutoSwitchSettings,
@@ -70,6 +71,7 @@ from ccswap.settings import (
     load_usage_settings,
     log_unrecognized_keys,
     parse_window_selection,
+    weekly_cap_map,
 )
 from ccswap.switcher import ClaudeAccountSwitcher
 from ccswap.usage_store import (
@@ -425,7 +427,7 @@ class PollEvent(AutoSwitchEvent):
 class SwitchEvent(AutoSwitchEvent):
     kind: ClassVar[str] = "switch"
     # "proactive" | "at-limit" | "failover" | "consume-first" | "home"
-    # | "active-stale"
+    # | "active-stale" | "credit-fallback"
     trigger: str
     from_ref: dict | None
     to_ref: dict | None
@@ -616,6 +618,19 @@ def _window_pcts(
 _limiting_reset_ts = poll_policy.limiting_reset_ts
 _earliest_future_reset_ts = poll_policy.earliest_future_reset_ts
 _parse_reset_ts = poll_policy.parse_reset_ts
+
+
+def _credits_confirmed_out(value: dict | str | None) -> bool:
+    """A reading shows extra usage off or at its monthly limit. An unreadable
+    one (an expired token, a failed fetch) shows nothing either way."""
+    return isinstance(value, dict) and not _spend_has_room(value)
+
+
+def _spend_has_room(value: dict | str | None) -> bool:
+    """Extra usage is on and its monthly limit is not reached."""
+    spend = value.get("spend") if isinstance(value, dict) else None
+    pct = spend.get("pct") if isinstance(spend, dict) else None
+    return not isinstance(pct, bool) and isinstance(pct, (int, float)) and pct < 100
 
 
 def _seven_day_reset_ts(usage: dict | str | None, now: float) -> float | None:
@@ -909,6 +924,7 @@ class AutoSwitchEngine:
         # cannot split one decision across two thresholds. Poll planning uses
         # the live settings instead (see ``_pin_poll_inputs``).
         self._decision_gates = gate_thresholds(settings)
+        self._decision_caps = settings.weekly_caps
         # Poll plans written by the collector must key on the same threshold/
         # models/windows the engine decides with (CLI overrides included), not
         # on whatever the settings file happens to say.
@@ -930,7 +946,7 @@ class AutoSwitchEngine:
         self._health_account: str | None = None
         self._unknown_departure: str | None = self._read_state().get("unknownDeparture")
         self._home_block_status: str | None = None
-        self._home_warned: str | None = None
+        self._slot_warned: set[str] = set()
         # Both set per tick: a known-reset sleep target, and whether a BLOCKED
         # outcome is static enough (truly exhausted / no candidates) to wait
         # longer than the normal interval.
@@ -1399,6 +1415,7 @@ class AutoSwitchEngine:
         # snapshot. A gate added for a new model (Fable=40 with no
         # autoswitch.model) brings its window in here, never partway through.
         self._decision_gates = gate_thresholds(settings)
+        self._decision_caps = settings.weekly_caps
         models = effective_model_names(settings)
         if models != self._models:
             self._models = models
@@ -1498,7 +1515,31 @@ class AutoSwitchEngine:
             )
             return TickOutcome.NO_ACTION
 
-        home_num = self._home_number(settings)
+        parked_on = state.get("creditFallbackParked")
+        parked_switch = state.get("creditFallbackParkedSwitch")
+        if parked_on is not None and (
+            parked_on != current
+            # Switched away and back by hand between ticks: the same slot, a newer switch.
+            or parked_switch != self._last_switch_stamp()
+            or self._clears_gates(usage.get(current), headroom.get(current), settings.threshold)
+            or _credits_confirmed_out(usage.get(current))
+        ):
+            # Left by hand, back under its gates on free quota, or out of
+            # credits: the park is over, and a later credit top-up must not revive it.
+            stale, parked_on = parked_on, None
+            if not self.dry_run:
+                def end_park(s: dict) -> None:
+                    # Another engine (a cron --once) may have parked again since we read.
+                    if (s.get("creditFallbackParked"), s.get("creditFallbackParkedSwitch")) != (
+                        stale, parked_switch
+                    ):
+                        return
+                    s.pop("creditFallbackParked")
+                    s.pop("creditFallbackParkedSwitch", None)
+
+                state = self._mutate_state(end_park)
+
+        home_num = self._account_slot(settings.home_account, "autoswitch.homeAccount")
         if (
             home_num is not None and home_num != current and home_num not in quarantined
             # Returning home is a voluntary move; a standby home waits until no regular account has room.
@@ -1838,7 +1879,7 @@ class AutoSwitchEngine:
                     )
                 )
                 return TickOutcome.NO_ACTION
-            usage = {num: entry.decision_value() for num, entry in entries.items()}
+            usage = self._decision_usage(entries)
             headroom = _headroom_by_account(usage, self._models, self._windows)
             policy = self._policy_headroom_map(usage, headroom)
             active_headroom = headroom.get(current)
@@ -1874,7 +1915,7 @@ class AutoSwitchEngine:
             entries = self.switcher.usage_entries_by_account(
                 fetch={current, *candidates}
             )
-            usage = {num: entry.decision_value() for num, entry in entries.items()}
+            usage = self._decision_usage(entries)
             headroom = _headroom_by_account(usage, self._models, self._windows)
             policy = self._policy_headroom_map(usage, headroom)
             active_headroom = headroom.get(current)
@@ -1897,6 +1938,45 @@ class AutoSwitchEngine:
             # (unmeasurable headroom). Never for a below-threshold consume-first
             # nudge — those API-key accounts have no weekly window to consume.
             ordered = api_key_candidates
+
+        fallback = self._account_slot(settings.credit_fallback, "autoswitch.creditFallback")
+        if (
+            current == fallback
+            and parked_on == current
+            and trigger in ("at-limit", "proactive")
+            and _spend_has_room(usage.get(current))
+        ):
+            # Parked on paid credits: leave only for a peer with real room,
+            # not a sliver that sends us straight back.
+            bar = settings.threshold - settings.hysteresis_pct
+            ordered = [
+                n for n in ordered
+                if policy.get(n) is not None and 100.0 - policy[n] < bar
+            ]
+            if not ordered:
+                self._emit(
+                    NoSwitchEvent(
+                        reason="on-credit-fallback",
+                        detail="using extra-usage credits until another account has room",
+                    )
+                )
+                return TickOutcome.NO_ACTION
+        elif (
+            not ordered
+            and trigger == "at-limit"
+            and active_headroom is not None
+            and active_headroom <= 0
+            and fallback in oauth_candidates
+            and all(
+                headroom.get(n) is not None and headroom[n] <= 0
+                for n in oauth_candidates
+            )
+            and _spend_has_room(usage.get(fallback))
+            # A weeklyCaps cap is not the limit: its real quota comes first.
+            and self._uncapped_spent(entries.get(fallback))
+        ):
+            # Every account is spent: paid credits beat waiting for a reset.
+            ordered, trigger = [fallback], "credit-fallback"
 
         if not ordered:
             if not any_known:
@@ -2065,15 +2145,16 @@ class AutoSwitchEngine:
         self._emit(NoSwitchEvent(reason="no-viable-target"))
         return TickOutcome.BLOCKED
 
-    def _home_number(self, settings: AutoSwitchSettings) -> str | None:
-        """Slot of ``autoswitch.homeAccount`` among the accounts auto may use.
+    def _account_slot(self, value: str | None, key: str) -> str | None:
+        """Slot that an account setting (``autoswitch.homeAccount``,
+        ``autoswitch.creditFallback``) names among the accounts auto may use.
 
         The value is ``email|organizationUuid``; ``email|`` means a personal
         account. A hand-edited plain email (no ``|``) matches any org and only
         counts when it names one slot; an
-        unknown, ambiguous, removed or disabled home reads as unset.
+        unknown, ambiguous, removed or disabled account reads as unset.
         """
-        raw = (settings.home_account or "").strip().lower()
+        raw = (value or "").strip().lower()
         if not raw:
             return None
         email, pinned, org = raw.partition("|")
@@ -2094,12 +2175,12 @@ class AutoSwitchEngine:
         ]
         if len(matches) == 1:
             return matches[0]
-        if len(matches) > 1 and raw != self._home_warned:
-            self._home_warned = raw
+        if len(matches) > 1 and raw not in self._slot_warned:
+            self._slot_warned.add(raw)
             _logger.warning(
-                "autoswitch.homeAccount %r matches several accounts; "
-                "re-run 'ccswap config set autoswitch.homeAccount <num>'",
-                settings.home_account,
+                "%s %r matches several accounts; "
+                "re-run 'ccswap config set %s <num>'",
+                key, value, key,
             )
         return None
 
@@ -2149,7 +2230,7 @@ class AutoSwitchEngine:
             stored = self.switcher.usage_entries_by_account(fetch={home}).get(home)
             if stored is None or not stored.fresh(self.clock()):
                 return None
-            fresh_usage = {home: stored.decision_value()}
+            fresh_usage = self._decision_usage({home: stored})
             fresh_headroom = _headroom_by_account(
                 fresh_usage, self._models, self._windows
             )
@@ -3051,7 +3132,7 @@ class AutoSwitchEngine:
             # nomination preserves a valid future plan under the store lock.
             scheduled=not stale_candidate_plan,
         )
-        usage = {num: entry.decision_value() for num, entry in entries.items()}
+        usage = self._decision_usage(entries)
 
         active_value = usage.get(current)
         active_headroom = oauth.account_headroom(
@@ -3125,7 +3206,7 @@ class AutoSwitchEngine:
             entries = self.switcher.usage_entries_by_account(
                 fetch=escalation_fetch
             )
-            usage = {num: entry.decision_value() for num, entry in entries.items()}
+            usage = self._decision_usage(entries)
 
         headroom = _headroom_by_account(usage, self._models, self._windows)
         return entries, usage, headroom
@@ -3195,6 +3276,12 @@ class AutoSwitchEngine:
             # nulls then runs the wrong legs. Record it directly so the
             # reader never has to guess.
             state["leftTrigger"] = trigger
+            if trigger == "credit-fallback":
+                state["creditFallbackParked"] = number
+                state["creditFallbackParkedSwitch"] = self._last_switch_stamp()
+            else:
+                state.pop("creditFallbackParked", None)
+                state.pop("creditFallbackParkedSwitch", None)
             atomic_write_json(self.state_path, state)
 
         self._emit(
@@ -3208,6 +3295,28 @@ class AutoSwitchEngine:
         return TickOutcome.SWITCHED
 
     # -- helpers --------------------------------------------------------------
+
+    def _decision_usage(self, entries: Mapping[str, UsageEntry]) -> dict:
+        """Each account's decision value, with ``autoswitch.weeklyCaps``
+        applied: a capped account's 7d window reads 100% at its cap, so every
+        gate leaves it before the cap and none lands on it past it."""
+        caps = weekly_cap_map(self._decision_caps)
+        return {
+            num: weekly_capped(entry.decision_value(), caps.get(str(num)))
+            for num, entry in entries.items()
+        }
+
+    def _uncapped_spent(self, entry: UsageEntry | None) -> bool:
+        """At its real limit, not only at a ``weeklyCaps`` cap."""
+        value = entry.decision_value() if entry is not None else None
+        h = oauth.account_headroom(
+            value if isinstance(value, dict) else None, self._models, self._windows
+        )
+        return h is not None and h <= 0
+
+    def _last_switch_stamp(self) -> str | None:
+        """sequence.json's ``lastSwitchAt``: every ccswap switch, by hand or not, moves it."""
+        return (self.switcher._get_sequence_data() or {}).get("lastSwitchAt")
 
     def _in_cooldown(self, state: dict, *, now: float | None = None) -> bool:
         if now is None:
@@ -3333,6 +3442,7 @@ class AutoSwitchEngine:
             effective_model_names(self.settings),
             self._windows,
             gate_thresholds=gates.overrides or None,
+            weekly_caps=self.settings.weekly_caps,
         )
 
     def _active_gates(self) -> GateThresholds:

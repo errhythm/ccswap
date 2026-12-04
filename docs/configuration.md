@@ -23,8 +23,11 @@ ccswap config set autoswitch.model Fable   # per-model switching (see "auto"); F
 ccswap config set autoswitch.threshold5h 85 # 5h gate; unset inherits autoswitch.threshold
 ccswap config set autoswitch.threshold7d 70 # weekly gate, independent of the 5h one
 ccswap config set autoswitch.modelThresholds Fable=40  # Fable gate; Fable=40,Opus=60 for several
+ccswap config set autoswitch.weeklyCaps 3=60  # auto-switch treats slot 3 as full at 60% of its week
+ccswap config set autoswitch.codexThreshold 85  # Codex Weekly gate on its own (unset: threshold7d)
 ccswap config set autoswitch.weeklyThreshold 97  # 7d/model gate when threshold7d/modelThresholds are unset
 ccswap config set autoswitch.homeAccount you@work.com  # auto-switch returns here once it recovers (number or email)
+ccswap config set autoswitch.creditFallback 3  # once every account is spent, use slot 3's extra-usage credits (number or email)
 ccswap config set autoswitch.windows 5h    # switch on the session window only; 7d for weekly-only, both to reset
 ccswap config set autoswitch.warmupFiveHour true  # opt-in Claude warming; uses quota
 ccswap config set autoswitch.codexWarmup true  # opt-in Codex warming in ccswap codex auto; uses quota

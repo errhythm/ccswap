@@ -9065,3 +9065,214 @@ class TestRefreshAhead:
             outcome = harness.tick_with_usage(self._USAGE)
         ahead.assert_not_called()
         assert outcome is TickOutcome.NO_ACTION
+
+
+class TestWeeklyCaps:
+    """``autoswitch.weeklyCaps``: a slot counts as full at part of its 7d."""
+
+    @staticmethod
+    def _usage(five_hour: float, seven_day: float) -> dict:
+        return {"five_hour": {"pct": five_hour}, "seven_day": {"pct": seven_day}}
+
+    @pytest.mark.parametrize("caps, outcome", [
+        (None, TickOutcome.NO_ACTION),
+        ("1=55", TickOutcome.SWITCHED),  # 50 of 55 reads as 91%
+    ])
+    def test_the_active_account_leaves_at_its_cap(self, harness, caps, outcome):
+        harness.settings = replace(harness.settings, weekly_caps=caps)
+        harness.engine = harness._make_engine()
+        assert harness.tick_with_usage({
+            "1": self._usage(10, 50), "2": self._usage(10, 10), "3": self._usage(30, 10),
+        }) is outcome
+
+    def test_a_capped_account_past_its_cap_is_never_a_target(self, harness):
+        harness.settings = replace(harness.settings, weekly_caps="2=50")
+        harness.engine = harness._make_engine()
+        outcome = harness.tick_with_usage({
+            "1": self._usage(95, 10), "2": self._usage(0, 50), "3": self._usage(40, 10),
+        })
+        assert outcome is TickOutcome.SWITCHED
+        assert harness.active_number() == 3
+
+
+class TestCreditFallback:
+    """``autoswitch.creditFallback``: once every account is spent, park on an
+    account with extra-usage credits."""
+
+    @staticmethod
+    def _usage(pct: float, spend: float | None = None) -> dict:
+        value = {"five_hour": {"pct": pct}, "seven_day": {"pct": 0.0}}
+        if spend is not None:
+            value["spend"] = {"used": 4.0, "limit": 10.0, "pct": spend}
+        return value
+
+    @pytest.fixture
+    def h(self, harness):
+        harness.settings = replace(harness.settings, credit_fallback="c@example.com")
+        harness.engine = harness._make_engine()
+        return harness
+
+    def _switches(self, h) -> list[str]:
+        return [e.trigger for e in h.events if isinstance(e, SwitchEvent)]
+
+    def _park(self, h) -> None:
+        assert h.tick_with_usage({
+            "1": self._usage(100), "2": self._usage(100), "3": self._usage(100, 40),
+        }) is TickOutcome.SWITCHED
+        assert h.active_number() == 3
+        assert self._switches(h) == ["credit-fallback"]
+        assert h.state()["creditFallbackParked"] == "3"
+
+    def test_parks_on_the_fallback_when_every_account_is_spent(self, h):
+        self._park(h)
+
+    def test_a_slot_number_names_the_fallback_too(self, h):
+        h.settings = replace(h.settings, credit_fallback="3")
+        h.engine = h._make_engine()
+        self._park(h)
+
+    @pytest.mark.parametrize("spend", [100, None])
+    def test_no_park_without_spend_room(self, h, spend):
+        assert h.tick_with_usage({
+            "1": self._usage(100), "2": self._usage(100), "3": self._usage(100, spend),
+        }) is TickOutcome.BLOCKED
+        assert "all-exhausted" in h.kinds()
+        assert h.active_number() == 1
+
+    def test_no_park_while_a_peer_has_headroom(self, h):
+        assert h.tick_with_usage({
+            "1": self._usage(100), "2": self._usage(97), "3": self._usage(100, 40),
+        }) is TickOutcome.SWITCHED
+        assert h.active_number() == 2
+        assert self._switches(h) == ["at-limit"]
+
+    def test_no_park_on_a_disabled_fallback(self, h):
+        h.switcher.set_account_disabled("3", True)
+        assert h.tick_with_usage({
+            "1": self._usage(100), "2": self._usage(100), "3": self._usage(100, 40),
+        }) is TickOutcome.BLOCKED
+        assert "all-exhausted" in h.kinds()
+        assert h.active_number() == 1
+
+    def test_parked_it_ignores_a_peer_with_a_sliver_of_room(self, h):
+        self._park(h)
+        assert h.tick_with_usage({
+            "1": self._usage(100), "2": self._usage(85), "3": self._usage(100, 50),
+        }) is TickOutcome.NO_ACTION
+        assert h.active_number() == 3
+        assert h.events[-1] == NoSwitchEvent(
+            reason="on-credit-fallback",
+            detail="using extra-usage credits until another account has room",
+        )
+
+    def test_parked_it_leaves_for_a_peer_below_the_hysteresis_bar(self, h):
+        self._park(h)
+        assert h.tick_with_usage({
+            "1": self._usage(100), "2": self._usage(79), "3": self._usage(100, 50),
+        }) is TickOutcome.SWITCHED
+        assert h.active_number() == 2
+        assert self._switches(h) == ["credit-fallback", "at-limit"]
+        assert "creditFallbackParked" not in h.state()
+
+    def test_spent_credits_end_the_park(self, h):
+        self._park(h)
+        assert h.tick_with_usage({
+            "1": self._usage(100), "2": self._usage(85), "3": self._usage(100, 100),
+        }) is TickOutcome.SWITCHED
+        assert h.active_number() == 2
+
+    def test_credits_running_out_ends_the_park_even_without_a_switch(self, h):
+        self._park(h)
+        h.tick_with_usage({
+            "1": self._usage(100), "2": self._usage(100), "3": self._usage(100, 100),
+        })
+        assert h.active_number() == 3
+        assert "creditFallbackParked" not in h.state()
+        # Credits topped up before any quota came back: the old park stays over.
+        assert h.tick_with_usage({
+            "1": self._usage(100), "2": self._usage(85), "3": self._usage(100, 10),
+        }) is TickOutcome.SWITCHED
+        assert h.active_number() == 2
+
+    def test_an_unreadable_reading_keeps_the_park(self, h):
+        self._park(h)
+        h.tick_with_usage({
+            "1": self._usage(100), "2": self._usage(100), "3": USAGE_TOKEN_EXPIRED,
+        })
+        assert h.state()["creditFallbackParked"] == "3"
+        # Readable again: the park still holds against a peer at 85%.
+        assert h.tick_with_usage({
+            "1": self._usage(100), "2": self._usage(85), "3": self._usage(100, 50),
+        }) is TickOutcome.NO_ACTION
+        assert h.active_number() == 3
+
+    def test_reached_by_normal_rotation_it_is_an_ordinary_account(self, h):
+        assert h.tick_with_usage({
+            "1": self._usage(100), "2": self._usage(100), "3": self._usage(50, 40),
+        }) is TickOutcome.SWITCHED
+        assert h.active_number() == 3
+        assert h.tick_with_usage({
+            "1": self._usage(100), "2": self._usage(90), "3": self._usage(100, 40),
+        }) is TickOutcome.SWITCHED
+        assert h.active_number() == 2
+        assert self._switches(h) == ["at-limit", "at-limit"]
+
+    def test_a_manual_switch_away_ends_the_park(self, h):
+        self._park(h)
+        h.switcher.switch_to("2", json_output=True)
+        h.tick_with_usage({
+            "1": self._usage(100), "2": self._usage(50), "3": self._usage(100, 40),
+        })
+        assert "creditFallbackParked" not in h.state()
+
+    @pytest.fixture(autouse=True)
+    def _ticking_switch_stamps(self, monkeypatch):
+        """``lastSwitchAt`` has one-second resolution; give each switch its own."""
+        stamps = iter(range(10_000))
+        monkeypatch.setattr(
+            "ccswap.switcher.get_timestamp", lambda: f"2026-12-04T10:00:00.{next(stamps):04d}Z"
+        )
+
+    def test_switching_away_and_back_between_ticks_ends_the_park(self, h):
+        self._park(h)
+        h.switcher.switch_to("2", json_output=True)
+        h.switcher.switch_to("3", json_output=True)
+        assert h.tick_with_usage({
+            "1": self._usage(100), "2": self._usage(85), "3": self._usage(100, 50),
+        }) is TickOutcome.SWITCHED
+        assert h.active_number() == 2
+        assert "creditFallbackParked" not in h.state()
+
+    def test_a_park_written_by_another_engine_mid_tick_survives(self, h):
+        self._park(h)
+        h.switcher.switch_to("2", json_output=True)
+        original = h.engine._mutate_state
+
+        def reparked_first(mutator):
+            # A cron --once parks on 3 again after this tick read the state.
+            h.switcher.switch_to("3", json_output=True)
+            stamp = h.engine._last_switch_stamp()
+            h.engine._mutate_state = original
+            original(lambda st: st.update(
+                creditFallbackParked="3", creditFallbackParkedSwitch=stamp,
+            ))
+            return original(mutator)
+
+        h.engine._mutate_state = reparked_first
+        h.tick_with_usage({
+            "1": self._usage(100), "2": self._usage(50), "3": self._usage(100, 40),
+        })
+        assert h.state()["creditFallbackParked"] == "3"
+
+    def test_a_weekly_cap_does_not_make_the_fallback_spent(self, h):
+        h.settings = replace(h.settings, weekly_caps="3=50")
+        h.engine = h._make_engine()
+        capped = {
+            "five_hour": {"pct": 10.0}, "seven_day": {"pct": 60.0},
+            "spend": {"used": 4.0, "limit": 10.0, "pct": 40},
+        }
+        assert h.tick_with_usage({
+            "1": self._usage(100), "2": self._usage(100), "3": capped,
+        }) is TickOutcome.BLOCKED
+        assert "all-exhausted" in h.kinds()
+        assert h.active_number() == 1

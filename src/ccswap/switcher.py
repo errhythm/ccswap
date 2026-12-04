@@ -107,6 +107,7 @@ from ccswap.settings import (
     load_usage_settings,
     parse_window_selection,
     settings_stamp,
+    weekly_cap_map,
 )
 from ccswap.usage_store import (
     FetchRecord,
@@ -616,6 +617,7 @@ class ClaudeAccountSwitcher:
         ) = None
         # None = not pinned (read the file). {} = pinned, no per-gate overrides.
         self._poll_gate_overrides: dict[str, float] | None = None
+        self._poll_weekly_caps: dict[str, float] | None = None
         # (settings mtime, the usage section) — see _usage_settings.
         self._usage_settings_cache: tuple[float | None, UsageSettings] | None = None
 
@@ -2409,6 +2411,7 @@ class ClaudeAccountSwitcher:
         models: tuple[str, ...],
         account_windows: tuple[str, ...] = ("5h", "7d"),
         gate_thresholds: dict[str, float] | None = None,
+        weekly_caps: str | None = None,
     ) -> None:
         """Pin the threshold/models/account_windows poll planning keys on (set
         by a hosted auto engine so cadence follows its effective, CLI-merged
@@ -2416,9 +2419,11 @@ class ClaudeAccountSwitcher:
 
         ``gate_thresholds`` is the lowercased label → pct map of gates that
         do not inherit ``threshold`` (empty/None = every gate shares it).
+        ``weekly_caps`` is the engine's ``autoswitch.weeklyCaps``.
         """
         self._poll_inputs_override = (threshold, models, account_windows)
         self._poll_gate_overrides = dict(gate_thresholds or {})
+        self._poll_weekly_caps = weekly_cap_map(weekly_caps)
 
     def clear_poll_policy_inputs(self) -> None:
         """Drop the hosted engine's pin so poll planning falls back to the
@@ -2427,11 +2432,13 @@ class ClaudeAccountSwitcher:
         engine it belonged to is gone."""
         self._poll_inputs_override = None
         self._poll_gate_overrides = None
+        self._poll_weekly_caps = None
 
     def _load_poll_inputs(
         self,
-    ) -> tuple[float, tuple[str, ...], tuple[str, ...], dict[str, float]]:
-        """Threshold, model names, account windows, and per-gate overrides.
+    ) -> tuple[float, tuple[str, ...], tuple[str, ...], dict[str, float], dict[str, float]]:
+        """Threshold, model names, account windows, per-gate overrides, and
+        ``autoswitch.weeklyCaps`` by slot.
 
         The hosting engine's pin wins when present; otherwise the settings
         file, reloaded only when it changes (one stat per pass). Model names
@@ -2440,7 +2447,10 @@ class ClaudeAccountSwitcher:
         """
         if self._poll_inputs_override is not None:
             threshold, models, windows = self._poll_inputs_override
-            return threshold, models, windows, dict(self._poll_gate_overrides or {})
+            return (
+                threshold, models, windows, dict(self._poll_gate_overrides or {}),
+                dict(self._poll_weekly_caps or {}),
+            )
         mtime = settings_stamp(self.backup_dir)
         if self._poll_inputs_cache is not None and self._poll_inputs_cache[0] == mtime:
             return self._poll_inputs_cache[1]
@@ -2450,6 +2460,7 @@ class ClaudeAccountSwitcher:
             effective_model_names(loaded),
             parse_window_selection(loaded.windows),
             gate_thresholds(loaded).overrides,
+            weekly_cap_map(loaded.weekly_caps),
         )
         self._poll_inputs_cache = (mtime, inputs)
         return inputs
@@ -2459,7 +2470,7 @@ class ClaudeAccountSwitcher:
         poll planning: the hosting engine's pinned values when present, else
         the settings file (reloaded only when it changes — one stat per
         pass)."""
-        threshold, models, windows, _gates = self._load_poll_inputs()
+        threshold, models, windows, _gates, _caps = self._load_poll_inputs()
         return threshold, models, windows
 
     def _usage_settings(self) -> UsageSettings:
@@ -6741,7 +6752,9 @@ class ClaudeAccountSwitcher:
         # of autoswitch.windows: excluding a window here would make polling
         # itself blind to it, not just the switch decision, and users can
         # still see the ignored window's usage in `ccswap list`.
-        threshold, models, _account_windows, gate_overrides = self._load_poll_inputs()
+        threshold, models, account_windows, gate_overrides, caps = self._load_poll_inputs()
+        if "7d" not in account_windows:
+            caps = {}  # autoswitch.windows 5h: the weekly cap doesn't count, so it can't steer cadence
         plans: dict[str, tuple[float | None, float | None]] = {}
         for num, rec in records.items():
             if rec.sentinel is not None or rec.error is not None:
@@ -6752,8 +6765,11 @@ class ClaudeAccountSwitcher:
                 prev_interval_s=before.poll_interval_s if before else None,
                 # The fetched reading: a status-line overlay is seconds old and
                 # would hide the movement that sets the cadence.
-                prev_usage=before.fetched_last_good if before else None,
-                new_usage=rec.usage,
+                # weeklyCaps: a capped account nears its switch line sooner.
+                prev_usage=poll_policy.weekly_capped(
+                    before.fetched_last_good if before else None, caps.get(num)
+                ),
+                new_usage=poll_policy.weekly_capped(rec.usage, caps.get(num)),
                 is_active=bool(info_by_num[num][4]),
                 threshold=threshold,
                 models=models,

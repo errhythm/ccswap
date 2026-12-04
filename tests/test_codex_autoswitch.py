@@ -587,3 +587,32 @@ def test_all_exhausted_reports_the_earliest_recovery(tmp_path, second, expected)
     assert engine.tick() is TickOutcome.BLOCKED
     assert events[-1].kind == "all-exhausted"
     assert events[-1].earliest_reset_at == expected
+
+
+@pytest.mark.parametrize("codex_threshold, outcome", [
+    (None, TickOutcome.NO_ACTION),  # threshold7d 98: 85% weekly is fine
+    (80, TickOutcome.SWITCHED),
+])
+def test_codex_threshold_gates_codex_weekly_on_its_own(
+    tmp_path, monkeypatch, codex_threshold, outcome
+):
+    monkeypatch.setattr("ccswap.codex.is_codex_running", lambda: False)
+    switcher = FakeCodexSwitcher(tmp_path, (
+        _weekly_account("1", 10, 3000, active=True, weekly_pct=85),
+        _weekly_account("2", 10, 2000, weekly_pct=10),
+    ))
+    settings = AutoSwitchSettings(
+        threshold=90, threshold_7d=98, codex_threshold=codex_threshold
+    )
+    engine = CodexAutoSwitchEngine(
+        switcher, settings, lambda e: None, dry_run=True, clock=lambda: 1000
+    )
+    assert engine.tick() is outcome
+
+
+def test_codex_threshold_leaves_antigravity_on_threshold7d():
+    from ccswap.codex_autoswitch import _codex_gates
+
+    settings = AutoSwitchSettings(threshold_7d=98, codex_threshold=80)
+    assert _codex_gates(settings, "codex")["weekly"] == 80
+    assert _codex_gates(settings, "agy")["weekly"] == 98

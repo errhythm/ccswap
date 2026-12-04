@@ -44,13 +44,16 @@ def _ref(number: str, email: str) -> dict:
     return {"number": int(number), "email": email}
 
 
-def _codex_gates(settings: AutoSwitchSettings) -> dict[str, float]:
+def _codex_gates(settings: AutoSwitchSettings, provider: str = "codex") -> dict[str, float]:
     # Claude's 7d gate maps to Codex Weekly; model gates do not apply to Codex.
-    return {
+    gates = {
         ("weekly" if label == "7d" else label): pct
         for label, pct in gate_thresholds(settings).overrides.items()
         if label in ("5h", "7d")
     }
+    if provider == "codex" and settings.codex_threshold is not None:
+        gates["weekly"] = float(settings.codex_threshold)
+    return gates
 
 
 def _weekly_reset(usage: dict | None, now: float) -> float | None:
@@ -260,7 +263,7 @@ class CodexAutoSwitchEngine:
                 )
             )
             return TickOutcome.NO_ACTION
-        overrides = _codex_gates(self.settings)
+        overrides = _codex_gates(self.settings, self.PROVIDER)
         policy = {
             number: self._binding_pct(value, now, overrides)
             for number, value in usage.items()

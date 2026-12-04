@@ -1296,12 +1296,18 @@ def build_usage_result(data: dict) -> dict | None:
     eu = data.get("extra_usage")
     if eu and eu.get("is_enabled"):
         # Claude Code returns nullable used_credits, monthly_limit, and utilization
-        # (monthly_limit=None = unlimited). All three are needed to render the spend
-        # line, so when any is null skip just the spend entry; five_hour/seven_day
-        # go through unchanged.
+        # (monthly_limit=None = unlimited). The spend line needs a used amount and
+        # a limit, so without either skip just the spend entry; five_hour/seven_day
+        # go through unchanged. utilization is null before any credit is spent, so
+        # it is worked out from the two amounts then.
         used_credits = eu.get("used_credits")
         monthly_limit = eu.get("monthly_limit")
         utilization = eu.get("utilization")
+        if utilization is None and used_credits is not None and monthly_limit:
+            try:
+                utilization = float(used_credits) / float(monthly_limit) * 100
+            except (TypeError, ValueError):
+                pass
         if used_credits is not None and monthly_limit is not None and utilization is not None:
             try:
                 spend_entry: dict = {

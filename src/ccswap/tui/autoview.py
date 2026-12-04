@@ -29,8 +29,9 @@ from ccswap.autoswitch import (
     AutoSwitchEngine,
     AutoSwitchEvent,
     binding_pct,
+    weekly_capped,
 )
-from ccswap.codex_autoswitch import CodexAutoSwitchEngine
+from ccswap.codex_autoswitch import CodexAutoSwitchEngine, _codex_gates
 from ccswap.i18n import localize_bindings, mark
 from ccswap.models import AccountsSnapshot
 from ccswap.oauth import window_reset_passed
@@ -42,6 +43,7 @@ from ccswap.settings import (
     parse_model_names,
     parse_model_thresholds,
     parse_window_selection,
+    weekly_cap_map,
 )
 from ccswap.tui import data
 from ccswap.tui.modals import ConfirmModal
@@ -387,8 +389,11 @@ class AutoScreen(Screen):
             self.app.gettext(" · threshold {percentage}").format(percentage=mode.switch_point(self._settings.threshold)),
             style=palette.accent if self._adjusting else "",
         )
+        weekly = self._settings.threshold_7d
+        if self.provider == "codex" and self._settings.codex_threshold is not None:
+            weekly = self._settings.codex_threshold  # Codex's own weekly gate
         gates = (
-            ("5h", self._settings.threshold_5h), ("7d", self._settings.threshold_7d),
+            ("5h", self._settings.threshold_5h), ("7d", weekly),
             *parse_model_thresholds(self._settings.model_thresholds),
         )
         overrides = " ".join(f"{name} {mode.switch_point(pct)}" for name, pct in gates if pct is not None)
@@ -588,25 +593,26 @@ class AutoScreen(Screen):
             overrides = gate_thresholds(self._settings).overrides
         else:
             models = parse_model_names(self._settings.model) if self._settings else ()
-            overrides = {}
+            # The Codex engine's own gates, codexThreshold included.
+            overrides = _codex_gates(self._settings, self.provider) if self._settings else {}
         windows = (
             parse_window_selection(self._settings.windows)
             if self._settings
             else ("5h", "7d")
         )
+        # Claude's weekly caps, as the engine applies them (``_decision_usage``).
+        caps = weekly_cap_map(self._settings.weekly_caps) if claude else {}
         ranked: list[tuple[float, str]] = []  # (sort key: pct used, number)
         lines: dict[str, Text] = {}
         for acc in snap.accounts:
             if acc.number == active_number or not acc.switchable:
                 continue
             pct = binding_pct(
-                current_windows(acc.usage.last_good),
+                weekly_capped(current_windows(acc.usage.last_good), caps.get(str(acc.number))),
                 models,
                 windows,
                 gate_thresholds=overrides or None,
-                default_threshold=self._settings.threshold
-                if claude and overrides
-                else None,
+                default_threshold=self._settings.threshold if overrides else None,
             )
             entry = Text()
             entry.append(f"\n  {acc.number:>2}  ", style=palette.foreground)

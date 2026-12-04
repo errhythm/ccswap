@@ -90,10 +90,16 @@ class AutoSwitchSettings:
     # weekly window, and a model like Fable can each have their own wall.
     threshold_5h: float | None = None
     threshold_7d: float | None = None
+    # Codex's Weekly gate on its own. None uses threshold_7d, which is tuned
+    # for Claude's two windows; Antigravity keeps threshold_7d either way.
+    codex_threshold: float | None = None
     # "Fable=40" or "Fable=40,Opus=70". Named models become gates even when
     # absent from ``model``; a model listed in ``model`` without an entry
     # here still uses ``threshold``.
     model_thresholds: str | None = None
+    # "3=60": slot 3 counts as full once its 7d window reaches 60%, for an
+    # account you share or borrow. Decisions only; the display keeps 60%.
+    weekly_caps: str | None = None
     # Real, quota-consuming Haiku requests; deliberately opt-in.
     warmup_five_hour: bool = False
     # Real, quota-consuming Codex requests; separate so Claude-only users
@@ -107,6 +113,9 @@ class AutoSwitchSettings:
     # below every gate by ``hysteresis_pct`` and never proactively leaves it
     # while it is below its gates. None = no preferred account.
     home_account: str | None = None
+    # Account to move to once every account is spent, while it has extra-usage
+    # credits left. Stored like ``home_account``. None = off.
+    credit_fallback: str | None = None
     # Also switch the shared Antigravity login from ``ccswap auto``, using the
     # same threshold, gates, cooldown and strategy on its Gemini quota.
     # Opt-in like Codex auto-switching.
@@ -420,8 +429,16 @@ SETTING_SPECS: dict[str, SettingSpec] = {
             help="Claude 7d and Codex Weekly gate; unset uses autoswitch.threshold",
         ),
         SettingSpec(
+            "autoswitch", "codexThreshold", "codex_threshold", "optional_float", 1.0, 99.9,
+            help="Codex Weekly gate on its own; unset uses autoswitch.threshold7d",
+        ),
+        SettingSpec(
             "autoswitch", "modelThresholds", "model_thresholds", "model_thresholds",
             help="Per-model gates, e.g. Fable=40 or Fable=40,Opus=70 (each 1-99.9)",
+        ),
+        SettingSpec(
+            "autoswitch", "weeklyCaps", "weekly_caps", "model_thresholds",
+            help="Treat an account as full at part of its weekly limit, e.g. 3=60 (slot=pct)",
         ),
         SettingSpec(
             "autoswitch", "antigravity", "antigravity", "bool",
@@ -434,6 +451,10 @@ SETTING_SPECS: dict[str, SettingSpec] = {
         SettingSpec(
             "autoswitch", "homeAccount", "home_account", "string",
             help="Account to return to once it recovers (email; 'config set' accepts a number or email)",
+        ),
+        SettingSpec(
+            "autoswitch", "creditFallback", "credit_fallback", "string",
+            help="Account with extra-usage credits to use once every account is spent (number or email)",
         ),
         SettingSpec(
             "ui", "theme", "theme", "choice", choices=("dark", "light", "auto"),
@@ -714,6 +735,17 @@ def _format_pct(pct: float) -> str:
     return str(int(pct)) if float(pct).is_integer() else str(pct)
 
 
+def _is_slot_name(name: str) -> bool:
+    # ASCII only: "²".isdigit() is True, but int("²") raises.
+    return name.isascii() and name.isdigit()
+
+
+def weekly_cap_map(value: str | None) -> dict[str, float]:
+    """``autoswitch.weeklyCaps`` as slot -> cap pct (non-slot names dropped)."""
+    # "03" names slot 3: slots are stored and looked up without leading zeros.
+    return {str(int(name)): pct for name, pct in parse_model_thresholds(value) if _is_slot_name(name)}
+
+
 def parse_model_thresholds(value: str | None) -> tuple[tuple[str, float], ...]:
     """Lenient ``"Fable=40, Opus=70"`` parse for load time.
 
@@ -767,16 +799,19 @@ def with_model_threshold(
     return format_model_thresholds(tuple(kept))
 
 
-def parse_model_thresholds_strict(raw_value: str) -> str:
+def parse_model_thresholds_strict(
+    raw_value: str, dotted: str = "autoswitch.modelThresholds", example: str = "Fable=40"
+) -> str:
     """CLI parse: every pair must be ``Name=PCT`` inside the threshold band.
 
-    Returns the canonical ``Fable=40,Opus=70`` spelling.
+    Returns the canonical ``Fable=40,Opus=70`` spelling. ``dotted`` and
+    ``example`` name the key in errors (``autoswitch.weeklyCaps`` uses it too).
     """
     value = raw_value.strip()
     if not value:
         raise ConfigError(
-            "autoswitch.modelThresholds expects Name=PCT pairs (e.g. Fable=40); "
-            "use 'ccswap config unset autoswitch.modelThresholds' to clear it"
+            f"{dotted} expects Name=PCT pairs (e.g. {example}); "
+            f"use 'ccswap config unset {dotted}' to clear it"
         )
     lo, hi = _pct_bounds()
     parsed: list[tuple[str, float]] = []
@@ -787,26 +822,26 @@ def parse_model_thresholds_strict(raw_value: str) -> str:
             continue
         if "=" not in piece:
             raise ConfigError(
-                "autoswitch.modelThresholds expects Name=PCT pairs "
-                f"(e.g. Fable=40), got '{piece}'"
+                f"{dotted} expects Name=PCT pairs "
+                f"(e.g. {example}), got '{piece}'"
             )
         name, raw = piece.split("=", 1)
         name = name.strip()
         if not name:
             raise ConfigError(
-                "autoswitch.modelThresholds expects Name=PCT pairs "
-                f"(e.g. Fable=40), got '{piece}'"
+                f"{dotted} expects Name=PCT pairs "
+                f"(e.g. {example}), got '{piece}'"
             )
         try:
             pct = float(raw.strip())
         except ValueError:
             raise ConfigError(
-                "autoswitch.modelThresholds expects a number after '=', "
+                f"{dotted} expects a number after '=', "
                 f"got '{piece}'"
             ) from None
         if not lo <= pct <= hi:
             raise ConfigError(
-                "autoswitch.modelThresholds percentages must be between "
+                f"{dotted} percentages must be between "
                 f"{format_setting_value(lo)} and {format_setting_value(hi)}, "
                 f"got '{piece}'"
             )
@@ -817,7 +852,7 @@ def parse_model_thresholds_strict(raw_value: str) -> str:
         parsed.append((name, pct))
     if not parsed:
         raise ConfigError(
-            "autoswitch.modelThresholds expects Name=PCT pairs (e.g. Fable=40)"
+            f"{dotted} expects Name=PCT pairs (e.g. {example})"
         )
     return format_model_thresholds(tuple(parsed))
 
@@ -1408,6 +1443,13 @@ def parse_setting_value(spec: SettingSpec, raw_value: str):
             )
         return value
     if spec.kind == "model_thresholds":
+        if spec.dotted == "autoswitch.weeklyCaps":
+            value = parse_model_thresholds_strict(raw_value, spec.dotted, "3=60")
+            if not all(_is_slot_name(name) for name, _ in parse_model_thresholds(value)):
+                raise ConfigError(
+                    f"{spec.dotted} names accounts by slot number, e.g. 3=60"
+                )
+            return value
         return parse_model_thresholds_strict(raw_value)
     kind = "float" if spec.kind == "optional_float" else spec.kind
     try:
