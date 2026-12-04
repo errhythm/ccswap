@@ -9,8 +9,7 @@ plus a heartbeat every ``HEARTBEAT_S`` so "held steady" differs from "nobody
 checked". ``prev`` is the time of the account's previous check, which dates
 the use behind a change. Recording never raises into the caller.
 
-``read_rows`` and ``project`` back ``ccswap history``. The idea comes from
-realiti4/claude-swap#537 (MIT); this is a fresh implementation.
+``read_rows`` and ``project`` back ``ccswap history``.
 """
 
 from __future__ import annotations
