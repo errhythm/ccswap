@@ -342,7 +342,7 @@ SENTINEL_NOTES = {
     USAGE_FOREIGN_CREDENTIAL: "live credential belongs to another account — a switch repairs it",
     USAGE_API_KEY: "API key (no quota)",
     USAGE_KEYCHAIN_UNAVAILABLE: "keychain unavailable — locked or in use; try again",
-    USAGE_RELOGIN_REQUIRED: "re-login needed — refresh token dead; log in with Claude Code, then run: ccswap add",
+    USAGE_RELOGIN_REQUIRED: "re-login needed — refresh token dead; run: ccswap relogin <num> (active account: /login, then ccswap add)",
 }
 
 
@@ -4768,6 +4768,105 @@ class ClaudeAccountSwitcher:
         if migrate_from:
             print(f"{dimmed(f'Moved from slot {migrate_from} → {slot}')}")
         print(f"{accent('Added')} Account {account_num}: {current_email} {muted(f'[{tag}]')}")
+
+    def relogin_account(self, identifier: str) -> None:
+        """Renew a saved account's login without switching to it.
+
+        Runs ``claude auth login`` in a throwaway ``CLAUDE_CONFIG_DIR`` under
+        the backup dir, checks that the new login is the slot's email and org
+        and that its token resolves to that account, then saves it to the slot.
+        The live login is never touched, so the active account is refused: its
+        login belongs to Claude Code (``/login`` there, then ``ccswap add``).
+        The temporary profile and its Keychain entry are removed either way.
+        """
+        import subprocess
+        import tempfile
+
+        from ccswap.session import (
+            delete_macos_keychain_entry,
+            read_config_dir_credentials,
+            read_session_identity,
+        )
+
+        self._refuse_session_shell()
+        if not self.sequence_file.exists():
+            raise ConfigError("No accounts are managed yet")
+        account_num, email, org_uuid = self.resolve_account(identifier)
+        stored = oauth.extract_oauth_data(self._read_account_credentials(account_num, email) or "")
+        if self._account_kind(account_num) == "api_key" or oauth.is_setup_token(stored):
+            raise ConfigError(
+                f"Account {account_num} holds a token, not a login. "
+                f"Replace it with `ccswap add-token --slot {account_num}`."
+            )
+        slot_uuid = (self._get_sequence_data() or {}).get("accounts", {}).get(account_num, {}).get("uuid", "")
+        live = self._get_current_identity_triple()
+        if live is not None and (live[0], live[1]) == (email, org_uuid):
+            raise ConfigError(
+                f"Account {account_num} is the active login. Run /login in "
+                f"Claude Code as {email}, then `ccswap add`."
+            )
+        claude = shutil.which("claude")
+        if not claude:
+            raise ConfigError("Claude Code (`claude`) is not on the PATH")
+
+        self._setup_directories()
+        profile = Path(tempfile.mkdtemp(prefix="relogin-", dir=self.backup_dir))
+        try:
+            env = dict(os.environ, CLAUDE_CONFIG_DIR=str(profile))
+            # The Keychain entry must follow the throwaway profile, never the live one.
+            env.pop("CLAUDE_SECURESTORAGE_CONFIG_DIR", None)
+            print(f"Sign in as {accent(email)} in the browser window Claude Code opens.")
+            result = subprocess.run([claude, "auth", "login", "--email", email], env=env)
+            if result.returncode != 0:
+                raise ConfigError(
+                    f"`claude auth login` exited with {result.returncode}. "
+                    f"Account {account_num} was not changed."
+                )
+            signed_in = read_session_identity(profile)
+            if signed_in != (email, org_uuid):
+                who = f"{signed_in[0]} ({signed_in[1] or 'personal'})" if signed_in else "no readable account"
+                raise ValidationError(
+                    f"That login is {who}, not account {account_num} "
+                    f"({email}). Account {account_num} was not changed."
+                )
+            # Claude Code saves a macOS login to the Keychain even when
+            # ccswap's own backend is the file; the profile is new, so no stale seed.
+            creds = read_config_dir_credentials(
+                str(profile), strict_keychain=self._store._keychain_platform(),
+                use_keychain=self.platform == Platform.MACOS,
+            )
+            oauth_data = oauth.extract_oauth_data(creds) if creds else None
+            if not oauth_data or not oauth_data.get("refreshToken"):
+                raise CredentialReadError(
+                    f"The new login left no readable credential. "
+                    f"Account {account_num} was not changed."
+                )
+            creds = self._reject_foreign_credential_capture(creds, email, org_uuid, slot_uuid or "")
+            with FileLock(self.lock_file):
+                # The slot may have been removed or reused during the browser login.
+                data = self._get_sequence_data() or {}
+                record = data.get("accounts", {}).get(account_num) or {}
+                if (record.get("email"), record.get("organizationUuid", "") or "") != (email, org_uuid):
+                    raise ConfigError(
+                        f"Account {account_num} changed during the login. Nothing was saved."
+                    )
+                # Switched to meanwhile: the old login is live, and the next
+                # switch away would write it back over this one.
+                if self._live_identity_matches(email, org_uuid):
+                    raise ConfigError(
+                        f"Account {account_num} became the active login during the "
+                        f"sign-in. Nothing was saved; run /login in Claude Code as "
+                        f"{email}, then `ccswap add`."
+                    )
+                self._write_account_credentials(account_num, email, creds)
+                self._usage_store.clear_dead_token(
+                    [account_num], {account_num: (email, org_uuid)}
+                )
+        finally:
+            delete_macos_keychain_entry(profile)
+            shutil.rmtree(profile, ignore_errors=True)
+        self._logger.info(f"Renewed the login for account {account_num}: {email}")
+        print(f"{accent('Renewed the login')} for Account {account_num} ({email}).")
 
     def add_account_from_token(
         self,
@@ -9517,6 +9616,16 @@ class ClaudeAccountSwitcher:
                 delete_macos_keychain_entry(d)
             removed_items.append(
                 f"Session profiles: {', '.join(d.name for d in session_dirs)}"
+            )
+        # Left by a `relogin` whose terminal was closed mid sign-in.
+        relogin_dirs = sorted(self.backup_dir.glob("relogin-*")) if self.backup_dir.is_dir() else []
+        if relogin_dirs:
+            from ccswap.session import delete_macos_keychain_entry
+
+            for d in relogin_dirs:
+                delete_macos_keychain_entry(d)
+            removed_items.append(
+                f"Unfinished relogin profiles: {', '.join(d.name for d in relogin_dirs)}"
             )
 
         # Remove backup directory

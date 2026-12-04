@@ -16,7 +16,7 @@
 - Account credentials stored securely using platform-appropriate methods
 - Switches (manual and automatic) hold Claude Code's own credential locks while writing, so a swap never interleaves with a token refresh
 - Auto-switch can refresh the active Claude login before Claude Code's own refresh window, so many parallel sessions don't all refresh at once (opt-in, `autoswitch.refreshAheadMinutes`, see [auto-switching](auto-switching.md#optional-refresh-ahead-of-expiry))
-- Auto-switch freshens a target's token before activating it, and quarantines accounts whose refresh token has died (recover by re-adding it with `ccswap add --slot N`, or by replacing its stored credentials from a known-good export — a plain `ccswap import backup.cswap` replaces dead-token slots automatically)
+- Auto-switch freshens a target's token before activating it, and quarantines accounts whose refresh token has died (recover with `ccswap relogin N`, by re-adding it with `ccswap add --slot N`, or by replacing its stored credentials from a known-good export — a plain `ccswap import backup.cswap` replaces dead-token slots automatically)
 - Usage numbers refresh every few minutes — faster for an account being used or close to switching, slower for idle ones — keeping ccswap comfortably inside Anthropic's rate limits however many dashboards you keep open on a machine. An age note like `· 6m ago` just means the next scheduled check hasn't come yet, not that something is stuck.
 - Codex usage checks refresh inactive saved logins when possible; running Codex sessions must be restarted after a Codex account switch
 

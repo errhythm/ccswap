@@ -66,6 +66,7 @@ _SUBCOMMAND_FLAGS = {
     "rm": "--remove-account",
     "disable": "--disable-account",
     "enable": "--enable-account",
+    "relogin": "--relogin-account",
     "export": "--export",
     "import": "--import",
     "import-usage": "--import-usage",
@@ -2070,6 +2071,7 @@ Commands:
   %(prog)s add                        add the current account
   %(prog)s add-token [TOKEN|-]        register a setup-token or API key
   %(prog)s remove <num|email>         remove an account
+  %(prog)s relogin <num|email>        renew a saved account's login without switching
   %(prog)s disable <num|email>        hold an account out of auto-rotation
   %(prog)s enable <num|email>         return a disabled account to rotation
   %(prog)s standby <num|email>        use an account only when no regular one qualifies
@@ -2307,6 +2309,11 @@ The original flag spellings (%(prog)s --switch, %(prog)s --list, ...) keep worki
         help=argparse.SUPPRESS,
     )
     group.add_argument(
+        "--relogin-account",
+        metavar="NUM|EMAIL",
+        help=argparse.SUPPRESS,
+    )
+    group.add_argument(
         "--list",
         action="store_true",
         help=argparse.SUPPRESS,
@@ -2394,6 +2401,7 @@ The original flag spellings (%(prog)s --switch, %(prog)s --list, ...) keep worki
         or args.remove_account is not None
         or args.disable_account is not None
         or args.enable_account is not None
+        or args.relogin_account is not None
         or args.switch_to is not None
         or args.export is not None
         or args.import_ is not None
@@ -2413,6 +2421,7 @@ The original flag spellings (%(prog)s --switch, %(prog)s --list, ...) keep worki
         ("remove", "NUM|EMAIL", args.remove_account),
         ("disable", "NUM|EMAIL", args.disable_account),
         ("enable", "NUM|EMAIL", args.enable_account),
+        ("relogin", "NUM|EMAIL", args.relogin_account),
         ("switch", "NUM|EMAIL", args.switch_to),
         ("export", "PATH", args.export),
         ("import", "PATH", args.import_),
@@ -2528,6 +2537,8 @@ The original flag spellings (%(prog)s --switch, %(prog)s --list, ...) keep worki
             switcher.set_account_disabled(args.disable_account, True)
         elif args.enable_account is not None:
             switcher.set_account_disabled(args.enable_account, False)
+        elif args.relogin_account is not None:
+            switcher.relogin_account(args.relogin_account)
         elif args.list:
             payload = _list_dispatch(switcher, args)
         elif args.switch:
