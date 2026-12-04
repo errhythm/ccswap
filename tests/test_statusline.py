@@ -151,6 +151,12 @@ def test_stale_cached_bars_are_dimmed(backup):
     path.write_text(json.dumps(table))
     assert "\033[2;" in statusline.render(no_rates, statusline.DARK, backup)
     assert "\033[2;" not in statusline.render(SAMPLE, statusline.DARK, backup)  # live figures never are
+    # A fresh status-line reading laid over the old fetch is as old as the reading.
+    table["accounts"]["2"]["live"] = {"at": NOW - 10, "five_hour": {"pct": 45.0, "resets_at": "2030-01-01T00:00:00+00:00"}}
+    path.write_text(json.dumps(table))
+    lines = statusline.render(no_rates, statusline.DARK, backup).splitlines()
+    assert "45%" in plain(lines[-3]) and "\033[2;" not in lines[-3]  # 5h: the reading
+    assert "60%" in plain(lines[-2]) and "\033[2;" in lines[-2]  # 7d: still the old fetch
 
 
 def test_weekly_pace_marker(backup):
@@ -182,6 +188,7 @@ def test_width_counts_emoji_as_two_columns():
     assert statusline._width("✍️ 4%") == 5
     assert statusline._width("⏱ 1m") == 5
     assert statusline._width("\033[38;2;1;2;3m━━\033[0m") == 2
+    assert statusline._width("cafe\u0301") == 4  # a decomposed é: the accent adds no column
 
 
 def test_no_ccswap_state_still_renders(tmp_path):

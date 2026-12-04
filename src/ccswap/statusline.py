@@ -30,7 +30,7 @@ from ccswap.locking import FileLock
 from ccswap.quota_display import QuotaDisplay
 from ccswap.settings import atomic_write_json, load_ui_settings
 from ccswap.tui.data import present_alias, present_email
-from ccswap.usage_store import LIVE_WINDOWS, STALE_OK_S, UsageStore
+from ccswap.usage_store import LIVE_WINDOWS, STALE_OK_S, UsageEntry, UsageStore
 
 # Palette: tui/theme.py (hex constants copied; that module imports textual,
 # which a statusline must never pay for). Keep in sync with it.
@@ -87,8 +87,8 @@ def _width(text: str) -> int:
     """Terminal columns of colored text: escapes take none, emoji and wide characters two."""
     cols = 0
     for ch in _ANSI.sub("", text):
-        if ch == "\ufe0f":
-            continue  # the variation selector rides on the emoji already counted as 2
+        if unicodedata.category(ch) in ("Mn", "Me", "Cf"):
+            continue  # combining marks, the emoji variation selector, joiners: no column of their own
         o = ord(ch)
         wide = unicodedata.east_asian_width(ch) in "WF" or 0x2300 <= o <= 0x23FF or 0x2600 <= o <= 0x27BF
         cols += 2 if wide else 1
@@ -189,8 +189,7 @@ class _Account:
     num: str
     label: str
     usage: dict | None  # cached last-good usage dict
-    fetched_at: float | None = None
-    age_s: float | None = None
+    entry: UsageEntry | None = None
 
 
 def _session_login() -> list[str]:
@@ -233,7 +232,7 @@ def _accounts(
         usage = entry.last_good
         alias = present_alias(rec.get("alias") or "", mask=mask)
         label = alias or present_email(rec.get("email") or "", mask=mask)
-        acct = _Account(num, label, usage, entry.fetched_at, entry.age_s)
+        acct = _Account(num, label, usage, entry)
         if num == active_num:
             active = acct
         elif not rec.get("disabled") and usage:
@@ -265,6 +264,15 @@ def _rate_line(
     if reset:
         line += f" {_c(p.muted, '⟳')} {_c(p.fg, _clock(reset, with_date))}"
     return line
+
+
+def _measured_at(entry: UsageEntry | None, key: str) -> float | None:
+    """When the shown figure for ``key`` was read: the status-line reading laid
+    over the fetch for that window (``usage_store._overlay_live``), else the fetch."""
+    if entry is None:
+        return None
+    live = entry.live or {}
+    return _num(live.get("at")) if isinstance(live.get(key), dict) else entry.fetched_at
 
 
 def _ahead(pct: float, reset: float | None, measured_at: float | None) -> bool:
@@ -376,8 +384,8 @@ def render(
             if pct is not None and reset and oauth.window_reset_passed(win):
                 bars.append(_passed_line(label, reset, True, p))
                 continue
-            measured_at = active.fetched_at if active else None
-            stale = active is not None and active.age_s is not None and active.age_s > STALE_OK_S
+            measured_at = _measured_at(active.entry if active else None, key)
+            stale = measured_at is not None and time.time() - measured_at > STALE_OK_S
         if pct is not None:
             # Pace is weekly only: a 5h window starts "ahead" almost by definition (issue #125).
             ahead = key == "seven_day" and _ahead(pct, reset, measured_at)
