@@ -1813,6 +1813,13 @@ class TestAdopt:
         assert store.adopt({"1": (USAGE, 0.0)}, IDENT) == {"1"}
         assert store.entries(IDENT)["1"].last_good == {**USAGE, **banked}
 
+    def test_with_banked_resets_off_drops_them(self, store, clock):
+        banked = {"reset_credits": {"available": 1}, "reset_credits_checked_at": 5.0}
+        store.record({"1": FetchRecord(usage={**USAGE, **banked})}, IDENT)
+        clock.advance(10)
+        assert store.adopt({"1": ({**USAGE, **banked}, 0.0)}, IDENT, banked_resets=False) == {"1"}
+        assert store.entries(IDENT)["1"].last_good == USAGE
+
     def test_never_downgrades_a_newer_local_reading(self, store, clock):
         local = {"five_hour": {"pct": 60.0}}
         store.record({"1": FetchRecord(usage=local)}, IDENT)

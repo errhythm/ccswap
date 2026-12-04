@@ -1349,6 +1349,7 @@ class UsageStore:
         readings: dict[str, tuple[dict, float]],
         identities: dict[str, Identity],
         hold_s: float | None = None,
+        banked_resets: bool = True,
     ) -> set[str]:
         """Merge measurements another machine took for the same accounts.
 
@@ -1377,7 +1378,8 @@ class UsageStore:
         too old to act on, and a producer that stops renewing it gets ordinary
         collection back when it lapses. The latest hold replaces an earlier
         one, so ``hold_s`` 0 lifts it; ``None`` leaves it as it is. Returns
-        the slots whose ``lastGood`` was replaced.
+        the slots whose ``lastGood`` was replaced. ``banked_resets`` False
+        (``usage.resetGrants`` off) drops banked resets from what is adopted.
         """
         if not readings:
             return set()
@@ -1392,7 +1394,10 @@ class UsageStore:
             if stored is None or fetched_at > stored:
                 # An import never carries this machine's banked-reset check;
                 # dropping it would send the 6-hourly ask on the next poll.
-                usage = oauth.carry_banked_resets(usage, row.get("lastGood"))
+                if banked_resets:
+                    usage = oauth.carry_banked_resets(usage, row.get("lastGood"))
+                else:
+                    usage = {k: v for k, v in usage.items() if k not in oauth.BANKED_RESET_KEYS}
                 fresh.append((num, identities[num], usage, stored, fetched_at))
                 row["lastGood"] = usage
                 row["fetchedAt"] = fetched_at

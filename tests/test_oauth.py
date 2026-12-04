@@ -2702,17 +2702,23 @@ class TestBankedResets:
         data = {"five_hour": {"utilization": 5.0, "resets_at": None}, "cedar_ember": block}
         assert "reset_credits" not in oauth.build_usage_result(data)
 
+    @pytest.fixture(autouse=True)
+    def _fresh_asks(self, monkeypatch):
+        monkeypatch.setattr(oauth, "_reset_grants_asked", {})
+
     @staticmethod
     def _creds() -> str:
         return json.dumps({"claudeAiOauth": {
             "accessToken": "tok", "refreshToken": "r", "expiresAt": 4_000_000_000_000,
         }})
 
-    def _fetch(self, last_usage, *, enabled=True, version="2.1.336", now=1_796_000_000.0):
+    def _fetch(self, last_usage, *, enabled=True, version="2.1.336", now=1_796_000_000.0, fail=False):
         seen = []
 
         def urlopen(req, timeout):
             seen.append((req.full_url, req.get_header("User-agent")))
+            if fail:
+                raise urllib.error.HTTPError(req.full_url, 429, "Too Many Requests", {}, None)
             body = {"five_hour": {"utilization": 5.0, "resets_at": None}}
             if "cedar_ember=1" in req.full_url:
                 body["cedar_ember"] = self.BLOCK
@@ -2729,8 +2735,18 @@ class TestBankedResets:
                 "1", "a@b.c", self._creds(), is_active=False,
                 last_usage=last_usage, reset_grants=enabled,
             )
-        assert outcome.error is None
+        assert (outcome.error is not None) == fail
         return outcome.usage, seen
+
+    def test_a_failed_ask_waits_out_the_interval_too(self):
+        _, seen = self._fetch(None, fail=True)
+        assert "cedar_ember=1" in seen[0][0]
+        later = 1_796_000_000.0 + 30
+        usage, seen = self._fetch(None, now=later)
+        assert seen == [("https://api.anthropic.com/api/oauth/usage", USER_AGENT)]
+        assert "reset_credits" not in usage
+        _, seen = self._fetch(None, now=1_796_000_000.0 + oauth.RESET_GRANTS_INTERVAL_S)
+        assert "cedar_ember=1" in seen[0][0]
 
     def test_asks_as_claude_code_then_carries_until_six_hours_pass(self):
         first, seen = self._fetch(None)

@@ -1605,7 +1605,12 @@ def try_fetch_usage_for_account(
     now = time.time()
     # Without Claude Code to name, nothing is asked and nothing is carried.
     resets_on = bool(reset_grants and claude_code_version())
-    ask_resets = resets_on and _reset_grants_due(last_usage, now)
+    asked_key = (account_num, email)
+    ask_resets = resets_on and _reset_grants_due(
+        last_usage, now, _reset_grants_asked.get(asked_key)
+    )
+    if ask_resets:
+        _reset_grants_asked[asked_key] = now
 
     def result(data: dict) -> UsageOutcome:
         return UsageOutcome(
@@ -1719,13 +1724,25 @@ def try_fetch_usage_for_account(
         return UsageOutcome(None, error=kind, retry_after_s=retry_after)
 
 
-def _reset_grants_due(last_usage: dict | None, now: float) -> bool:
+# (slot, email) -> when this process last asked for banked resets, answered or not.
+_reset_grants_asked: dict[tuple[str, str], float] = {}
+
+
+def _reset_grants_due(
+    last_usage: dict | None, now: float, asked_at: float | None = None
+) -> bool:
     """Due after the interval, or sooner once the earliest banked reset the
-    last answer reported expires, so a spent count is not shown for hours."""
-    if not isinstance(last_usage, dict):
-        return True
-    checked = last_usage.get("reset_credits_checked_at")
+    last answer reported expires, so a spent count is not shown for hours.
+
+    ``asked_at`` is this process's last ask. One newer than the stored answer
+    failed, and it waits out the interval too: retrying it at every backoff
+    would repeat the request every 30 seconds."""
+    checked = last_usage.get("reset_credits_checked_at") if isinstance(last_usage, dict) else None
     if isinstance(checked, bool) or not isinstance(checked, (int, float)):
+        checked = None
+    if asked_at is not None and (checked is None or asked_at > checked):
+        return not 0 <= now - asked_at < RESET_GRANTS_INTERVAL_S
+    if checked is None:
         return True
     if not 0 <= now - checked < RESET_GRANTS_INTERVAL_S:
         return True
