@@ -735,10 +735,15 @@ def _format_pct(pct: float) -> str:
     return str(int(pct)) if float(pct).is_integer() else str(pct)
 
 
+def _is_slot_name(name: str) -> bool:
+    # ASCII only: "²".isdigit() is True, but int("²") raises.
+    return name.isascii() and name.isdigit()
+
+
 def weekly_cap_map(value: str | None) -> dict[str, float]:
     """``autoswitch.weeklyCaps`` as slot -> cap pct (non-slot names dropped)."""
     # "03" names slot 3: slots are stored and looked up without leading zeros.
-    return {str(int(name)): pct for name, pct in parse_model_thresholds(value) if name.isdigit()}
+    return {str(int(name)): pct for name, pct in parse_model_thresholds(value) if _is_slot_name(name)}
 
 
 def parse_model_thresholds(value: str | None) -> tuple[tuple[str, float], ...]:
@@ -1440,7 +1445,7 @@ def parse_setting_value(spec: SettingSpec, raw_value: str):
     if spec.kind == "model_thresholds":
         if spec.dotted == "autoswitch.weeklyCaps":
             value = parse_model_thresholds_strict(raw_value, spec.dotted, "3=60")
-            if not all(name.isdigit() for name, _ in parse_model_thresholds(value)):
+            if not all(_is_slot_name(name) for name, _ in parse_model_thresholds(value)):
                 raise ConfigError(
                     f"{spec.dotted} names accounts by slot number, e.g. 3=60"
                 )

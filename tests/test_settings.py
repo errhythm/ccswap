@@ -1115,6 +1115,13 @@ class TestWeeklyCaps:
 
         assert weekly_cap_map("03=60, 5=80") == {"3": 60.0, "5": 80.0}
 
+    def test_a_non_ascii_digit_is_refused_and_skipped(self, tmp_path: Path):
+        from ccswap.settings import set_setting, weekly_cap_map
+
+        assert weekly_cap_map("\u00b2=60, 3=70") == {"3": 70.0}
+        with pytest.raises(ConfigError, match="slot number"):
+            set_setting(tmp_path, "autoswitch.weeklyCaps", "\u00b2=60")
+
     def test_slot_pairs_are_saved_and_loaded(self, tmp_path: Path):
         from ccswap.settings import load_settings, set_setting
 
