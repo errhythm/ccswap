@@ -9225,15 +9225,37 @@ class TestCreditFallback:
         })
         assert "creditFallbackParked" not in h.state()
 
+    @pytest.fixture(autouse=True)
+    def _ticking_switch_stamps(self, monkeypatch):
+        """``lastSwitchAt`` has one-second resolution; give each switch its own."""
+        stamps = iter(range(10_000))
+        monkeypatch.setattr(
+            "ccswap.switcher.get_timestamp", lambda: f"2026-12-04T10:00:00.{next(stamps):04d}Z"
+        )
+
+    def test_switching_away_and_back_between_ticks_ends_the_park(self, h):
+        self._park(h)
+        h.switcher.switch_to("2", json_output=True)
+        h.switcher.switch_to("3", json_output=True)
+        assert h.tick_with_usage({
+            "1": self._usage(100), "2": self._usage(85), "3": self._usage(100, 50),
+        }) is TickOutcome.SWITCHED
+        assert h.active_number() == 2
+        assert "creditFallbackParked" not in h.state()
+
     def test_a_park_written_by_another_engine_mid_tick_survives(self, h):
         self._park(h)
         h.switcher.switch_to("2", json_output=True)
         original = h.engine._mutate_state
 
         def reparked_first(mutator):
-            # A cron --once parks on 3 again after this tick read the active account.
+            # A cron --once parks on 3 again after this tick read the state.
             h.switcher.switch_to("3", json_output=True)
+            stamp = h.engine._last_switch_stamp()
             h.engine._mutate_state = original
+            original(lambda st: st.update(
+                creditFallbackParked="3", creditFallbackParkedSwitch=stamp,
+            ))
             return original(mutator)
 
         h.engine._mutate_state = reparked_first

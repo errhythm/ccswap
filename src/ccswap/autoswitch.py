@@ -1516,23 +1516,26 @@ class AutoSwitchEngine:
             return TickOutcome.NO_ACTION
 
         parked_on = state.get("creditFallbackParked")
+        parked_switch = state.get("creditFallbackParkedSwitch")
         if parked_on is not None and (
             parked_on != current
+            # Switched away and back by hand between ticks: the same slot, a newer switch.
+            or parked_switch != self._last_switch_stamp()
             or self._clears_gates(usage.get(current), headroom.get(current), settings.threshold)
             or _credits_confirmed_out(usage.get(current))
         ):
             # Left by hand, back under its gates on free quota, or out of
             # credits: the park is over, and a later credit top-up must not revive it.
             stale, parked_on = parked_on, None
-            left = stale != current
             if not self.dry_run:
                 def end_park(s: dict) -> None:
-                    if s.get("creditFallbackParked") != stale:
-                        return
-                    # Another engine (a cron --once) may have parked on it again since we read.
-                    if left and self.switcher.current_account_number() == stale:
+                    # Another engine (a cron --once) may have parked again since we read.
+                    if (s.get("creditFallbackParked"), s.get("creditFallbackParkedSwitch")) != (
+                        stale, parked_switch
+                    ):
                         return
                     s.pop("creditFallbackParked")
+                    s.pop("creditFallbackParkedSwitch", None)
 
                 state = self._mutate_state(end_park)
 
@@ -3275,8 +3278,10 @@ class AutoSwitchEngine:
             state["leftTrigger"] = trigger
             if trigger == "credit-fallback":
                 state["creditFallbackParked"] = number
+                state["creditFallbackParkedSwitch"] = self._last_switch_stamp()
             else:
                 state.pop("creditFallbackParked", None)
+                state.pop("creditFallbackParkedSwitch", None)
             atomic_write_json(self.state_path, state)
 
         self._emit(
@@ -3308,6 +3313,10 @@ class AutoSwitchEngine:
             value if isinstance(value, dict) else None, self._models, self._windows
         )
         return h is not None and h <= 0
+
+    def _last_switch_stamp(self) -> str | None:
+        """sequence.json's ``lastSwitchAt``: every ccswap switch, by hand or not, moves it."""
+        return (self.switcher._get_sequence_data() or {}).get("lastSwitchAt")
 
     def _in_cooldown(self, state: dict, *, now: float | None = None) -> bool:
         if now is None:
