@@ -31,6 +31,12 @@ Antigravity has its own switch, `autoswitch.antigravityWarmup`; see
 The fixed prompt is `Reply OK.`, using the `haiku` model alias and one turn;
 Claude Code's normal request overhead still applies. It does not create
 additional quota or promise that every model-specific window will start.
+The request runs through `claude -p` signed in with that account's plan, so
+it counts against the plan's usage limits and is not billed at API rates
+([Anthropic: Agent SDK and `claude -p` with your plan](https://support.claude.com/en/articles/15036540-use-the-claude-agent-sdk-with-your-claude-plan)).
+Each account gets at most one warmup request per five hours. If the request
+fails, ccswap logs `warmup unconfirmed` (or `warmup skipped or failed` when it
+times out) and still waits the five hours.
 
 While enabled, each auto check looks at cached readings (at most once a minute)
 and sends at most one warmup request per check. Normal usage polling and its
