@@ -295,6 +295,62 @@ def test_menubar_login_switch_respects_an_existing_cli_registration(tmp_path):
         launchctl.assert_not_called()
 
 
+def _stub_service_management(monkeypatch, status):
+    """Fake Foundation/ServiceManagement; returns the paths the status lookup received."""
+    import types
+
+    seen = []
+    foundation = types.SimpleNamespace(NSURL=types.SimpleNamespace(fileURLWithPath_=lambda p: ("url", p)))
+
+    def status_for(url):
+        seen.append(url[1])
+        return status
+
+    sm = types.SimpleNamespace(
+        SMAppService=types.SimpleNamespace(statusForLegacyURL_=status_for),
+        SMAppServiceStatusEnabled=1,
+        SMAppServiceStatusRequiresApproval=2,
+    )
+    monkeypatch.setitem(sys.modules, "Foundation", foundation)
+    monkeypatch.setitem(sys.modules, "ServiceManagement", sm)
+    return seen
+
+
+@pytest.mark.parametrize(("status", "expected"), [(1, "on"), (2, "requiresApproval")])
+def test_menubar_login_status_maps_the_native_approval_state(tmp_path, monkeypatch, status, expected):
+    monkeypatch.setattr(launch_agent.sys, "platform", "darwin")
+    path = launch_agent.plist_path(home=tmp_path)
+    path.parent.mkdir(parents=True)
+    path.write_bytes(b"")
+    seen = _stub_service_management(monkeypatch, status)
+    assert launch_agent.menubar_login_status(tmp_path) == expected
+    assert seen == [str(path)]
+
+
+def test_menubar_login_status_without_the_native_api_trusts_the_plist(tmp_path, monkeypatch):
+    monkeypatch.setattr(launch_agent.sys, "platform", "darwin")
+    path = launch_agent.plist_path(home=tmp_path)
+    path.parent.mkdir(parents=True)
+    path.write_bytes(b"")
+    monkeypatch.setitem(sys.modules, "ServiceManagement", None)  # import raises ImportError
+    assert launch_agent.menubar_login_status(tmp_path) == "on"
+
+
+def test_menubar_login_status_is_off_without_a_plist_and_never_asks_macos(tmp_path, monkeypatch):
+    monkeypatch.setattr(launch_agent.sys, "platform", "darwin")
+    seen = _stub_service_management(monkeypatch, 2)
+    assert launch_agent.menubar_login_status(tmp_path) == "off"
+    assert seen == []
+
+
+@pytest.mark.skipif(sys.platform != "darwin", reason="real ServiceManagement framework")
+def test_menubar_login_status_names_exist_in_the_real_framework():
+    # The stubs above can't catch a renamed selector or constant; the real module can.
+    sm = pytest.importorskip("ServiceManagement")
+    assert callable(sm.SMAppService.statusForLegacyURL_)
+    assert sm.SMAppServiceStatusRequiresApproval == 2
+
+
 def test_install_writes_the_plist_and_bootstraps_it(tmp_path):
     with patch.object(launch_agent.subprocess, "run") as run:
         run.side_effect = _router({"print": _completed(1)})
