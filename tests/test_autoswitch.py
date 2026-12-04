@@ -9181,6 +9181,19 @@ class TestCreditFallback:
         }) is TickOutcome.SWITCHED
         assert h.active_number() == 2
 
+    def test_credits_running_out_ends_the_park_even_without_a_switch(self, h):
+        self._park(h)
+        h.tick_with_usage({
+            "1": self._usage(100), "2": self._usage(100), "3": self._usage(100, 100),
+        })
+        assert h.active_number() == 3
+        assert "creditFallbackParked" not in h.state()
+        # Credits topped up before any quota came back: the old park stays over.
+        assert h.tick_with_usage({
+            "1": self._usage(100), "2": self._usage(85), "3": self._usage(100, 10),
+        }) is TickOutcome.SWITCHED
+        assert h.active_number() == 2
+
     def test_reached_by_normal_rotation_it_is_an_ordinary_account(self, h):
         assert h.tick_with_usage({
             "1": self._usage(100), "2": self._usage(100), "3": self._usage(50, 40),

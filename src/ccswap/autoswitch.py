@@ -51,6 +51,7 @@ from pathlib import Path
 from typing import ClassVar
 
 from ccswap import oauth, poll_policy
+from ccswap.poll_policy import weekly_capped
 from ccswap.exceptions import ClaudeSwitchError, LockError
 from ccswap.json_output import SCHEMA_VERSION, USAGE_TOKEN_EXPIRED
 from ccswap.locking import FileLock
@@ -69,8 +70,8 @@ from ccswap.settings import (
     gate_thresholds,
     load_usage_settings,
     log_unrecognized_keys,
-    parse_model_thresholds,
     parse_window_selection,
+    weekly_cap_map,
 )
 from ccswap.switcher import ClaudeAccountSwitcher
 from ccswap.usage_store import (
@@ -617,15 +618,6 @@ def _window_pcts(
 _limiting_reset_ts = poll_policy.limiting_reset_ts
 _earliest_future_reset_ts = poll_policy.earliest_future_reset_ts
 _parse_reset_ts = poll_policy.parse_reset_ts
-
-
-def weekly_capped(value: dict | str | None, cap: float | None) -> dict | str | None:
-    """``value`` with its 7d ``pct`` scaled so ``cap`` reads as 100%."""
-    window = value.get("seven_day") if isinstance(value, dict) else None
-    pct = window.get("pct") if isinstance(window, dict) else None
-    if cap is None or isinstance(pct, bool) or not isinstance(pct, (int, float)):
-        return value
-    return {**value, "seven_day": {**window, "pct": min(100.0, pct * 100.0 / cap)}}
 
 
 def _spend_has_room(value: dict | str | None) -> bool:
@@ -1521,8 +1513,10 @@ class AutoSwitchEngine:
         if parked_on is not None and (
             parked_on != current
             or self._clears_gates(usage.get(current), headroom.get(current), settings.threshold)
+            or not _spend_has_room(usage.get(current))
         ):
-            # Left by hand, or back under its gates on free quota: the park is over.
+            # Left by hand, back under its gates on free quota, or out of
+            # credits: the park is over, and a later credit top-up must not revive it.
             stale, parked_on = parked_on, None
             left = stale != current
             if not self.dry_run:
@@ -3295,10 +3289,7 @@ class AutoSwitchEngine:
         """Each account's decision value, with ``autoswitch.weeklyCaps``
         applied: a capped account's 7d window reads 100% at its cap, so every
         gate leaves it before the cap and none lands on it past it."""
-        caps = {
-            name: pct for name, pct in parse_model_thresholds(self._decision_caps)
-            if name.isdigit()
-        }
+        caps = weekly_cap_map(self._decision_caps)
         return {
             num: weekly_capped(entry.decision_value(), caps.get(str(num)))
             for num, entry in entries.items()
@@ -3436,6 +3427,7 @@ class AutoSwitchEngine:
             effective_model_names(self.settings),
             self._windows,
             gate_thresholds=gates.overrides or None,
+            weekly_caps=self.settings.weekly_caps,
         )
 
     def _active_gates(self) -> GateThresholds:

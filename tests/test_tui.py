@@ -247,6 +247,7 @@ class FakeSwitcher:
         models: tuple[str, ...],
         account_windows: tuple[str, ...] = ("5h", "7d"),
         gate_thresholds: dict | None = None,
+        weekly_caps: str | None = None,
     ) -> None:
         self._poll_inputs_override = (threshold, models, account_windows)
         self._poll_gate_overrides = gate_thresholds

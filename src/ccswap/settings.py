@@ -735,6 +735,11 @@ def _format_pct(pct: float) -> str:
     return str(int(pct)) if float(pct).is_integer() else str(pct)
 
 
+def weekly_cap_map(value: str | None) -> dict[str, float]:
+    """``autoswitch.weeklyCaps`` as slot -> cap pct (non-slot names dropped)."""
+    return {name: pct for name, pct in parse_model_thresholds(value) if name.isdigit()}
+
+
 def parse_model_thresholds(value: str | None) -> tuple[tuple[str, float], ...]:
     """Lenient ``"Fable=40, Opus=70"`` parse for load time.
 

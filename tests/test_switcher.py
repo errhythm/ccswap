@@ -2311,6 +2311,28 @@ class TestListAccountsUsage:
         assert entry.next_poll_at is not None
         assert entry.next_poll_at < time_mod.time() + 86_400.0
 
+    @pytest.mark.parametrize("caps, urgent", [(None, False), ("1=50", True)])
+    def test_weekly_caps_reach_the_poll_planner(
+        self, temp_home: Path, mock_claude_config: Path, caps, urgent
+    ):
+        """A capped account nears its switch line sooner, so it is polled
+        at the urgent cadence sooner."""
+        from ccswap import poll_policy
+
+        switcher = ClaudeAccountSwitcher()
+        switcher.set_poll_policy_inputs(90.0, (), weekly_caps=caps)
+        usage = {"five_hour": {"pct": 5}, "seven_day": {"pct": 44}}
+        before = MagicMock(
+            fetched_last_good={"five_hour": {"pct": 5}, "seven_day": {"pct": 34}},
+            poll_interval_s=180.0,
+        )
+        before.recent_429.return_value = False
+        plans = switcher._plans_after_fetch(
+            {"1": FetchRecord(usage=usage)}, {"1": before}, {"1": (None, None, None, None, True)}
+        )
+        _next_at, interval = plans["1"]
+        assert (interval == poll_policy.URGENT_INTERVAL_S) is urgent
+
     def test_replan_new_active_pulls_candidate_plan_to_floor(
         self, temp_home: Path, mock_claude_config: Path
     ):
