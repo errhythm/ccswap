@@ -1992,6 +1992,21 @@ class TestGuards:
         assert block_real_keychain.get_password(service, account) is None
         assert not seeded_switcher.backup_dir.exists()
 
+    def test_purge_sweeps_an_unfinished_relogin_profile(
+        self, seeded_switcher, monkeypatch, block_real_keychain
+    ):
+        profile = seeded_switcher.backup_dir / "relogin-abc123"
+        profile.mkdir()
+        service = keychain_service_name(profile)
+        account = session_mod._keychain_account_name()
+        block_real_keychain.set_password(service, account, "creds")
+
+        monkeypatch.setattr("builtins.input", lambda *a: "y")
+        seeded_switcher.purge()
+
+        assert block_real_keychain.get_password(service, account) is None
+        assert not seeded_switcher.backup_dir.exists()
+
     def test_switch_warns_on_live_target_but_completes(
         self, seeded_switcher, monkeypatch, capsys
     ):

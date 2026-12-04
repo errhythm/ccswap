@@ -2584,6 +2584,10 @@ class TestDisableEnableDispatch:
         switcher = self._run(["enable", "user@example.com"])
         switcher.set_account_disabled.assert_called_once_with("user@example.com", False)
 
+    def test_relogin_subcommand_forwards(self):
+        switcher = self._run(["relogin", "dev"])
+        switcher.relogin_account.assert_called_once_with("dev")
+
     def test_legacy_disable_flag_forwards(self):
         switcher = self._run(["--disable-account", "3"])
         switcher.set_account_disabled.assert_called_once_with("3", True)
@@ -2625,6 +2629,7 @@ class TestEmptyValueArguments:
             ["remove", ""],
             ["disable", ""],
             ["enable", ""],
+            ["relogin", ""],
             ["switch", ""],
             ["export", ""],
             ["import", ""],
