@@ -387,8 +387,11 @@ class AutoScreen(Screen):
             self.app.gettext(" · threshold {percentage}").format(percentage=mode.switch_point(self._settings.threshold)),
             style=palette.accent if self._adjusting else "",
         )
+        weekly = self._settings.threshold_7d
+        if self.provider == "codex" and self._settings.codex_threshold is not None:
+            weekly = self._settings.codex_threshold  # Codex's own weekly gate
         gates = (
-            ("5h", self._settings.threshold_5h), ("7d", self._settings.threshold_7d),
+            ("5h", self._settings.threshold_5h), ("7d", weekly),
             *parse_model_thresholds(self._settings.model_thresholds),
         )
         overrides = " ".join(f"{name} {mode.switch_point(pct)}" for name, pct in gates if pct is not None)

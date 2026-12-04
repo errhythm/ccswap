@@ -63,6 +63,7 @@ class TestConfigList:
             "autoswitch.windows",
             "autoswitch.threshold5h",
             "autoswitch.threshold7d",
+            "autoswitch.codexThreshold",
             "autoswitch.modelThresholds",
             "autoswitch.antigravity",
             "autoswitch.antigravityWarmup",

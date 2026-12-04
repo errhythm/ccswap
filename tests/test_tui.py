@@ -2695,6 +2695,28 @@ class TestAutoScreen:
             saved = _json.loads((tmp_path / "settings.json").read_text())
             assert "threshold" not in saved["autoswitch"]
 
+    async def test_codex_summary_shows_codex_threshold_once_set(
+        self, tmp_path, fake_engine
+    ):
+        import json as _json
+
+        from textual.widgets import Static
+
+        (tmp_path / "settings.json").write_text(_json.dumps({
+            "schemaVersion": 1,
+            "autoswitch": {"threshold7d": 98, "codexThreshold": 80},
+        }))
+        claude = FakeSwitcher([make_account(1, active=True)], tmp_path)
+        codex = FakeSwitcher([make_account(7, active=True)], tmp_path)
+        app = make_app(claude, codex)
+        async with app.run_test(size=(100, 40)) as pilot:
+            await settle(pilot)
+            await menu_select(pilot, "auto")
+            await menu_select(pilot, "auto:codex")
+            await pilot.pause()
+            summary = app.screen.query_one("#auto-summary", Static).render().plain
+            assert "7d 80%" in summary and "98" not in summary
+
     async def test_candidates_ranked_by_headroom(self, tmp_path, fake_engine):
         fake = FakeSwitcher(
             [

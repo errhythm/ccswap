@@ -90,6 +90,9 @@ class AutoSwitchSettings:
     # weekly window, and a model like Fable can each have their own wall.
     threshold_5h: float | None = None
     threshold_7d: float | None = None
+    # Codex's Weekly gate on its own. None uses threshold_7d, which is tuned
+    # for Claude's two windows; Antigravity keeps threshold_7d either way.
+    codex_threshold: float | None = None
     # "Fable=40" or "Fable=40,Opus=70". Named models become gates even when
     # absent from ``model``; a model listed in ``model`` without an entry
     # here still uses ``threshold``.
@@ -418,6 +421,10 @@ SETTING_SPECS: dict[str, SettingSpec] = {
         SettingSpec(
             "autoswitch", "threshold7d", "threshold_7d", "optional_float", 1.0, 99.9,
             help="Claude 7d and Codex Weekly gate; unset uses autoswitch.threshold",
+        ),
+        SettingSpec(
+            "autoswitch", "codexThreshold", "codex_threshold", "optional_float", 1.0, 99.9,
+            help="Codex Weekly gate on its own; unset uses autoswitch.threshold7d",
         ),
         SettingSpec(
             "autoswitch", "modelThresholds", "model_thresholds", "model_thresholds",
