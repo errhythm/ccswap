@@ -7,6 +7,7 @@ import json
 import logging
 import os
 import ssl
+import time
 import urllib.error
 from datetime import datetime, timezone
 from unittest.mock import MagicMock, patch
@@ -533,6 +534,30 @@ class TestRefreshOAuthCredentials:
         assert seen_body["refresh_token"] == "old-refresh"
         assert seen_body["client_id"] == oauth.OAUTH_CLIENT_ID
         assert "scope" not in seen_body
+
+    @pytest.mark.parametrize("lifetime,expected", [
+        (86400, "new"), (None, "kept"), ("86400", "kept"), (True, "kept"), (0, "kept"),
+    ])
+    def test_refresh_updates_login_expiry_only_from_a_numeric_lifetime(self, lifetime, expected):
+        body = {"access_token": "a", "refresh_token": "r", "expires_in": 3600}
+        if lifetime is not None:
+            body["refresh_token_expires_in"] = lifetime
+        mock_response = MagicMock()
+        mock_response.read.return_value = json.dumps(body).encode()
+        mock_response.__enter__ = lambda s: s
+        mock_response.__exit__ = MagicMock(return_value=False)
+        creds = json.loads(self._make_credentials())
+        creds["claudeAiOauth"]["refreshTokenExpiresAt"] = 1_000
+        before = time.time()
+
+        with patch("ccswap.oauth.urllib.request.urlopen", return_value=mock_response):
+            refreshed = oauth.refresh_oauth_credentials(json.dumps(creds))
+
+        stored = json.loads(refreshed)["claudeAiOauth"]["refreshTokenExpiresAt"]
+        if expected == "kept":
+            assert stored == 1_000
+        else:
+            assert before + 86400 - 1 <= stored / 1000 <= time.time() + 86400
 
 
 class TestTryRefreshOAuthCredentials:
