@@ -29,6 +29,7 @@ from ccswap.autoswitch import (
     AutoSwitchEngine,
     AutoSwitchEvent,
     binding_pct,
+    weekly_capped,
 )
 from ccswap.codex_autoswitch import CodexAutoSwitchEngine
 from ccswap.i18n import localize_bindings, mark
@@ -597,13 +598,18 @@ class AutoScreen(Screen):
             if self._settings
             else ("5h", "7d")
         )
+        # Claude's weekly caps, as the engine applies them (``_decision_usage``).
+        caps = dict(
+            (name, pct) for name, pct in parse_model_thresholds(self._settings.weekly_caps)
+            if name.isdigit()
+        ) if claude else {}
         ranked: list[tuple[float, str]] = []  # (sort key: pct used, number)
         lines: dict[str, Text] = {}
         for acc in snap.accounts:
             if acc.number == active_number or not acc.switchable:
                 continue
             pct = binding_pct(
-                current_windows(acc.usage.last_good),
+                weekly_capped(current_windows(acc.usage.last_good), caps.get(str(acc.number))),
                 models,
                 windows,
                 gate_thresholds=overrides or None,

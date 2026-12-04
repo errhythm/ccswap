@@ -2737,6 +2737,29 @@ class TestAutoScreen:
                 "user2@example.com"
             )
 
+    async def test_candidates_apply_weekly_caps(self, tmp_path, fake_engine):
+        import json as _json
+
+        (tmp_path / "settings.json").write_text(_json.dumps({
+            "schemaVersion": 1, "autoswitch": {"weeklyCaps": "3=10"},
+        }))
+        fake = FakeSwitcher(
+            [
+                make_account(1, active=True, entry=make_entry(91.0, 20.0)),
+                make_account(2, entry=make_entry(40.0, 10.0)),
+                make_account(3, entry=make_entry(15.0, 9.0)),  # 9 of 10: 90%
+            ],
+            tmp_path,
+        )
+        app = make_app(fake)
+        async with app.run_test(size=(100, 40)) as pilot:
+            await self._open(pilot)
+            await settle(pilot)
+            from textual.widgets import Static
+
+            plain = app.screen.query_one("#candidates", Static).render().plain
+            assert plain.index("user2@example.com") < plain.index("user3@example.com")
+
     async def test_candidates_demote_and_mark_disabled_accounts(
         self, tmp_path, fake_engine
     ):

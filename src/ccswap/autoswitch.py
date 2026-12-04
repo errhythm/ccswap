@@ -69,6 +69,7 @@ from ccswap.settings import (
     gate_thresholds,
     load_usage_settings,
     log_unrecognized_keys,
+    parse_model_thresholds,
     parse_window_selection,
 )
 from ccswap.switcher import ClaudeAccountSwitcher
@@ -616,6 +617,15 @@ def _window_pcts(
 _limiting_reset_ts = poll_policy.limiting_reset_ts
 _earliest_future_reset_ts = poll_policy.earliest_future_reset_ts
 _parse_reset_ts = poll_policy.parse_reset_ts
+
+
+def weekly_capped(value: dict | str | None, cap: float | None) -> dict | str | None:
+    """``value`` with its 7d ``pct`` scaled so ``cap`` reads as 100%."""
+    window = value.get("seven_day") if isinstance(value, dict) else None
+    pct = window.get("pct") if isinstance(window, dict) else None
+    if cap is None or isinstance(pct, bool) or not isinstance(pct, (int, float)):
+        return value
+    return {**value, "seven_day": {**window, "pct": min(100.0, pct * 100.0 / cap)}}
 
 
 def _seven_day_reset_ts(usage: dict | str | None, now: float) -> float | None:
@@ -1838,7 +1848,7 @@ class AutoSwitchEngine:
                     )
                 )
                 return TickOutcome.NO_ACTION
-            usage = {num: entry.decision_value() for num, entry in entries.items()}
+            usage = self._decision_usage(entries)
             headroom = _headroom_by_account(usage, self._models, self._windows)
             policy = self._policy_headroom_map(usage, headroom)
             active_headroom = headroom.get(current)
@@ -1874,7 +1884,7 @@ class AutoSwitchEngine:
             entries = self.switcher.usage_entries_by_account(
                 fetch={current, *candidates}
             )
-            usage = {num: entry.decision_value() for num, entry in entries.items()}
+            usage = self._decision_usage(entries)
             headroom = _headroom_by_account(usage, self._models, self._windows)
             policy = self._policy_headroom_map(usage, headroom)
             active_headroom = headroom.get(current)
@@ -2149,7 +2159,7 @@ class AutoSwitchEngine:
             stored = self.switcher.usage_entries_by_account(fetch={home}).get(home)
             if stored is None or not stored.fresh(self.clock()):
                 return None
-            fresh_usage = {home: stored.decision_value()}
+            fresh_usage = self._decision_usage({home: stored})
             fresh_headroom = _headroom_by_account(
                 fresh_usage, self._models, self._windows
             )
@@ -3051,7 +3061,7 @@ class AutoSwitchEngine:
             # nomination preserves a valid future plan under the store lock.
             scheduled=not stale_candidate_plan,
         )
-        usage = {num: entry.decision_value() for num, entry in entries.items()}
+        usage = self._decision_usage(entries)
 
         active_value = usage.get(current)
         active_headroom = oauth.account_headroom(
@@ -3125,7 +3135,7 @@ class AutoSwitchEngine:
             entries = self.switcher.usage_entries_by_account(
                 fetch=escalation_fetch
             )
-            usage = {num: entry.decision_value() for num, entry in entries.items()}
+            usage = self._decision_usage(entries)
 
         headroom = _headroom_by_account(usage, self._models, self._windows)
         return entries, usage, headroom
@@ -3208,6 +3218,19 @@ class AutoSwitchEngine:
         return TickOutcome.SWITCHED
 
     # -- helpers --------------------------------------------------------------
+
+    def _decision_usage(self, entries: Mapping[str, UsageEntry]) -> dict:
+        """Each account's decision value, with ``autoswitch.weeklyCaps``
+        applied: a capped account's 7d window reads 100% at its cap, so every
+        gate leaves it before the cap and none lands on it past it."""
+        caps = {
+            name: pct for name, pct in parse_model_thresholds(self.settings.weekly_caps)
+            if name.isdigit()
+        }
+        return {
+            num: weekly_capped(entry.decision_value(), caps.get(str(num)))
+            for num, entry in entries.items()
+        }
 
     def _in_cooldown(self, state: dict, *, now: float | None = None) -> bool:
         if now is None:

@@ -9065,3 +9065,31 @@ class TestRefreshAhead:
             outcome = harness.tick_with_usage(self._USAGE)
         ahead.assert_not_called()
         assert outcome is TickOutcome.NO_ACTION
+
+
+class TestWeeklyCaps:
+    """``autoswitch.weeklyCaps``: a slot counts as full at part of its 7d."""
+
+    @staticmethod
+    def _usage(five_hour: float, seven_day: float) -> dict:
+        return {"five_hour": {"pct": five_hour}, "seven_day": {"pct": seven_day}}
+
+    @pytest.mark.parametrize("caps, outcome", [
+        (None, TickOutcome.NO_ACTION),
+        ("1=55", TickOutcome.SWITCHED),  # 50 of 55 reads as 91%
+    ])
+    def test_the_active_account_leaves_at_its_cap(self, harness, caps, outcome):
+        harness.settings = replace(harness.settings, weekly_caps=caps)
+        harness.engine = harness._make_engine()
+        assert harness.tick_with_usage({
+            "1": self._usage(10, 50), "2": self._usage(10, 10), "3": self._usage(30, 10),
+        }) is outcome
+
+    def test_a_capped_account_past_its_cap_is_never_a_target(self, harness):
+        harness.settings = replace(harness.settings, weekly_caps="2=50")
+        harness.engine = harness._make_engine()
+        outcome = harness.tick_with_usage({
+            "1": self._usage(95, 10), "2": self._usage(0, 50), "3": self._usage(40, 10),
+        })
+        assert outcome is TickOutcome.SWITCHED
+        assert harness.active_number() == 3
