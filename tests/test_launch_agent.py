@@ -318,7 +318,6 @@ def _stub_service_management(monkeypatch, status):
 
 @pytest.mark.parametrize(("status", "expected"), [(1, "on"), (2, "requiresApproval")])
 def test_menubar_login_status_maps_the_native_approval_state(tmp_path, monkeypatch, status, expected):
-    monkeypatch.setattr(launch_agent.sys, "platform", "darwin")
     path = launch_agent.plist_path(home=tmp_path)
     path.parent.mkdir(parents=True)
     path.write_bytes(b"")
@@ -328,7 +327,6 @@ def test_menubar_login_status_maps_the_native_approval_state(tmp_path, monkeypat
 
 
 def test_menubar_login_status_without_the_native_api_trusts_the_plist(tmp_path, monkeypatch):
-    monkeypatch.setattr(launch_agent.sys, "platform", "darwin")
     path = launch_agent.plist_path(home=tmp_path)
     path.parent.mkdir(parents=True)
     path.write_bytes(b"")
@@ -337,7 +335,6 @@ def test_menubar_login_status_without_the_native_api_trusts_the_plist(tmp_path, 
 
 
 def test_menubar_login_status_is_off_without_a_plist_and_never_asks_macos(tmp_path, monkeypatch):
-    monkeypatch.setattr(launch_agent.sys, "platform", "darwin")
     seen = _stub_service_management(monkeypatch, 2)
     assert launch_agent.menubar_login_status(tmp_path) == "off"
     assert seen == []
