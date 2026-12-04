@@ -7,9 +7,13 @@ import json
 import logging
 import math
 import os
+import re
+import shutil
 import socket
 import ssl
+import subprocess
 import sys
+import time
 import urllib.error
 import urllib.request
 from collections.abc import Callable, Sequence
@@ -54,6 +58,12 @@ USAGE_PROBE_SYSTEM = "You are Claude Code, Anthropic's official CLI for Claude."
 # are not probed; a new bucket needs its model and prefix here and its display
 # name and claim in ``_UNIFIED_SCOPED_WINDOWS``.
 USAGE_PROBE_SCOPED_MODELS = {"claude-fable-5-1": "7d_oi"}
+
+# Banked limit resets come back only when the usage request adds
+# ``cedar_ember=1`` and names a current Claude Code client; ccswap's own user
+# agent gets ``eligible: false``. Polling that read every minute has drawn an
+# hour-long 429, so each account asks at most once per interval.
+RESET_GRANTS_INTERVAL_S = 6 * 3600
 
 _logger = logging.getLogger("ccswap")
 
@@ -618,18 +628,56 @@ def window_reset_passed(window: dict | None, now: float | None = None) -> bool:
         return False
 
 
+_claude_code_version: tuple[str | None, float] | None = None
+
+
+def claude_code_version() -> str | None:
+    """The installed Claude Code version, or None. A found version is reused
+    for one ``RESET_GRANTS_INTERVAL_S`` (Claude Code updates itself while the
+    menu bar and ``auto`` keep running); a failed lookup for ten minutes, so
+    a slow ``claude --version`` does not hold up every usage fetch."""
+    global _claude_code_version
+    now = time.monotonic()
+    if _claude_code_version is not None:
+        version, at = _claude_code_version
+        if now - at < (RESET_GRANTS_INTERVAL_S if version else 600):
+            return version
+    version = None
+    executable = shutil.which("claude")
+    if executable:
+        try:
+            result = subprocess.run(
+                [executable, "--version"], capture_output=True, text=True,
+                timeout=5, check=False, stdin=subprocess.DEVNULL,
+            )
+            match = re.match(r"(\d+\.\d+\.\d+)\b", result.stdout.strip())
+            version = match.group(1) if match else None
+        except (OSError, subprocess.SubprocessError):
+            pass
+    _claude_code_version = (version, now)
+    return version
+
+
 def request_usage_data(
-    access_token: str, *, request_log: bool = False, slot: str | None = None
+    access_token: str, *, request_log: bool = False, slot: str | None = None,
+    reset_grants: bool = False,
 ) -> dict:
     """Request raw utilization data from the Anthropic usage API.
 
     ``request_log`` logs one INFO line for the request (see
-    :func:`_log_usage_request`); ``slot`` is the account number it names."""
+    :func:`_log_usage_request`); ``slot`` is the account number it names.
+    ``reset_grants`` also asks for banked limit resets, as the installed
+    Claude Code does; without an installed Claude Code it is ignored."""
     url = "https://api.anthropic.com/api/oauth/usage"
+    user_agent = ccswap.USER_AGENT
+    version = claude_code_version() if reset_grants else None
+    if version:
+        url += "?cedar_ember=1"
+        user_agent = f"claude-cli/{version} (external, cli)"
     headers = {
         "Authorization": f"Bearer {access_token}",
         "anthropic-beta": OAUTH_BETA_HEADER,
-        "User-Agent": ccswap.USER_AGENT,
+        "User-Agent": user_agent,
     }
     req = urllib.request.Request(url, headers=headers)
     outcome, resp_headers = "?", None
@@ -1297,7 +1345,39 @@ def build_usage_result(data: dict) -> dict | None:
         if scoped:
             result["scoped"] = scoped
 
+    banked = _banked_resets(data.get("cedar_ember"))
+    if banked is not None:
+        result["reset_credits"] = banked
+
     return result if result else None
+
+
+def _banked_resets(block: object) -> dict | None:
+    """``cedar_ember`` as the ``reset_credits`` shape Codex uses: the resets
+    held and the earliest expiry among grants that still hold one. None when
+    the account is not eligible or the block is unreadable."""
+    if not isinstance(block, dict) or block.get("eligible") is not True:
+        return None
+    grants = block.get("grants", [])
+    if not isinstance(grants, list):
+        return None
+    held = 0
+    expiries: list[datetime] = []
+    for grant in grants:
+        left = grant.get("resets_left") if isinstance(grant, dict) else None
+        if isinstance(left, bool) or not isinstance(left, int) or left < 0:
+            return None
+        held += left
+        try:
+            ends = datetime.fromisoformat(str(grant.get("ends_at")).replace("Z", "+00:00"))
+        except ValueError:
+            continue
+        if left and ends.tzinfo is not None:
+            expiries.append(ends)
+    result: dict = {"available": held}
+    if expiries:
+        result["expires_at"] = min(expiries).astimezone(timezone.utc).isoformat().replace("+00:00", "Z")
+    return result
 
 
 # Label of the 5-hour window as ``relevant_windows`` reports it. The only
@@ -1484,6 +1564,8 @@ def try_fetch_usage_for_account(
     scoped_probe: bool = False,
     last_usage: dict | None = None,
     request_log: bool = False,
+    reset_grants: bool = False,
+    reset_asks_path: os.PathLike | str | None = None,
 ) -> UsageOutcome:
     """Fetch usage for an account, refreshing expired tokens for inactive accounts only.
 
@@ -1502,7 +1584,11 @@ def try_fetch_usage_for_account(
     the ``"setup-token"`` error and no request is sent. ``scoped_probe`` and
     ``last_usage`` (the account's stored reading) only shape that probe, see
     :func:`_usage_from_probe`. ``request_log`` logs a line for each usage
-    endpoint request (see :func:`request_usage_data`).
+    endpoint request (see :func:`request_usage_data`). ``reset_grants``
+    (``usage.resetGrants``) adds banked resets, asked at most every
+    ``RESET_GRANTS_INTERVAL_S`` and carried over from ``last_usage`` between
+    asks. ``reset_asks_path`` records each ask, answered or not, so every
+    process sharing it paces failed asks too.
     """
     context = f"for account {account_num}"  # no email: paste-safe for public issues
     oauth = extract_oauth_data(credentials)
@@ -1518,6 +1604,20 @@ def try_fetch_usage_for_account(
         return UsageOutcome(None, error="setup-token")
 
     working_credentials = credentials
+    now = time.time()
+    # Without Claude Code to name, nothing is asked and nothing is carried.
+    resets_on = bool(reset_grants and claude_code_version())
+    asked_key = f"{account_num}:{email}"
+    ask_resets = resets_on and _reset_grants_due(
+        last_usage, now, _read_reset_asks(reset_asks_path).get(asked_key)
+    )
+    if ask_resets:
+        _note_reset_ask(reset_asks_path, asked_key, now)
+
+    def result(data: dict) -> UsageOutcome:
+        return UsageOutcome(
+            _with_banked_resets(build_usage_result(data), last_usage, resets_on, ask_resets, now)
+        )
 
     if (
         not is_active
@@ -1561,8 +1661,10 @@ def try_fetch_usage_for_account(
         # the 401 path below retries the refresh.
 
     try:
-        data = request_usage_data(access_token, request_log=request_log, slot=account_num)
-        return UsageOutcome(build_usage_result(data))
+        data = request_usage_data(
+            access_token, request_log=request_log, slot=account_num, reset_grants=ask_resets
+        )
+        return result(data)
     except urllib.error.HTTPError as e:
         kind, retry_after = _classify_usage_error(e)
         if (
@@ -1610,8 +1712,10 @@ def try_fetch_usage_for_account(
             return UsageOutcome(None, error="refresh-failed")
 
         try:
-            data = request_usage_data(new_token, request_log=request_log, slot=account_num)
-            return UsageOutcome(build_usage_result(data))
+            data = request_usage_data(
+                new_token, request_log=request_log, slot=account_num, reset_grants=ask_resets
+            )
+            return result(data)
         except Exception as retry_error:
             kind, retry_after = _classify_usage_error(retry_error)
             _log_usage_failure(context + " after refresh", retry_error, kind, retry_after)
@@ -1620,6 +1724,92 @@ def try_fetch_usage_for_account(
         kind, retry_after = _classify_usage_error(e)
         _log_usage_failure(context, e, kind, retry_after)
         return UsageOutcome(None, error=kind, retry_after_s=retry_after)
+
+
+def _read_reset_asks(path: os.PathLike | str | None) -> dict[str, float]:
+    """``"slot:email"`` -> when banked resets were last asked, answered or not."""
+    if path is None:
+        return {}
+    try:
+        data = json.loads(open(path, encoding="utf-8").read())
+    except (OSError, ValueError):
+        return {}
+    if not isinstance(data, dict):
+        return {}
+    return {
+        k: float(v) for k, v in data.items()
+        if isinstance(v, (int, float)) and not isinstance(v, bool)
+    }
+
+
+def _note_reset_ask(path: os.PathLike | str | None, key: str, now: float) -> None:
+    """Record an ask before it is sent, so a failure still counts as one.
+
+    shortcut: unlocked read-modify-write; two processes asking at once can
+    lose one entry, costing one extra ask. Lock it if that ever matters."""
+    if path is None:
+        return
+    from ccswap.fsutil import atomic_write_text
+
+    asks = _read_reset_asks(path)
+    # Entries older than the interval no longer pace anything.
+    asks = {k: v for k, v in asks.items() if 0 <= now - v < RESET_GRANTS_INTERVAL_S}
+    asks[key] = now
+    try:
+        atomic_write_text(path, json.dumps(asks, sort_keys=True))
+    except OSError:
+        pass
+
+
+def _reset_grants_due(
+    last_usage: dict | None, now: float, asked_at: float | None = None
+) -> bool:
+    """Due after the interval, or sooner once the earliest banked reset the
+    last answer reported expires, so a spent count is not shown for hours.
+
+    ``asked_at`` is the last recorded ask. One newer than the stored answer
+    failed, and it waits out the interval too: retrying it at every backoff
+    would repeat the request every 30 seconds."""
+    checked = last_usage.get("reset_credits_checked_at") if isinstance(last_usage, dict) else None
+    if isinstance(checked, bool) or not isinstance(checked, (int, float)):
+        checked = None
+    if asked_at is not None and (checked is None or asked_at > checked):
+        return not 0 <= now - asked_at < RESET_GRANTS_INTERVAL_S
+    if checked is None:
+        return True
+    if not 0 <= now - checked < RESET_GRANTS_INTERVAL_S:
+        return True
+    credits = last_usage.get("reset_credits")
+    expires = credits.get("expires_at") if isinstance(credits, dict) else None
+    try:
+        expiry = datetime.fromisoformat(expires.replace("Z", "+00:00")).timestamp()
+    except (AttributeError, TypeError, ValueError, OverflowError):
+        return False
+    # Only an expiry after the last answer: one the server still listed as
+    # ended would otherwise be asked about on every poll.
+    return checked < expiry <= now
+
+
+def _with_banked_resets(
+    usage: dict | None, last_usage: dict | None, enabled: bool, asked: bool, now: float
+) -> dict | None:
+    """Stamp a reading that asked for banked resets, or carry the last answer
+    onto one that did not. With the setting off, no banked resets are kept."""
+    if usage is None or not enabled:
+        return usage
+    if asked:
+        return {**usage, "reset_credits_checked_at": now}
+    return carry_banked_resets(usage, last_usage)
+
+
+BANKED_RESET_KEYS = ("reset_credits", "reset_credits_checked_at")
+
+
+def carry_banked_resets(usage: dict, previous: object) -> dict:
+    """``usage`` with ``previous``'s banked-reset answer when it has none."""
+    if not isinstance(previous, dict) or "reset_credits_checked_at" in usage:
+        return usage
+    return {**usage, **{k: previous[k] for k in BANKED_RESET_KEYS if k in previous}}
 
 
 def fetch_usage_for_account(

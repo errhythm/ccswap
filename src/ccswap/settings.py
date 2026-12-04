@@ -207,6 +207,11 @@ class UsageSettings:
     ``request_log``: log one INFO line per usage endpoint request (outcome,
     slot, a token tag, process, request and cf-ray ids) so a 429 can be traced
     to what sent it. Off by default; it adds no request.
+
+    ``reset_grants``: also read each Claude account's banked limit resets.
+    The usage endpoint reports them only to Claude Code, so that request names
+    the installed Claude Code version as its client. Asked at most every six
+    hours per account; opt-in because ccswap otherwise identifies as itself.
     """
 
     header_probe: bool = False
@@ -217,6 +222,7 @@ class UsageSettings:
     waste_warning_pct: int = 40
     fable_probe: bool = False
     request_log: bool = False
+    reset_grants: bool = False
 
 
 @dataclass(frozen=True)
@@ -517,6 +523,10 @@ SETTING_SPECS: dict[str, SettingSpec] = {
         SettingSpec(
             "usage", "requestLog", "request_log", "bool",
             help="Log one line per usage request (slot, token tag, request id, cf-ray) to trace a 429 (opt-in)",
+        ),
+        SettingSpec(
+            "usage", "resetGrants", "reset_grants", "bool",
+            help="Show Claude banked resets, read every 6 hours as the installed Claude Code (opt-in)",
         ),
         SettingSpec(
             "usage", "wasteWarning", "waste_warning", "bool",

@@ -128,6 +128,18 @@ ccswap purge                     # Remove all ccswap data
 `ccswap codex redeem-reset NUM|EMAIL [--yes] [--json]` explicitly redeems one
 banked reset for a saved ChatGPT account (see [Codex](codex.md)).
 
+**Claude banked resets.** `ccswap config set usage.resetGrants true` adds each
+Claude account's banked limit resets to `list`, the dashboard and the menu bar:
+how many it holds and when the earliest one expires. The usage endpoint reports
+them only to Claude Code, so that request names the installed Claude Code version
+(`claude --version`) as its client. Each account asks at most once every 6 hours,
+or sooner once the earliest reset it reported has expired, and the readings in
+between keep the last answer. A failed ask also waits 6 hours, in every ccswap
+process on the machine (`reset-asks.json` in the backup directory records them). Without `claude` on the PATH nothing is asked or
+shown. Setup-token accounts never show them, since the usage endpoint does not
+answer those. It is off by default because ccswap otherwise identifies as itself.
+ccswap only shows these resets; use one from Claude Code.
+
 ### Usage history
 
 Every time a usage store keeps a new reading (Claude, Codex and Antigravity alike), ccswap appends one row to a monthly file, `history/usage-YYYY-MM.jsonl`, under that provider's backup directory (`history/` in the backup root for Claude, `codex/history/`, `agy/history/`). A row is written only when the windows changed, plus a heartbeat every 6 hours so "held steady" differs from "nobody checked". It holds the time, provider, slot number, a stable id that is a hash, never an email, the time of that account's previous check, and each 5h and weekly window's percent and reset time. No emails, no tokens, no extra requests. Files and the directory are owner-only. Turn recording off with `history.enabled`, and bound the disk use with `history.retentionDays` (see [configuration.md](configuration.md)).

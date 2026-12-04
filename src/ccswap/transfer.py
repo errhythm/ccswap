@@ -765,7 +765,10 @@ def import_usage(
         readings[num] = (usage, float(age_s))
         identities[num] = (email, org_uuid)
 
-    adopted = switcher._usage_store.adopt(readings, identities, hold_s=hold_s)
+    adopted = switcher._usage_store.adopt(
+        readings, identities, hold_s=hold_s,
+        banked_resets=switcher._usage_settings().reset_grants,
+    )
     for num, (email, _org_uuid) in identities.items():
         if num in adopted:
             _eprint(f"Adopted usage for {email} → slot {num}")
