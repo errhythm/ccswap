@@ -21,7 +21,7 @@ import urllib.request
 import uuid
 from pathlib import Path
 
-from ccswap import USER_AGENT
+import ccswap
 from ccswap.fsutil import atomic_write_text
 from ccswap.locking import FileLock
 
@@ -115,7 +115,7 @@ def _send(body: bytes) -> None:
     try:
         request = urllib.request.Request(
             CAPTURE_URL, data=body,
-            headers={"Content-Type": "application/json", "User-Agent": USER_AGENT},
+            headers={"Content-Type": "application/json", "User-Agent": ccswap.USER_AGENT},
         )
         urllib.request.urlopen(request, timeout=TIMEOUT_S).close()
     except Exception:

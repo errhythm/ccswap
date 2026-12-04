@@ -13,7 +13,7 @@ import sys
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
-from ccswap import __version__
+import ccswap
 from ccswap.credentials import looks_like_api_key
 from ccswap.exceptions import (
     ConfigError,
@@ -291,7 +291,7 @@ def export_accounts(
         "version": FORMAT_VERSION,
         "exportedAt": get_timestamp(),
         "exportedFrom": _PLATFORM_TAG.get(switcher.platform, "unknown"),
-        "swapVersion": __version__,
+        "swapVersion": ccswap.__version__,
         "encrypted": False,
         "activeAccountNumber": active_in_payload,
         "accounts": accounts_payload,

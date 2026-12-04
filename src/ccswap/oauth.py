@@ -16,7 +16,7 @@ from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 
-from ccswap import USER_AGENT
+import ccswap
 from ccswap.printer import warning as print_warning
 
 OAUTH_BETA_HEADER = "oauth-2025-04-20"
@@ -309,7 +309,7 @@ def try_refresh_oauth_credentials(
             data=body,
             headers={
                 "Content-Type": "application/json",
-                "User-Agent": USER_AGENT,
+                "User-Agent": ccswap.USER_AGENT,
             },
             method="POST",
         )
@@ -476,7 +476,7 @@ def fetch_oauth_profile(access_token: str) -> dict | None:
     headers = {
         "Authorization": f"Bearer {access_token}",
         "Content-Type": "application/json",
-        "User-Agent": USER_AGENT,
+        "User-Agent": ccswap.USER_AGENT,
     }
     req = urllib.request.Request(url, headers=headers)
     try:
@@ -621,7 +621,7 @@ def request_usage_data(
     headers = {
         "Authorization": f"Bearer {access_token}",
         "anthropic-beta": OAUTH_BETA_HEADER,
-        "User-Agent": USER_AGENT,
+        "User-Agent": ccswap.USER_AGENT,
     }
     req = urllib.request.Request(url, headers=headers)
     outcome, resp_headers = "?", None
@@ -851,7 +851,7 @@ def _probe_request(access_token: str, model: str) -> urllib.request.Request:
         "anthropic-beta": OAUTH_BETA_HEADER,
         "anthropic-version": USAGE_PROBE_API_VERSION,
         "Content-Type": "application/json",
-        "User-Agent": USER_AGENT,
+        "User-Agent": ccswap.USER_AGENT,
     }
     return urllib.request.Request(
         USAGE_PROBE_URL, data=body, headers=headers, method="POST"

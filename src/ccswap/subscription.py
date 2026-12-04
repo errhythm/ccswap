@@ -53,7 +53,8 @@ from collections.abc import Callable
 from dataclasses import dataclass
 from pathlib import Path
 
-from ccswap import USER_AGENT, oauth
+import ccswap
+from ccswap import oauth
 from ccswap.locking import FileLock
 from ccswap.settings import atomic_write_json
 
@@ -134,7 +135,7 @@ def fetch_plan(access_token: str, timeout: float = 5.0) -> PlanFetch:
         headers={
             "Authorization": f"Bearer {access_token}",
             "Content-Type": "application/json",
-            "User-Agent": USER_AGENT,
+            "User-Agent": ccswap.USER_AGENT,
         },
     )
     try:
