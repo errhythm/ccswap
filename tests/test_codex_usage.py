@@ -4,6 +4,9 @@ from __future__ import annotations
 
 import base64
 import json
+import urllib.request
+
+import pytest
 
 from ccswap import USER_AGENT, __version__, codex_usage
 
@@ -623,13 +626,13 @@ def test_refresh_auth_uses_codex_refresh_contract_and_rotates_tokens(monkeypatch
 
 def test_consume_paths_body_headers_and_optional_card(monkeypatch):
     import io
-    for base, path in (
-        ("https://chatgpt.com/backend-api", "/wham/"),
-        ("https://example.test", "/api/codex/"),
+    for base, prefix in (
+        ("https://chatgpt.com/backend-api", "https://chatgpt.com/backend-api/wham/"),
+        ("https://chat.openai.com", "https://chat.openai.com/backend-api/wham/"),
     ):
         for card in (None, "card-1"):
             def urlopen(request, *, timeout):
-                assert request.full_url == base + path + "rate-limit-reset-credits/consume"
+                assert request.full_url == prefix + "rate-limit-reset-credits/consume"
                 assert request.method == "POST"
                 body = json.loads(request.data)
                 expected = {"redeem_request_id": "same-key"}
@@ -655,7 +658,7 @@ def test_list_reset_cards_sorted(monkeypatch):
             {"id": "used", "status": "redeemed"},
         ]}).encode()
     ))
-    cards = codex_usage.list_reset_credits(_auth(), base_url="https://example.test")
+    cards = codex_usage.list_reset_credits(_auth(), base_url="https://chatgpt.com")
     assert [card["id"] for card in cards] == ["early", "late", "undated"]
 
 
@@ -670,7 +673,7 @@ def test_consume_uncertain_errors_are_not_retried(monkeypatch):
         monkeypatch.setattr(codex_usage.urllib.request, "urlopen", fail)
         with pytest.raises(codex_usage.CodexUsageError, match="outcome is unknown") as exc:
             codex_usage.consume_reset_credit(
-                _auth(), base_url="https://example.test", redeem_request_id="key"
+                _auth(), base_url="https://chatgpt.com", redeem_request_id="key"
             )
         assert len(calls) == 1
         if isinstance(failure, TimeoutError):
@@ -702,14 +705,43 @@ def test_reset_response_http_exceptions(monkeypatch):
         monkeypatch.setattr(codex_usage.urllib.request, "urlopen", urlopen)
         with pytest.raises(codex_usage.CodexUsageError, match="outcome is unknown") as exc:
             codex_usage.consume_reset_credit(
-                _auth(), base_url="https://example.test", redeem_request_id="key"
+                _auth(), base_url="https://chatgpt.com", redeem_request_id="key"
             )
         assert "Check before retrying: another attempt may spend a second card." in str(
             exc.value
         )
         assert len(calls) == 1
-        assert codex_usage.list_reset_credits(_auth(), base_url="https://example.test") == []
+        assert codex_usage.list_reset_credits(_auth(), base_url="https://chatgpt.com") == []
         assert len(calls) == 2
+
+
+@pytest.mark.parametrize("base", [
+    "http://chatgpt.com", "https://example.test", "https://chatgpt.com.example.test",
+    "https://chatgpt.com:8443", "https://user@chatgpt.com", "https://chatgpt.com:bad",
+])
+def test_logins_are_only_sent_to_openai_hosts(monkeypatch, base):
+    monkeypatch.setattr(codex_usage.urllib.request, "urlopen", lambda *a, **k: pytest.fail("sent"))
+    for call in (
+        lambda: codex_usage.fetch_codex_usage(_auth(), base_url=base),
+        lambda: codex_usage.list_reset_credits(_auth(), base_url=base),
+        lambda: codex_usage.consume_reset_credit(_auth(), base_url=base, redeem_request_id="k"),
+    ):
+        with pytest.raises(codex_usage.CodexUsageError, match="chatgpt_base_url"):
+            call()
+
+
+def test_login_headers_do_not_follow_a_redirect():
+    import email.message
+    import io
+
+    request = codex_usage.authorized_request(
+        "https://chatgpt.com/backend-api/wham/usage", _auth(), headers={"OpenAI-Beta": "codex-1"}
+    )
+    assert request.get_header("Authorization", "").startswith("Bearer ")
+    moved = urllib.request.HTTPRedirectHandler().redirect_request(
+        request, io.BytesIO(), 302, "Found", email.message.Message(), "https://elsewhere.test/x"
+    )
+    assert dict(moved.header_items()) == {"Openai-beta": "codex-1"}
 
 
 def test_user_agent_names_ccswap_and_its_version():

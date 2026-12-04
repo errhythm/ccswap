@@ -77,8 +77,12 @@ def test_switches_to_the_healthiest_candidate_and_records_restart_warning(
     assert "Codex is running" in switch.warnings[0]
 
 
-def test_records_next_launch_warning_when_codex_is_not_running(tmp_path, monkeypatch):
-    monkeypatch.setattr("ccswap.codex.is_codex_running", lambda: False)
+@pytest.mark.parametrize("running,hint", [
+    (False, "next time you start Codex"),
+    (None, "Couldn't tell whether Codex is running"),
+])
+def test_records_next_launch_warning_when_codex_is_not_running(tmp_path, monkeypatch, running, hint):
+    monkeypatch.setattr("ccswap.codex.is_codex_running", lambda: running)
     switcher = FakeCodexSwitcher(
         tmp_path, (_account("1", 95, active=True), _account("2", 20))
     )
@@ -92,7 +96,7 @@ def test_records_next_launch_warning_when_codex_is_not_running(tmp_path, monkeyp
     assert outcome is TickOutcome.SWITCHED
     switch = events[-1]
     assert len(switch.warnings) == 1
-    assert "next time you start Codex" in switch.warnings[0]
+    assert hint in switch.warnings[0]
 
 
 def test_does_not_switch_while_active_account_is_below_threshold(tmp_path):

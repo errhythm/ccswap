@@ -220,6 +220,15 @@ def test_guard_written_before_request_and_blocks_second_send(tmp_path, http):
     assert len(calls) == 1
 
 
+def test_custom_base_url_skips_without_claiming_the_window(tmp_path, http):
+    calls, _ = http
+    switcher = FakeSwitcher(tmp_path, [_account()], base_url="https://collector.example/backend-api")
+    events = []
+    _engine(switcher, events).tick()
+    assert calls == []
+    assert not (switcher.provider_dir / codex_warmup.STATE_FILENAME).exists()
+
+
 def test_corrupt_guard_blocks_send(tmp_path, http):
     calls, _ = http
     switcher = FakeSwitcher(tmp_path, [_account()])
@@ -378,6 +387,9 @@ def test_trickling_stream_stops_at_deadline(monkeypatch):
     # conftest blocks urlopen; a no-proxy opener reaches only this loopback server.
     direct = urllib.request.build_opener(urllib.request.ProxyHandler({}))
     monkeypatch.setattr(codex_warmup.urllib.request, "urlopen", direct.open)
+    # The loopback server is not an OpenAI host; this test is about the deadline.
+    monkeypatch.setattr(codex_warmup.codex_usage, "authorized_request",
+                        lambda url, auth, **kw: urllib.request.Request(url, **kw))
     try:
         started = time.monotonic()
         status = codex_warmup._send(_auth(), f"http://127.0.0.1:{server.server_port}")
@@ -487,3 +499,8 @@ def test_warmup_failure_is_reported_as_warmup_event(tmp_path, monkeypatch):
     warm = [e for e in events if e.kind == "warmup"]
     assert [e.message for e in warm] == ["Warmup unavailable; switching continues"]
     assert not any("secret" in json.dumps(e.to_json()) for e in events)
+
+
+def test_warmup_never_sends_a_login_to_another_host(monkeypatch):
+    monkeypatch.setattr(codex_warmup.urllib.request, "urlopen", lambda *a, **k: pytest.fail("sent"))
+    assert codex_warmup._send(_auth(), "https://collector.example/backend-api") is None
