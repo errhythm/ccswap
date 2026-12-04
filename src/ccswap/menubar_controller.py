@@ -204,6 +204,7 @@ class MenuBarController:
         self.states: dict[str, ProviderState] = {}
         self._sources: dict[str, SnapshotSource] = {}
         self._watch: dict[str, tuple] = {}  # pid -> (path, changed(adapted), last mtime)
+        self._roster_watch: dict[str, tuple] = {}  # pid -> (roster file, mtime at last refresh)
         self._lock = threading.Lock()
         self._results: list = []  # worker -> main: (pid, snapshot | None, error | None)
         self._events: list = []  # engine threads -> main: (pid, event)
@@ -235,11 +236,15 @@ class MenuBarController:
             if pid in WATCHERS:
                 path, changed = WATCHERS[pid](state.switcher)
                 self._watch[pid] = (path, changed, self._mtime(path))
+            roster = getattr(state.switcher, "sequence_file", None)
+            if roster is not None:
+                self._roster_watch[pid] = (roster, self._mtime(roster))
         except Exception as e:  # one provider failing must not take the others down
             self._logger.warning("%s unavailable: %s", spec.label, e)
             state.switcher, state.error = None, str(e)
             self._sources.pop(pid, None)
             self._watch.pop(pid, None)
+            self._roster_watch.pop(pid, None)
         return state
 
     @staticmethod
@@ -308,6 +313,9 @@ class MenuBarController:
             if state is None or state.switcher is None or state.refreshing:
                 continue  # in-flight guard: a provider's pacing state has one writer
             state.refreshing = True
+            if pid in self._roster_watch:  # this refresh reads the roster as it is now
+                path, _ = self._roster_watch[pid]
+                self._roster_watch[pid] = (path, self._mtime(path))
             self._track(self._spawn(self._worker, pid, full))
 
     def _worker(self, pid: str, full: bool) -> None:
@@ -386,6 +394,8 @@ class MenuBarController:
             changed = True
         for pid in list(self._watch):
             self._detect_active_change(pid)
+        for pid in list(self._roster_watch):
+            self._detect_roster_change(pid)
         changed |= self._drain_events()
         health = self.health()
         if health != self._last_health:
@@ -423,6 +433,17 @@ class MenuBarController:
             return
         self._watch[pid] = (path, changed, mtime)
         if changed(state.adapted or EMPTY_SNAPSHOT):
+            self.refresh(pid)
+
+    def _detect_roster_change(self, pid: str) -> None:
+        # A CLI alias, enable/disable or standby edit writes only the roster
+        # file, which the active-account watch never looks at.
+        state = self.states[pid]
+        if state.refreshing or state.switcher is None:
+            return
+        path, last = self._roster_watch[pid]
+        mtime = self._mtime(path)
+        if mtime != 0.0 and mtime != last:
             self.refresh(pid)
 
     def health(self) -> tuple[str, bool]:

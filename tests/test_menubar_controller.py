@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import os
 import time
 from dataclasses import dataclass, replace
 from types import SimpleNamespace
@@ -393,6 +394,39 @@ def test_watchers_refresh_only_their_own_provider(env):
     ctl.tick()
     assert len(env.sw["claude"].fetches) == 1
     assert len(env.sw["codex"].fetches) == 1 and env.sw["agy"].fetches == []
+
+
+def test_roster_edit_from_the_cli_refreshes_only_that_provider(env):
+    roster = env.root / "agy-accounts.json"
+    roster.write_text("{}")
+    env.sw["agy"].sequence_file = roster
+    env.ctl.states["agy"] = env.ctl._build_state("agy", env.providers["agy"], env.sw["claude"])
+    ctl = refreshed(env)
+    for sw in env.sw.values():
+        sw.fetches.clear()
+    ctl.tick()
+    assert env.sw["agy"].fetches == []
+
+    os.utime(roster, (1, 1))  # `ccswap agy disable 2` rewrote the roster
+    ctl.tick()
+    ctl.tick()
+    assert len(env.sw["agy"].fetches) == 1
+    assert env.sw["claude"].fetches == [] and env.sw["codex"].fetches == []
+
+
+def test_roster_written_by_the_app_itself_is_refreshed_once(env):
+    roster = env.root / "agy-accounts.json"
+    roster.write_text("{}")
+    env.sw["agy"].sequence_file = roster
+    env.ctl.states["agy"] = env.ctl._build_state("agy", env.providers["agy"], env.sw["claude"])
+    ctl = refreshed(env)
+    env.sw["agy"].fetches.clear()
+
+    os.utime(roster, (1, 1))  # e.g. a menu action edits the roster, then refreshes
+    ctl.refresh("agy")
+    for _ in range(3):
+        ctl.tick()
+    assert len(env.sw["agy"].fetches) == 1
 
 
 def test_watcher_ignores_unchanged_identity(env):
