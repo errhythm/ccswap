@@ -1398,8 +1398,10 @@ def _add_limit_details(limits: list, shares: object, result: dict) -> None:
             isinstance(index, bool) or not isinstance(index, int)
             or not 0 <= index < len(limits) or not isinstance(limits[index], dict)
             or limits[index].get("kind") != "weekly_scoped"
+            # The range check also refuses NaN and inf, and unlike isfinite
+            # never overflows on a huge int.
             or isinstance(allowance, bool) or not isinstance(allowance, (int, float))
-            or not math.isfinite(allowance) or not 0 <= allowance <= 100
+            or not 0 <= allowance <= 100
         ):
             continue
         entry = by_name.get(_scoped_name(limits[index]))
@@ -1864,8 +1866,26 @@ _EARLY_RESET_MOVE_MIN_S = 60 * 60
 def _iso_epoch(value: object) -> float | None:
     try:
         return datetime.fromisoformat(str(value).replace("Z", "+00:00")).timestamp()
-    except ValueError:
+    except (ValueError, OverflowError, OSError):
         return None
+
+
+def recent_early_resets(usage: dict, now: float | None = None) -> list[dict]:
+    """``usage``'s early-reset flags seen in the last ``EARLY_RESET_KEEP_S``.
+    Readers filter too, since a stored reading may not be refetched for days."""
+    now = time.time() if now is None else now
+    flags = usage.get("early_resets")
+    return [
+        e for e in (flags if isinstance(flags, list) else ())
+        if isinstance(e, dict) and isinstance(e.get("seen_at"), (int, float))
+        and not isinstance(e["seen_at"], bool) and 0 <= now - e["seen_at"] <= EARLY_RESET_KEEP_S
+    ]
+
+
+def _early_key(window: object, due: object) -> tuple:
+    # resets_at carries microseconds that differ between requests.
+    epoch = _iso_epoch(due)
+    return (window, round(epoch / 60) if epoch is not None else due)
 
 
 def _with_early_resets(
@@ -1873,20 +1893,19 @@ def _with_early_resets(
 ) -> dict | None:
     """``usage`` with ``early_resets``: windows whose reset came, or moved,
     well before the time the previous reading gave, with the percentage
-    dropped. Earlier flags are kept for ``EARLY_RESET_KEEP_S``."""
+    dropped. Earlier flags are kept for ``EARLY_RESET_KEEP_S``. A malformed
+    stored reading is skipped, never raised on: it would fail every fetch."""
     if usage is None or not isinstance(last_usage, dict):
         return usage
-    kept = [
-        e for e in last_usage.get("early_resets") or ()
-        if isinstance(e, dict) and isinstance(e.get("seen_at"), (int, float))
-        and now - e["seen_at"] <= EARLY_RESET_KEEP_S
-    ]
-    found = {(e.get("window"), e.get("due")) for e in kept}
+    kept = recent_early_resets(last_usage, now)
+    found = {_early_key(e.get("window"), e.get("due")) for e in kept}
     def windows(u: dict):
         yield "5h", u.get("five_hour")
         yield "7d", u.get("seven_day")
-        for w in u.get("scoped") or ():
-            yield w.get("name"), w
+        scoped = u.get("scoped")
+        for w in scoped if isinstance(scoped, list) else ():
+            if isinstance(w, dict):
+                yield w.get("name"), w
     before = dict(windows(last_usage))
     for label, new in windows(usage):
         old = before.get(label)
@@ -1901,8 +1920,8 @@ def _with_early_resets(
         old_pct, new_pct = old.get("pct"), new.get("pct")
         if not all(isinstance(p, (int, float)) and not isinstance(p, bool) for p in (old_pct, new_pct)):
             continue
-        if new_pct < old_pct and (label, due) not in found:
-            found.add((label, due))
+        if new_pct < old_pct and _early_key(label, due) not in found:
+            found.add(_early_key(label, due))
             kept.append({"window": label, "due": due, "seen_at": now})
             _logger.info("Account %s: %s window reset early, was due %s", account_num, label, due)
     return {**usage, "early_resets": kept} if kept else usage

@@ -193,10 +193,10 @@ def usage_to_json(usage: dict, fetched_at: float | None = None) -> dict:
         out["spendOff"] = {"reason": off.get("reason"), "userDisabled": bool(off.get("user_disabled"))}
     if usage.get("binding"):
         out["binding"] = usage["binding"]
-    if usage.get("early_resets"):
+    if early := oauth.recent_early_resets(usage):
         out["earlyResets"] = [
             {"window": e["window"], "due": e["due"], "seenAt": e["seen_at"]}
-            for e in usage["early_resets"]
+            for e in early
         ]
     # A setup-token header-probe reading: its completeness and any refusal
     # decide whether it may gate auto-switching, so both survive export.
@@ -326,8 +326,11 @@ def usage_from_json(usage: object) -> dict:
         if not isinstance(spend.get("currency"), str):
             raise ValueError("spend.currency must be a string")
         out_spend["currency"] = spend["currency"]
-        if spend.get("limitReached") is True:
-            out_spend["limit_reached"] = True
+        if "limitReached" in spend:
+            if not isinstance(spend["limitReached"], bool):
+                raise ValueError("spend.limitReached must be a boolean")
+            if spend["limitReached"]:
+                out_spend["limit_reached"] = True
         out["spend"] = out_spend
     if "scoped" in usage:
         if not isinstance(usage["scoped"], list):
@@ -375,6 +378,7 @@ def usage_from_json(usage: object) -> dict:
                 not isinstance(item, dict)
                 or not isinstance(item.get("window"), str)
                 or not isinstance(item.get("due"), str)
+                or parse_reset_ts(item["due"]) is None
                 or not _is_number(item.get("seenAt"))
             ):
                 raise ValueError(f"earlyResets[{i}] needs window, due and seenAt")

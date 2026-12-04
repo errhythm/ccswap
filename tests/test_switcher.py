@@ -15725,6 +15725,13 @@ class TestUsageDetailRows:
         assert self._rows(binding="5h")["5h"].endswith("  binding")
 
     def test_early_reset_row(self):
-        rows = self._rows(early_resets=[
-            {"window": "5h", "due": "2099-01-01T12:00:00+00:00", "seen_at": 1.0}])
-        assert rows["Early"].startswith("5h reset early, was due Jan 1 ")
+        due = "2099-01-01T12:00:00+00:00"
+        rows = self._rows(early_resets=[{"window": "5h", "due": due, "seen_at": time.time()}])
+        assert rows["Early"] == f"5h reset early, was due {oauth.format_reset(due)[1]}"
+        # A flag older than a day is gone even when the reading was never refetched.
+        stale = self._rows(early_resets=[{"window": "5h", "due": due, "seen_at": time.time() - 86401}])
+        assert "Early" not in stale
+
+    def test_binding_is_dropped_once_that_window_has_reset(self):
+        rows = self._rows(binding="5h", five_hour={"pct": 5.0, "resets_at": "2000-01-01T00:00:00+00:00"})
+        assert not rows["5h"].endswith("binding")

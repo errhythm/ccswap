@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import time
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from unittest.mock import patch
@@ -1075,18 +1076,19 @@ class TestUsageDetailsJson:
     def test_details_round_trip(self):
         from ccswap.json_output import usage_from_json, usage_to_json
 
+        seen = time.time()
         internal = {
             "five_hour": {"pct": 5.0},
             "spend_off": {"reason": "out_of_credits", "user_disabled": False},
             "binding": "Fable",
             "scoped": [{"name": "Fable", "pct": 3.0, "share": 50.0}],
-            "early_resets": [{"window": "5h", "due": "2099-01-01T00:00:00+00:00", "seen_at": 12.5}],
+            "early_resets": [{"window": "5h", "due": "2099-01-01T00:00:00+00:00", "seen_at": seen}],
         }
         out = usage_to_json(internal)
         assert out["spendOff"] == {"reason": "out_of_credits", "userDisabled": False}
         assert out["binding"] == "Fable" and out["scoped"][0]["share"] == 50.0
         assert out["earlyResets"] == [
-            {"window": "5h", "due": "2099-01-01T00:00:00+00:00", "seenAt": 12.5}
+            {"window": "5h", "due": "2099-01-01T00:00:00+00:00", "seenAt": seen}
         ]
         back = usage_from_json(out)
         back["five_hour"].pop("countdown", None)
@@ -1106,9 +1108,17 @@ class TestUsageDetailsJson:
         ("spendOff", "x"), ("spendOff", {"reason": 1, "userDisabled": True}),
         ("spendOff", {"reason": None}), ("binding", ""), ("earlyResets", "x"),
         ("earlyResets", [{"window": "5h"}]),
+        ("earlyResets", [{"window": "5h", "due": "notatime", "seenAt": 1}]),
     ])
     def test_malformed_details_are_refused(self, key, value):
         from ccswap.json_output import usage_from_json
 
         with pytest.raises(ValueError):
             usage_from_json({"fiveHour": {"pct": 1}, key: value})
+
+    def test_a_non_boolean_limit_reached_is_refused(self):
+        from ccswap.json_output import usage_from_json
+
+        spend = {"pct": 1, "used": 1, "limit": 5, "currency": "USD", "limitReached": "yes"}
+        with pytest.raises(ValueError, match="limitReached"):
+            usage_from_json({"spend": spend})

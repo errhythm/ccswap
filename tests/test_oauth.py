@@ -2902,6 +2902,14 @@ class TestUsageDetails:
         usage = self._build(limits=self.LIMITS, weekly_scoped_shares=[item])
         assert "share" not in usage["scoped"][0]
 
+    def test_a_huge_share_is_skipped_not_raised(self):
+        data = {
+            "limits": [{"kind": "weekly_scoped", "percent": 1, "is_active": False,
+                        "scope": {"model": {"display_name": "Fable"}}}],
+            "weekly_scoped_shares": [{"limit_index": 0, "allowance_percent_of_weekly": 10**400}],
+        }
+        assert "share" not in oauth.build_usage_result(data)["scoped"][0]
+
     def test_junk_blocks_never_raise(self):
         usage = self._build(limits="x", weekly_scoped_shares=5, extra_usage={"is_enabled": False})
         assert "binding" not in usage and "spend_off" not in usage
@@ -2973,3 +2981,58 @@ class TestEarlyResets:
             self._run(self._win(80, 3 * 3600), self._win(5))
         lines = [r.getMessage() for r in caplog.records if "early" in r.getMessage()]
         assert len(lines) == 1 and "Account 2" in lines[0]
+
+    def test_seven_day_window_is_checked_too(self):
+        last = {"seven_day": self._win(60, 3 * 86400)}
+        usage = oauth._with_early_resets({"seven_day": self._win(2, 7 * 86400)}, last, self.NOW, "2")
+        assert [e["window"] for e in usage["early_resets"]] == ["7d"]
+
+    @pytest.mark.parametrize("last", [
+        {"scoped": ["x"]},
+        {"scoped": {"Fable": {}}},
+        {"early_resets": 5},
+        {"early_resets": [{"seen_at": True}]},
+        {"five_hour": {"pct": 80, "resets_at": "soon"}},
+    ])
+    def test_a_malformed_stored_reading_never_raises(self, last):
+        usage = {"five_hour": self._win(5), "scoped": [{"name": "Fable", "pct": 1.0}]}
+        assert oauth._with_early_resets(usage, last, self.NOW, "2") == usage
+
+    def test_the_same_due_time_with_other_microseconds_is_one_flag(self):
+        due = self.NOW + 3 * 3600
+        first = self._run(self._win(80, 3 * 3600), self._win(5))
+        # Another replica reports the old window again, then the reset again.
+        old = {"pct": 80, "resets_at": self._iso(due + 0.2)}
+        again = self._run(old, self._win(5), {"early_resets": first["early_resets"]})
+        assert len(again["early_resets"]) == 1
+
+    def test_a_fetch_flags_an_early_reset(self, tmp_path):
+        creds = json.dumps({"claudeAiOauth": {
+            "accessToken": "tok", "refreshToken": "r", "expiresAt": 4_000_000_000_000}})
+        body = {"seven_day": {"utilization": 3.0, "resets_at": self._iso(self.NOW + 7 * 86400)}}
+
+        def urlopen(req, timeout):
+            resp = MagicMock()
+            resp.read.return_value = json.dumps(body).encode()
+            resp.__enter__ = lambda s: s
+            resp.__exit__ = MagicMock(return_value=False)
+            return resp
+
+        last = {"seven_day": self._win(70, 2 * 86400)}
+        with patch("ccswap.oauth.urllib.request.urlopen", side_effect=urlopen), \
+                patch("ccswap.oauth.time.time", return_value=self.NOW):
+            outcome = oauth.try_fetch_usage_for_account(
+                "1", "a@b.c", creds, is_active=False, last_usage=last,
+                reset_asks_path=tmp_path / "asks.json",
+            )
+        assert outcome.usage["early_resets"] == [
+            {"window": "7d", "due": last["seven_day"]["resets_at"], "seen_at": self.NOW}]
+
+    def test_readers_drop_flags_older_than_a_day(self):
+        fresh = {"window": "5h", "due": "d", "seen_at": self.NOW - 60}
+        usage = {"early_resets": [
+            fresh,
+            {"window": "7d", "due": "d", "seen_at": self.NOW - 86401},
+            {"window": "7d", "due": "d", "seen_at": self.NOW + 3600},  # clock ahead
+        ]}
+        assert oauth.recent_early_resets(usage, self.NOW) == [fresh]
