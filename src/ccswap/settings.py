@@ -113,6 +113,9 @@ class AutoSwitchSettings:
     # below every gate by ``hysteresis_pct`` and never proactively leaves it
     # while it is below its gates. None = no preferred account.
     home_account: str | None = None
+    # Account to move to once every account is spent, while it has extra-usage
+    # credits left. Stored like ``home_account``. None = off.
+    credit_fallback: str | None = None
     # Also switch the shared Antigravity login from ``ccswap auto``, using the
     # same threshold, gates, cooldown and strategy on its Gemini quota.
     # Opt-in like Codex auto-switching.
@@ -448,6 +451,10 @@ SETTING_SPECS: dict[str, SettingSpec] = {
         SettingSpec(
             "autoswitch", "homeAccount", "home_account", "string",
             help="Account to return to once it recovers (email; 'config set' accepts a number or email)",
+        ),
+        SettingSpec(
+            "autoswitch", "creditFallback", "credit_fallback", "string",
+            help="Account with extra-usage credits to use once every account is spent (number or email)",
         ),
         SettingSpec(
             "ui", "theme", "theme", "choice", choices=("dark", "light", "auto"),

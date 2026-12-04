@@ -1759,7 +1759,7 @@ Examples:
                 else:
                     switcher._refuse_leaving_file_backend()
             raw_value = args.value
-            if args.key == "autoswitch.homeAccount":
+            if args.key in ("autoswitch.homeAccount", "autoswitch.creditFallback"):
                 # Stored as email|organizationUuid: slot numbers shift when
                 # accounts are removed, and one email can own several slots.
                 _num, _email, _org = switcher.resolve_account(raw_value.strip())

@@ -69,6 +69,7 @@ class TestConfigList:
             "autoswitch.antigravity",
             "autoswitch.antigravityWarmup",
             "autoswitch.homeAccount",
+            "autoswitch.creditFallback",
             "ui.theme",
             "ui.quotaDisplay",
             "ui.quotaLabels",
@@ -88,7 +89,7 @@ class TestConfigList:
             "usage.resetGrants",
         ):
             assert key in out
-        assert out.count("(default)") == 53
+        assert out.count("(default)") == 54
 
     def test_set_key_not_marked_default(self, temp_home, capsys):
         _run(["set", "autoswitch.cooldownSeconds", "600"], capsys)
@@ -115,7 +116,7 @@ class TestConfigList:
         assert payload["schemaVersion"] == 1
         assert payload["path"].endswith("settings.json")
         by_key = {entry["key"]: entry for entry in payload["settings"]}
-        assert len(by_key) == 53
+        assert len(by_key) == 54
         assert by_key["autoswitch.warmupFiveHour"]["value"] is False
         assert by_key["autoswitch.codexWarmup"]["value"] is False
         assert by_key["ui.starPrompt"]["value"] is True
@@ -532,6 +533,31 @@ class TestHomeAccount:
         assert code == 0
         raw = json.loads(_settings_file(capsys).read_text())
         assert raw["autoswitch"]["homeAccount"] == "you@work.com|org-1"
+
+
+class TestCreditFallback:
+    def test_unknown_account_is_rejected_and_not_stored(self, temp_home, capsys):
+        code, _, _ = _run(["set", "autoswitch.creditFallback", "nobody@example.com"], capsys)
+        assert code != 0
+        code, out, _ = _run(["get", "autoswitch.creditFallback"], capsys)
+        assert out.strip() == "(none)"
+
+    @pytest.mark.parametrize("value", ["3", "you@work.com"])
+    def test_number_or_email_is_stored_as_email_and_org(self, temp_home, capsys, value):
+        from ccswap.switcher import ClaudeAccountSwitcher
+
+        with patch.object(
+            ClaudeAccountSwitcher, "resolve_account",
+            return_value=("3", "you@work.com", "org-1"),
+        ):
+            code, _, _ = _run(["set", "autoswitch.creditFallback", value], capsys)
+        assert code == 0
+        raw = json.loads(_settings_file(capsys).read_text())
+        assert raw["autoswitch"]["creditFallback"] == "you@work.com|org-1"
+        code, _, _ = _run(["unset", "autoswitch.creditFallback"], capsys)
+        assert code == 0
+        code, out, _ = _run(["get", "autoswitch.creditFallback"], capsys)
+        assert out.strip() == "(none)"
 
 
 class TestSettingsCache:
