@@ -1069,3 +1069,46 @@ class TestUsageWindows:
         assert stale["windowsSource"] == "lastGood" and stale["windows"][0]["pct"] == 2.0
         none = usage_row_fields("token expired")
         assert none["windows"] == [] and none["windowsSource"] is None
+
+
+class TestUsageDetailsJson:
+    def test_details_round_trip(self):
+        from ccswap.json_output import usage_from_json, usage_to_json
+
+        internal = {
+            "five_hour": {"pct": 5.0},
+            "spend_off": {"reason": "out_of_credits", "user_disabled": False},
+            "binding": "Fable",
+            "scoped": [{"name": "Fable", "pct": 3.0, "share": 50.0}],
+            "early_resets": [{"window": "5h", "due": "2099-01-01T00:00:00+00:00", "seen_at": 12.5}],
+        }
+        out = usage_to_json(internal)
+        assert out["spendOff"] == {"reason": "out_of_credits", "userDisabled": False}
+        assert out["binding"] == "Fable" and out["scoped"][0]["share"] == 50.0
+        assert out["earlyResets"] == [
+            {"window": "5h", "due": "2099-01-01T00:00:00+00:00", "seenAt": 12.5}
+        ]
+        back = usage_from_json(out)
+        back["five_hour"].pop("countdown", None)
+        back["five_hour"].pop("clock", None)
+        assert back == internal
+
+    def test_spend_limit_reached_round_trips(self):
+        from ccswap.json_output import usage_from_json, usage_to_json
+
+        internal = {"spend": {"pct": 100.0, "used": 5.0, "limit": 5.0,
+                              "currency": "USD", "limit_reached": True}}
+        out = usage_to_json(internal)
+        assert out["spend"]["limitReached"] is True
+        assert usage_from_json(out)["spend"]["limit_reached"] is True
+
+    @pytest.mark.parametrize("key,value", [
+        ("spendOff", "x"), ("spendOff", {"reason": 1, "userDisabled": True}),
+        ("spendOff", {"reason": None}), ("binding", ""), ("earlyResets", "x"),
+        ("earlyResets", [{"window": "5h"}]),
+    ])
+    def test_malformed_details_are_refused(self, key, value):
+        from ccswap.json_output import usage_from_json
+
+        with pytest.raises(ValueError):
+            usage_from_json({"fiveHour": {"pct": 1}, key: value})

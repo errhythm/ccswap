@@ -55,6 +55,8 @@ With `usage.resetGrants` on, a Claude account's `usage` carries `resetCredits` l
 
 A per-model `scoped` window carries `probeAfter` (ISO-8601) when a setup-token's Fable probe (`usage.fableProbe`) found it used up: the row is kept as read, and Fable is not asked again before that time.
 
+Claude usage may also carry these optional fields. `spendOff` (`reason`, `userDisabled`) says why extra usage is off. `binding` names the limit that binds now: `5h`, `7d` or a model name. `spend.limitReached` is `true` when the spend limit is hit. A `scoped` window carries `share`, the most of the weekly limit that model may use, in percent. `earlyResets` lists windows that reset before the time given (`window`, `due`, `seenAt` as epoch seconds) in the last 24 hours.
+
 `ccswap auto --json` emits an event *stream* instead — one JSON object per line (`{"schemaVersion":1,"event":"switch","ts":…, …}` with kinds like `poll`, `switch`, `no-switch`, `account-quarantined`, `all-exhausted`, `error`). The contract is additive: new kinds and fields may appear, so scripts should ignore unknown ones. With `autoswitch.antigravity` on, Antigravity events share the stream and carry `"provider": "agy"`; Claude events have no `provider` field.
 
 File-only quota consumers can read [`<backup>/codex/usage-N.json`](codex.md#usage-snapshots-on-disk), a separate, sanitized snapshot with its own `schemaVersion: 1`. It records last-good measurements and safe failure metadata without credentials. This does not change Codex command `--json` payloads or their in-memory cache behavior.

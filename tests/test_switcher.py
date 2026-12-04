@@ -39,6 +39,7 @@ from ccswap.switcher import (
     SECURITY_SERVICE,
     SETUP_TOKEN_SCOPES,
     _format_usage_lines,
+    _usage_rows,
     _usage_entry_lines,
 )
 
@@ -15698,3 +15699,32 @@ class TestStandbyAccount:
         s = self._three(temp_home)
         record = s._get_sequence_data()["accounts"]["3"]
         assert ClaudeAccountSwitcher._carried_settings(record) == {"standby": True}
+
+
+class TestUsageDetailRows:
+    def _rows(self, **usage):
+        return dict(_usage_rows({"five_hour": {"pct": 5.0}, **usage}))
+
+    def test_spend_off_rows(self):
+        off = lambda **k: self._rows(spend_off=k)["$$"]
+        assert off(reason="out_of_credits", user_disabled=False) == "off   (out of credits)"
+        assert off(reason="out_of_credits", user_disabled=True) == "off   (turned off)"
+        assert off(reason=None, user_disabled=False) == "off"
+
+    def test_limit_reached_marks_the_spend_row(self):
+        spend = {"used": 5.0, "limit": 5.0, "pct": 100.0, "currency": "USD", "limit_reached": True}
+        assert self._rows(spend=spend)["$$"].endswith("  (!)")
+
+    def test_binding_and_share_suffixes(self):
+        rows = self._rows(
+            binding="Fable",
+            scoped=[{"name": "Fable", "pct": 3.0, "share": 50.0}],
+        )
+        assert rows["Fable"].endswith("  max 50% of 7d  binding")
+        assert not rows["5h"].endswith("binding")
+        assert self._rows(binding="5h")["5h"].endswith("  binding")
+
+    def test_early_reset_row(self):
+        rows = self._rows(early_resets=[
+            {"window": "5h", "due": "2099-01-01T12:00:00+00:00", "seen_at": 1.0}])
+        assert rows["Early"].startswith("5h reset early, was due Jan 1 ")

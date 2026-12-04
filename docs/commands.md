@@ -140,6 +140,8 @@ shown. Setup-token accounts never show them, since the usage endpoint does not
 answer those. It is off by default because ccswap otherwise identifies as itself.
 ccswap only shows these resets; use one from Claude Code.
 
+**More from the usage endpoint.** `ccswap list` also shows four things the endpoint reports. A `$$` row says why extra usage is off, such as `off   (out of credits)`. A `(!)` on the `$$` row means the spend limit is reached. The row for the limit that binds now ends in `binding`, and a per-model row ends in `max 50% of 7d` when that model may use only that much of the weekly limit. An `Early` row appears for 24 hours when a window reset well before its due time. These fields are also in `list --json`, see [json.md](json.md).
+
 ### Usage history
 
 Every time a usage store keeps a new reading (Claude, Codex and Antigravity alike), ccswap appends one row to a monthly file, `history/usage-YYYY-MM.jsonl`, under that provider's backup directory (`history/` in the backup root for Claude, `codex/history/`, `agy/history/`). A row is written only when the windows changed, plus a heartbeat every 6 hours so "held steady" differs from "nobody checked". It holds the time, provider, slot number, a stable id that is a hash, never an email, the time of that account's previous check, and each 5h and weekly window's percent and reset time. No emails, no tokens, no extra requests. Files and the directory are owner-only. Turn recording off with `history.enabled`, and bound the disk use with `history.retentionDays` (see [configuration.md](configuration.md)).

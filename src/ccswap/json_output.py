@@ -112,6 +112,8 @@ def _scoped_window_to_json(entry: dict, fetched_at: float | None) -> dict:
         out["window"] = entry["window"]
     if "probe_after" in entry:
         out["probeAfter"] = entry["probe_after"]
+    if "share" in entry:
+        out["share"] = entry["share"]
     return out
 
 
@@ -178,12 +180,24 @@ def usage_to_json(usage: dict, fetched_at: float | None = None) -> dict:
         }
         if "resets_at" in spend:
             spend_out["resetsAt"] = spend["resets_at"]
+        if spend.get("limit_reached"):
+            spend_out["limitReached"] = True
         cell = oauth.fresh_reset_strings(spend)
         if cell:
             spend_out["countdown"], spend_out["clock"] = cell
         out["spend"] = spend_out
     if "scoped" in usage:
         out["scoped"] = [_scoped_window_to_json(w, fetched_at) for w in usage["scoped"]]
+    if isinstance(usage.get("spend_off"), dict):
+        off = usage["spend_off"]
+        out["spendOff"] = {"reason": off.get("reason"), "userDisabled": bool(off.get("user_disabled"))}
+    if usage.get("binding"):
+        out["binding"] = usage["binding"]
+    if usage.get("early_resets"):
+        out["earlyResets"] = [
+            {"window": e["window"], "due": e["due"], "seenAt": e["seen_at"]}
+            for e in usage["early_resets"]
+        ]
     # A setup-token header-probe reading: its completeness and any refusal
     # decide whether it may gate auto-switching, so both survive export.
     if usage.get("source") == oauth.USAGE_SOURCE_HEADERS:
@@ -312,6 +326,8 @@ def usage_from_json(usage: object) -> dict:
         if not isinstance(spend.get("currency"), str):
             raise ValueError("spend.currency must be a string")
         out_spend["currency"] = spend["currency"]
+        if spend.get("limitReached") is True:
+            out_spend["limit_reached"] = True
         out["spend"] = out_spend
     if "scoped" in usage:
         if not isinstance(usage["scoped"], list):
@@ -328,8 +344,43 @@ def usage_from_json(usage: object) -> dict:
                 if not isinstance(probe_after, str) or parse_reset_ts(probe_after) is None:
                     raise ValueError(f"{label}.probeAfter must be an ISO-8601 time")
                 entry["probe_after"] = probe_after
+            share = window.get("share")
+            if share is not None:
+                if not _is_number(share) or not 0 <= share <= 100:
+                    raise ValueError(f"{label}.share must be a number from 0 to 100")
+                entry["share"] = float(share)
             scoped.append({"name": name, **entry})
         out["scoped"] = scoped
+    if "spendOff" in usage:
+        off = usage["spendOff"]
+        if not isinstance(off, dict):
+            raise ValueError("spendOff must be an object")
+        reason = off.get("reason")
+        if reason is not None and not isinstance(reason, str):
+            raise ValueError("spendOff.reason must be a string or null")
+        if not isinstance(off.get("userDisabled"), bool):
+            raise ValueError("spendOff.userDisabled must be a boolean")
+        out["spend_off"] = {"reason": reason, "user_disabled": off["userDisabled"]}
+    if "binding" in usage:
+        if not isinstance(usage["binding"], str) or not usage["binding"]:
+            raise ValueError("binding must be a non-empty string")
+        out["binding"] = usage["binding"]
+    if "earlyResets" in usage:
+        early = usage["earlyResets"]
+        if not isinstance(early, list):
+            raise ValueError("earlyResets must be a list")
+        out["early_resets"] = []
+        for i, item in enumerate(early):
+            if (
+                not isinstance(item, dict)
+                or not isinstance(item.get("window"), str)
+                or not isinstance(item.get("due"), str)
+                or not _is_number(item.get("seenAt"))
+            ):
+                raise ValueError(f"earlyResets[{i}] needs window, due and seenAt")
+            out["early_resets"].append(
+                {"window": item["window"], "due": item["due"], "seen_at": float(item["seenAt"])}
+            )
     if "rejected" in usage:
         rejected = usage["rejected"]
         if not isinstance(rejected, dict):

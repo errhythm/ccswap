@@ -1319,9 +1319,19 @@ def build_usage_result(data: dict) -> dict | None:
                 if eu.get("resets_at"):
                     spend_entry["resets_at"] = eu["resets_at"]
                     spend_entry["countdown"], spend_entry["clock"] = format_reset(eu["resets_at"])
+                if eu.get("spend_limit_reached") is True:
+                    spend_entry["limit_reached"] = True
                 result["spend"] = spend_entry
             except (TypeError, ValueError) as e:
                 _logger.debug("extra_usage parse failed: %r", e)
+    elif isinstance(eu, dict) and eu.get("is_enabled") is False:
+        reason = eu.get("disabled_reason")
+        user_disabled = eu.get("user_disabled") is True
+        if (isinstance(reason, str) and reason) or user_disabled:
+            result["spend_off"] = {
+                "reason": reason if isinstance(reason, str) and reason else None,
+                "user_disabled": user_disabled,
+            }
 
     # Per-model weekly limits live in the newer ``limits`` array as
     # ``weekly_scoped`` entries carrying a ``scope.model.display_name`` (e.g.
@@ -1350,12 +1360,51 @@ def build_usage_result(data: dict) -> dict | None:
             scoped.append(scoped_entry)
         if scoped:
             result["scoped"] = scoped
+        _add_limit_details(limits, data.get("weekly_scoped_shares"), result)
 
     banked = _banked_resets(data.get("cedar_ember"))
     if banked is not None:
         result["reset_credits"] = banked
 
     return result if result else None
+
+
+def _scoped_name(lim: dict) -> str | None:
+    scope = lim.get("scope")
+    model = scope.get("model") if isinstance(scope, dict) else None
+    name = model.get("display_name") if isinstance(model, dict) else None
+    return name if isinstance(name, str) and name else None
+
+
+def _add_limit_details(limits: list, shares: object, result: dict) -> None:
+    """Display-only extras from ``limits``: which limit binds, and each
+    model's share of the weekly limit. Anything malformed is skipped."""
+    active = [l for l in limits if isinstance(l, dict) and l.get("is_active") is True]
+    if len(active) == 1:
+        kind = active[0].get("kind")
+        binding = {"session": "5h", "weekly_all": "7d"}.get(kind) if isinstance(kind, str) else None
+        if kind == "weekly_scoped":
+            binding = _scoped_name(active[0])
+        if binding:
+            result["binding"] = binding
+    if not isinstance(shares, list):
+        return
+    by_name = {w["name"]: w for w in result.get("scoped", ())}
+    for item in shares:
+        if not isinstance(item, dict):
+            continue
+        index, allowance = item.get("limit_index"), item.get("allowance_percent_of_weekly")
+        if (
+            isinstance(index, bool) or not isinstance(index, int)
+            or not 0 <= index < len(limits) or not isinstance(limits[index], dict)
+            or limits[index].get("kind") != "weekly_scoped"
+            or isinstance(allowance, bool) or not isinstance(allowance, (int, float))
+            or not math.isfinite(allowance) or not 0 <= allowance <= 100
+        ):
+            continue
+        entry = by_name.get(_scoped_name(limits[index]))
+        if entry is not None:
+            entry["share"] = float(allowance)
 
 
 def _banked_resets(block: object) -> dict | None:
@@ -1621,9 +1670,8 @@ def try_fetch_usage_for_account(
         _note_reset_ask(reset_asks_path, asked_key, now)
 
     def result(data: dict) -> UsageOutcome:
-        return UsageOutcome(
-            _with_banked_resets(build_usage_result(data), last_usage, resets_on, ask_resets, now)
-        )
+        usage = _with_banked_resets(build_usage_result(data), last_usage, resets_on, ask_resets, now)
+        return UsageOutcome(_with_early_resets(usage, last_usage, now, account_num))
 
     if (
         not is_active
@@ -1806,6 +1854,58 @@ def _with_banked_resets(
     if asked:
         return {**usage, "reset_credits_checked_at": now}
     return carry_banked_resets(usage, last_usage)
+
+
+EARLY_RESET_KEEP_S = 24 * 3600
+_EARLY_RESET_DUE_MIN_S = 10 * 60
+_EARLY_RESET_MOVE_MIN_S = 60 * 60
+
+
+def _iso_epoch(value: object) -> float | None:
+    try:
+        return datetime.fromisoformat(str(value).replace("Z", "+00:00")).timestamp()
+    except ValueError:
+        return None
+
+
+def _with_early_resets(
+    usage: dict | None, last_usage: dict | None, now: float, account_num: str
+) -> dict | None:
+    """``usage`` with ``early_resets``: windows whose reset came, or moved,
+    well before the time the previous reading gave, with the percentage
+    dropped. Earlier flags are kept for ``EARLY_RESET_KEEP_S``."""
+    if usage is None or not isinstance(last_usage, dict):
+        return usage
+    kept = [
+        e for e in last_usage.get("early_resets") or ()
+        if isinstance(e, dict) and isinstance(e.get("seen_at"), (int, float))
+        and now - e["seen_at"] <= EARLY_RESET_KEEP_S
+    ]
+    found = {(e.get("window"), e.get("due")) for e in kept}
+    def windows(u: dict):
+        yield "5h", u.get("five_hour")
+        yield "7d", u.get("seven_day")
+        for w in u.get("scoped") or ():
+            yield w.get("name"), w
+    before = dict(windows(last_usage))
+    for label, new in windows(usage):
+        old = before.get(label)
+        if not isinstance(old, dict) or not isinstance(new, dict):
+            continue
+        due, then = old.get("resets_at"), _iso_epoch(old.get("resets_at"))
+        if then is None or then - now <= _EARLY_RESET_DUE_MIN_S:
+            continue
+        moved = _iso_epoch(new.get("resets_at")) if new.get("resets_at") else None
+        if moved is not None and abs(moved - then) <= _EARLY_RESET_MOVE_MIN_S:
+            continue
+        old_pct, new_pct = old.get("pct"), new.get("pct")
+        if not all(isinstance(p, (int, float)) and not isinstance(p, bool) for p in (old_pct, new_pct)):
+            continue
+        if new_pct < old_pct and (label, due) not in found:
+            found.add((label, due))
+            kept.append({"window": label, "due": due, "seen_at": now})
+            _logger.info("Account %s: %s window reset early, was due %s", account_num, label, due)
+    return {**usage, "early_resets": kept} if kept else usage
 
 
 BANKED_RESET_KEYS = ("reset_credits", "reset_credits_checked_at")
