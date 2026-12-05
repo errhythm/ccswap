@@ -294,5 +294,8 @@ def test_list_accounts_judges_the_decision_reading(temp_home, sample_sequence_da
     with patch.object(switcher, "_build_accounts_info", return_value=info), \
          patch.object(switcher, "_collect_usage_entries", return_value=entries):
         rows = switcher.list_accounts(json_output=True)["accounts"]
+        snap = switcher.accounts_snapshot(fetch=set())
     assert rows[0]["usePlan"]["state"] == "use-now"
     assert "usePlan" not in rows[1]
+    # The TUI and menu bar read the same labels from the snapshot.
+    assert [a.use_plan and a.use_plan["state"] for a in snap.accounts] == ["use-now", None]

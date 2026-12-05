@@ -160,6 +160,9 @@ class AccountSnapshot:
     # 5d 12h" note every account view shows while the login is due.
     login_expires_at: float | None = None
     standby: bool = False  # reserve: an auto-switch target only when no regular account qualifies
+    #: The account's use-plan label (``use_plan.use_plans``: ``state``,
+    #: ``until``, ``unused_pct``, ``why``), or None when it has none.
+    use_plan: dict | None = None
 
     @property
     def display_tag(self) -> str:

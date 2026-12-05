@@ -2393,6 +2393,29 @@ class ClaudeAccountSwitcher:
                 self._logger.debug("Could not save subscription plans: %r", e)
         return self._stored_subscription_plans(accounts_info)
 
+    def _use_plans(self, accounts_info: list, entries: dict, seq_data: dict) -> dict[str, dict]:
+        """``use_plan.use_plans`` for one collect pass. Judged on the reading
+        and the settings auto-switching decides on, so a stale or failed
+        reading, or one auto would leave, never reads as "use now"."""
+        auto = load_settings(self.backup_dir)
+        return use_plan.use_plans(
+            {
+                str(info[0]): use_plan.UsePlanInput(
+                    usage=entries[str(info[0])].decision_value(),
+                    fetched_at=entries[str(info[0])].fetched_at,
+                    disabled=self._disabled_from_data(seq_data, str(info[0])),
+                    standby=self._standby_from_data(seq_data, str(info[0])),
+                )
+                for info in accounts_info
+            },
+            self._usage_store.clock(),
+            gates=gate_thresholds(auto),
+            active=next((str(info[0]) for info in accounts_info if info[4]), None),
+            models=effective_model_names(auto),
+            caps=weekly_cap_map(auto.weekly_caps),
+            windows=parse_window_selection(auto.windows),
+        )
+
     def accounts_snapshot(self, fetch: set[str] | None = None) -> AccountsSnapshot:
         """One-pass structured snapshot of every managed account, for the TUI.
 
@@ -2408,6 +2431,7 @@ class ClaudeAccountSwitcher:
         entries = self._collect_usage_entries(accounts_info, fetch=fetch)
         plans = self._plans_for_pass(accounts_info, fetch)
         seq_data = self._get_sequence_data() or {}
+        use_plans = self._use_plans(accounts_info, entries, seq_data)
         active_number: str | None = None
         accounts: list[AccountSnapshot] = []
         for num, email, org_name, org_uuid, is_active, creds, alias in accounts_info:
@@ -2429,6 +2453,7 @@ class ClaudeAccountSwitcher:
                     standby=self._standby_from_data(seq_data, n),
                     login_expires_at=oauth.login_expires_at_epoch(creds),
                     subscription_plan=plans.get(n),
+                    use_plan=use_plans.get(n),
                 )
             )
         return AccountsSnapshot(
@@ -7305,26 +7330,7 @@ class ClaudeAccountSwitcher:
             ))
 
         seq_data = self._get_sequence_data() or {}
-        # Judged on the reading and the settings auto-switching decides on, so
-        # a stale or failed reading, or one auto would leave, never reads as "use now".
-        auto = load_settings(self.backup_dir)
-        use_plans = use_plan.use_plans(
-            {
-                str(info[0]): use_plan.UsePlanInput(
-                    usage=entries[str(info[0])].decision_value(),
-                    fetched_at=entries[str(info[0])].fetched_at,
-                    disabled=self._disabled_from_data(seq_data, str(info[0])),
-                    standby=self._standby_from_data(seq_data, str(info[0])),
-                )
-                for info in accounts_info
-            },
-            self._usage_store.clock(),
-            gates=gate_thresholds(auto),
-            active=next((str(info[0]) for info in accounts_info if info[4]), None),
-            models=effective_model_names(auto),
-            caps=weekly_cap_map(auto.weekly_caps),
-            windows=parse_window_selection(auto.windows),
-        )
+        use_plans = self._use_plans(accounts_info, entries, seq_data)
 
         if json_output:
             return self._build_list_payload(accounts_info, entries, plans, use_plans)
