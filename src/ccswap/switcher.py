@@ -420,7 +420,7 @@ def _use_row(plan: dict) -> tuple[str, str]:
     elif state == "waiting":
         body = f"after {clock}   {plan.get('why') or '5h full'}"
     elif state == "blocked":
-        body = f"blocked until {clock}   7d full"
+        body = f"blocked until {clock}   {plan.get('why') or '7d'} full"
     elif state == "unused":
         body = f"~{plan['unused_pct']:.0f}% of 7d unused at reset {clock}"
     else:
@@ -7305,8 +7305,9 @@ class ClaudeAccountSwitcher:
             ))
 
         seq_data = self._get_sequence_data() or {}
-        # Judged on the reading auto-switching decides on, so a stale or failed
-        # one never reads as "use now".
+        # Judged on the reading and the settings auto-switching decides on, so
+        # a stale or failed reading, or one auto would leave, never reads as "use now".
+        auto = load_settings(self.backup_dir)
         use_plans = use_plan.use_plans(
             {
                 str(info[0]): use_plan.UsePlanInput(
@@ -7318,8 +7319,11 @@ class ClaudeAccountSwitcher:
                 for info in accounts_info
             },
             self._usage_store.clock(),
-            gates=gate_thresholds(load_settings(self.backup_dir)),
+            gates=gate_thresholds(auto),
             active=next((str(info[0]) for info in accounts_info if info[4]), None),
+            models=effective_model_names(auto),
+            caps=weekly_cap_map(auto.weekly_caps),
+            windows=parse_window_selection(auto.windows),
         )
 
         if json_output:

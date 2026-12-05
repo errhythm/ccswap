@@ -140,6 +140,46 @@ def test_the_use_row_comes_before_the_login_row():
     assert "use:" in lines[-2] and "login" in lines[-1]
 
 
+def test_a_watched_model_window_that_is_full_blocks():
+    r = reading(seven_in=D)
+    r.usage["scoped"] = [{"name": "Fable", "pct": 100.0, "resets_at": iso(NOW + 2 * D)}]
+    other = reading(seven_in=2 * D)
+    plans = use_plans({"1": r, "2": other}, NOW, models=("Fable",))
+    assert plans["1"] == {"state": "blocked", "until": NOW + 2 * D, "unused_pct": None, "why": "Fable"}
+    assert state(plans, "2") == "use-now"
+    # Not watched: the model window does not decide.
+    assert state(use_plans({"1": r, "2": other}, NOW), "1") == "use-now"
+
+
+def test_a_model_window_past_its_threshold_cannot_win():
+    r = reading(seven_in=D)
+    r.usage["scoped"] = [{"name": "Fable", "pct": 95.0, "resets_at": iso(NOW + D)}]
+    plans = use_plans({"1": r, "2": reading(seven_in=2 * D)}, NOW, GateThresholds(90.0, {}), models=("Fable",))
+    assert state(plans, "2") == "use-now" and state(plans, "1") in ("later", "unused")
+
+
+def test_a_weekly_cap_counts_as_the_limit():
+    plans = use_plans({"1": reading(seven=50, seven_in=D), "2": reading(seven_in=2 * D)}, NOW, caps={"1": 50.0})
+    assert plans["1"]["state"] == "blocked" and plans["1"]["why"] == "7d"
+    assert state(plans, "2") == "use-now"
+
+
+def test_waiting_lasts_until_the_later_of_5h_and_a_refused_probe():
+    r = reading(five=95, five_in=H)
+    r.usage["rejected"] = {"resets_at": iso(NOW + 2 * H)}
+    plan = use_plans({"1": r}, NOW, GateThresholds(90.0, {}))["1"]
+    assert (plan["state"], plan["until"], plan["why"]) == ("waiting", NOW + 2 * H, "limit reached")
+    r.usage["rejected"] = {"resets_at": iso(NOW + H / 2)}
+    plan = use_plans({"1": r}, NOW, GateThresholds(90.0, {}))["1"]
+    assert (plan["until"], plan["why"]) == (NOW + H, "5h at 95%")
+
+
+def test_a_5h_only_window_selection_ignores_the_weekly_threshold():
+    gates = GateThresholds(90.0, {})
+    plans = use_plans({"1": reading(seven=95, seven_in=D), "2": reading(seven_in=2 * D)}, NOW, gates, windows=("5h",))
+    assert state(plans, "1") == "use-now"
+
+
 def test_unused_threshold_boundary():
     winner = reading(seven_in=D)
     # 3.5 days in, 45% used projects 90% total: exactly 10% unused.

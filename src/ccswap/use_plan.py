@@ -11,7 +11,7 @@ from __future__ import annotations
 from typing import NamedTuple
 
 from ccswap import oauth, pace
-from ccswap.poll_policy import parse_reset_ts
+from ccswap.poll_policy import parse_reset_ts, weekly_capped
 from ccswap.settings import GateThresholds
 
 # Least share of the week worth calling "unused" at reset; below it is noise.
@@ -37,22 +37,38 @@ def _slot_key(num: str) -> tuple[int, str]:
     return (len(num), num)  # numeric order for digit strings
 
 
+def _running(usage: dict, now: float) -> dict:
+    """``usage`` without windows whose reset has passed: their pct describes
+    a window that ended."""
+    out = {k: v for k, v in usage.items()
+           if not (k in ("five_hour", "seven_day") and oauth.window_reset_passed(v, now))}
+    scoped = usage.get("scoped")
+    if isinstance(scoped, list):
+        out["scoped"] = [w for w in scoped if isinstance(w, dict) and not oauth.window_reset_passed(w, now)]
+    return out
+
+
 def use_plans(
     readings: dict[str, UsePlanInput],
     now: float,
     gates: GateThresholds | None = None,
     active: str | None = None,
+    models: tuple[str, ...] = (),
+    caps: dict[str, float] | None = None,
+    windows: tuple[str, ...] = ("5h", "7d"),
 ) -> dict[str, dict]:
     """``{account: {"state", "until", "unused_pct", "why"}}``; an absent account
     has no label.
 
-    States: ``blocked`` (7d full, until its reset), ``waiting`` (5h at its
-    auto-switch threshold or a refused probe, until that resets), ``use-now``
-    (room under every threshold and the soonest weekly reset, else the most
-    headroom), ``unused`` (on pace ``unused_pct`` of the week is lost at reset)
-    and ``later``. ``gates`` are auto-switch's thresholds, so "use now" never
-    names an account auto would leave; without them only 100% counts as full.
-    Ties go to ``active``, then the lowest slot, whatever order ``readings`` has.
+    States: ``blocked`` (7d or a watched model window full, until its reset),
+    ``waiting`` (5h at its auto-switch threshold or a refused probe, until the
+    later of the two lifts), ``use-now`` (every watched window under its
+    threshold and the soonest weekly reset, else the most headroom),
+    ``unused`` (on pace ``unused_pct`` of the week is lost at reset) and
+    ``later``. ``gates``, ``models``, ``caps`` (slot -> weekly cap pct) and
+    ``windows`` are auto-switch's, so "use now" never names an account auto
+    would leave; without gates only 100% counts as full. Ties go to
+    ``active``, then the lowest slot, whatever order ``readings`` has.
     """
     def line(label: str) -> float:
         return gates.for_label(label) if gates is not None else 100.0
@@ -62,21 +78,34 @@ def use_plans(
     for num, r in readings.items():
         if r.disabled or not isinstance(r.usage, dict):
             continue
-        five, seven = _window(r.usage, "five_hour", now), _window(r.usage, "seven_day", now)
-        rejected = r.usage.get("rejected")
-        refused_until = parse_reset_ts(rejected.get("resets_at")) if isinstance(rejected, dict) else None
+        usage = _running(weekly_capped(r.usage, (caps or {}).get(num)), now)
+        five, seven = _window(usage, "five_hour", now), _window(usage, "seven_day", now)
+        watched = oauth.relevant_windows(usage, models, windows)
+        full = [(label, at) for label, pct, at in watched
+                if label not in ("5h", "rejected") and pct >= 100]
         if seven and seven["pct"] >= 100:
-            plans[num] = _plan("blocked", parse_reset_ts(seven.get("resets_at")), why="7d")
-        elif five and five["pct"] >= line("5h"):
-            plans[num] = _plan("waiting", parse_reset_ts(five.get("resets_at")), why=f"5h at {five['pct']:.0f}%")
-        elif isinstance(rejected, dict) and (refused_until is None or refused_until > now):
-            plans[num] = _plan("waiting", refused_until, why="limit reached")
+            full.insert(0, ("7d", seven.get("resets_at")))
+        waits = [(parse_reset_ts(five.get("resets_at")), f"5h at {five['pct']:.0f}%")] \
+            if five and five["pct"] >= line("5h") else []
+        rejected = usage.get("rejected")
+        if isinstance(rejected, dict):
+            lifts = parse_reset_ts(rejected.get("resets_at"))
+            if lifts is None or lifts > now:
+                waits.append((lifts, "limit reached"))
+        if full:
+            label, at = full[0]
+            plans[num] = _plan("blocked", parse_reset_ts(at), why=label)
+        elif waits:
+            # Usable only once every wait has lifted: the latest one decides.
+            known = [w for w in waits if w[0] is not None]
+            until, why = max(known, key=lambda w: w[0]) if known else waits[0]
+            plans[num] = _plan("waiting", until, why=why)
         else:
-            room = oauth.account_headroom({**r.usage, "five_hour": five, "seven_day": seven}, ())
+            room = oauth.account_headroom(usage, models)
             if room is not None and room > 0:
                 reset = parse_reset_ts(seven.get("resets_at")) if seven else None
-                # A weekly at its threshold keeps its own label but is never "use now".
-                below = not (seven and seven["pct"] >= line("7d"))
+                # Past a threshold the account keeps its own label but is never "use now".
+                below = all(pct < line("7d" if label == "Weekly" else label) for label, pct, _ in watched)
                 headroom[num] = (room, reset if reset is not None and reset > now else None, seven, below)
 
     def tie(num: str) -> tuple:
