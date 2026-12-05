@@ -2219,6 +2219,8 @@ Commands:
   %(prog)s agy <command>              manage Antigravity accounts
   %(prog)s auto                       auto-switch when nearing rate limits
   %(prog)s hub install | serve | key  serve usage to T3 Code as a CLIProxyAPI hub
+  %(prog)s guard serve | install      block paid extra usage via a loopback proxy
+  %(prog)s guard status               show whether the guard proxy is up
   %(prog)s config [set KEY VALUE]     show or change settings (settings.json)
   %(prog)s history [--days N]         weekly usage over time and when it runs out
   %(prog)s unclaimed [--purge ID]     list or drop stashed credential entries
