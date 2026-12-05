@@ -1026,7 +1026,7 @@ def _agy_run_command(argv: list[str]) -> None:
 def _agy_run_launch(args: argparse.Namespace, tail: list[str]) -> None:
     """Resolve an Antigravity account, stage its isolated directory, and exec agy."""
     try:
-        from ccswap.agy import AgyAccountSwitcher
+        from ccswap.agy import AgyAccountSwitcher, AgyError
         from ccswap.settings import load_run_settings, load_settings
 
         if tail in (["--version"], ["-v"], ["--help"], ["-h"]):
@@ -1079,13 +1079,20 @@ def _agy_run_launch(args: argparse.Namespace, tail: list[str]) -> None:
                 _exec_agy(tail, {})
                 return
         else:
+            # AGY keeps no activeAccountNumber in its roster: the active
+            # account is the saved one matching the native login.
             data = provider._roster()
-            active = data.get("activeAccountNumber")
-            if isinstance(active, str) and active in (data.get("accounts") or {}):
-                num = active
-            else:
+            active = None
+            if data.get("accounts"):
+                try:
+                    login = provider._native()
+                except AgyError:
+                    login = None
+                active = provider._matching(data, login.credential) if login else None
+            if active is None:
                 _exec_agy(tail, {})
                 return
+            num = active
 
         _, rewritten_tail, env_updates = provider.stage_session_dir(num, tail)
         _exec_agy(rewritten_tail, env_updates)
@@ -1743,7 +1750,7 @@ Defaults live in settings.json in the backup root; flags override them.
 
         agy_engine = None
         if settings.antigravity:
-            from ccswap.agy import AgyAccountSwitcher
+            from ccswap.agy import AgyAccountSwitcher, AgyError
             from ccswap.agy_autoswitch import AgyAutoSwitchEngine
 
             agy_engine = AgyAutoSwitchEngine(

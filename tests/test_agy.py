@@ -2089,3 +2089,27 @@ def test_agy_cli_run_fail_closed_exits_3_and_passes_version_through(provider, mo
 
     cli._agy_run_command(["run", "--auto-pick", "--fail-closed", "--quiet", "--", "--version"])
     assert exec_calls == [(["--version"], {})]
+
+
+def test_agy_cli_bare_run_stages_the_account_matching_the_native_login(provider, monkeypatch):
+    from ccswap import cli
+
+    two_accounts(provider)
+    staged, exec_calls = [], []
+    monkeypatch.setattr(cli, "_exec_agy", lambda tail, env: exec_calls.append((tail, env)))
+    monkeypatch.setattr(cli.paths, "get_backup_root", lambda: provider.backup_dir.parent)
+    monkeypatch.setattr(agy, "AgyAccountSwitcher", lambda debug=False: provider)
+    monkeypatch.setattr(
+        provider, "stage_session_dir", lambda num, tail: staged.append(num) or (None, tail, {"STAGED": num})
+    )
+
+    cli._agy_run_command(["run", "--quiet", "--", "acp"])
+    assert staged == ["2"]
+    assert exec_calls == [(["acp"], {"STAGED": "2"})]
+
+    native(auth("unknown@example.com"))
+    staged.clear()
+    exec_calls.clear()
+    cli._agy_run_command(["run", "--quiet", "--", "acp"])
+    assert staged == []
+    assert exec_calls == [(["acp"], {})]
