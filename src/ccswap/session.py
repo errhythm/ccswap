@@ -594,8 +594,8 @@ def scan_live_sessions(session_dir: Path) -> tuple[list[ClaudeSession], int]:
 _LAUNCH_LEASE_TTL_S = 15.0
 
 
-def _active_launch_leases(backup_dir: Path, now: float) -> dict[str, int]:
-    """Count unexpired short-lived launch leases per slot (read-only helper)."""
+def _active_launch_lease_times(backup_dir: Path, now: float) -> dict[str, list[float]]:
+    """Unexpired short-lived launch lease times per slot (read-only helper)."""
     lease_path = backup_dir / "sessions" / ".launch-leases.json"
     try:
         raw = json.loads(lease_path.read_text(encoding="utf-8"))
@@ -603,7 +603,7 @@ def _active_launch_leases(backup_dir: Path, now: float) -> dict[str, int]:
         return {}
     if not isinstance(raw, list):
         return {}
-    counts: dict[str, int] = {}
+    times: dict[str, list[float]] = {}
     for entry in raw:
         if (
             isinstance(entry, dict)
@@ -611,9 +611,37 @@ def _active_launch_leases(backup_dir: Path, now: float) -> dict[str, int]:
             and isinstance(entry.get("ts"), (int, float))
             and now - float(entry["ts"]) < _LAUNCH_LEASE_TTL_S
         ):
-            slot = entry["slot"]
-            counts[slot] = counts.get(slot, 0) + 1
-    return counts
+            times.setdefault(entry["slot"], []).append(float(entry["ts"]))
+    return times
+
+
+def _active_launch_leases(backup_dir: Path, now: float) -> dict[str, int]:
+    """Count unexpired short-lived launch leases per slot (read-only helper)."""
+    return {
+        slot: len(times)
+        for slot, times in _active_launch_lease_times(backup_dir, now).items()
+    }
+
+
+def _unmatched_leases(lease_times: list[float], session_starts: list[float]) -> int:
+    """Leases whose launch has no live session yet.
+
+    A launch's session record starts at or after its lease, so each lease is
+    matched to the earliest unused live session that started no earlier. A
+    matched lease is already counted as that live session; counting it again
+    would charge one launch twice until the lease expires.
+    """
+    starts = sorted(session_starts)
+    used = 0
+    unmatched = 0
+    for ts in sorted(lease_times):
+        while used < len(starts) and starts[used] < ts:
+            used += 1
+        if used < len(starts):
+            used += 1
+        else:
+            unmatched += 1
+    return unmatched
 
 
 def _record_launch_lease(backup_dir: Path, slot: str, now: float) -> None:
@@ -774,9 +802,11 @@ def auto_pick_slot(
         if active in sessions:
             sessions[active] += len(list_sessions(get_default_claude_config_home()))
         if record_lease:
-            leases = _active_launch_leases(switcher.backup_dir, now)
+            leases = _active_launch_lease_times(switcher.backup_dir, now)
             for n in candidates:
-                sessions[n] = sessions.get(n, 0) + leases.get(n, 0)
+                if leases.get(n):
+                    starts = switcher.live_session_starts_for(n, emails[n])
+                    sessions[n] = sessions.get(n, 0) + _unmatched_leases(leases[n], starts)
         picked = pick_least_busy(
             candidates, usage, sessions, gate_thresholds(settings),
             effective_model_names(settings), parse_window_selection(settings.windows),

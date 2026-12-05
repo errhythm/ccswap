@@ -5736,6 +5736,7 @@ class _PickEnv:
         sw.account_kind_for.side_effect = lambda n: (kinds or {}).get(n, "oauth")
         sw.account_identity.side_effect = lambda n: {"email": f"{n}@x.com"}
         sw.live_session_pids_for.return_value = []
+        sw.live_session_starts_for.return_value = []
         sw._get_sequence_data_migrated.return_value = {}
         sw._find_account_slot.return_value = active
         sw.usage_entries_by_account.return_value = {
@@ -5835,6 +5836,41 @@ def test_auto_pick_launch_leases_spread_parallel_spawns(monkeypatch, tmp_path):
     assert picks.count("1") == 3
     assert picks.count("2") == 3
     assert picks.count("3") == 3
+
+
+def test_auto_pick_does_not_count_a_lease_whose_session_is_live(monkeypatch, tmp_path):
+    """A launch whose session record is already visible counts once, not twice."""
+    import time
+
+    from ccswap.settings import set_setting
+
+    backup = tmp_path / "backup"
+    (backup / "sessions").mkdir(parents=True)
+    set_setting(backup, "run.reservePercent5h", "8")
+    set_setting(backup, "run.reservePercent7d", "0")
+    now = time.time()
+    (backup / "sessions" / ".launch-leases.json").write_text(
+        json.dumps([{"slot": "2", "ts": now - 5}]), encoding="utf-8"
+    )
+    env = _PickEnv(monkeypatch, {"1": _u(five=95), "2": _u(five=80)}, plain=0)
+    env.sw.backup_dir = backup
+    env.sw.live_session_pids_for.side_effect = lambda n, e: [4242] if n == "2" else []
+    env.sw.live_session_starts_for.side_effect = lambda n, e: [now - 4] if n == "2" else []
+    picked = env.pick(record_lease=True)
+    assert picked is not None
+    assert picked[:3] == ("2", "2@x.com", 1)
+
+
+def test_unmatched_leases_counts_only_launches_without_a_live_session():
+    from ccswap.session import _unmatched_leases
+
+    assert _unmatched_leases([], [1.0]) == 0
+    assert _unmatched_leases([10.0], []) == 1
+    assert _unmatched_leases([10.0], [11.0]) == 0
+    # A session that started before the lease belongs to an earlier launch.
+    assert _unmatched_leases([10.0], [9.0]) == 1
+    assert _unmatched_leases([10.0, 12.0], [11.0]) == 1
+    assert _unmatched_leases([10.0, 12.0], [11.0, 13.0]) == 0
 
 
 def test_auto_pick_keeps_unexpired_last_good_floor_for_stale_spent_account(monkeypatch):
