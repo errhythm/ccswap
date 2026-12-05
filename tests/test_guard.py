@@ -2,16 +2,19 @@
 
 from __future__ import annotations
 
+import base64
 import http.client
 import json
+import socket
+import ssl
 import threading
-import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
+from unittest.mock import patch
 
 import pytest
 
-from ccswap import guard
+from ccswap import cli, guard, hub, launch_agent
 from ccswap.settings import GuardSettings, load_guard_settings, set_setting
 
 
@@ -72,6 +75,14 @@ def _make_upstream(ustate: _UpstreamState):
     return UpstreamHandler
 
 
+_TEST_ACCOUNTS = {
+    "tok-stream": guard.account_key("stream@example.com"),
+    "secret-token-A": guard.account_key("a@example.com"),
+    "secret-token-B": guard.account_key("b@example.com"),
+    "tok-thresh": guard.account_key("thresh@example.com"),
+}
+
+
 @pytest.fixture
 def proxy_env(tmp_path: Path):
     clock = _FakeClock()
@@ -90,7 +101,11 @@ def proxy_env(tmp_path: Path):
     )
     proxy = ThreadingHTTPServer(
         ("127.0.0.1", 0),
-        guard.make_handler(gstate, upstream_url=f"http://127.0.0.1:{up_port}"),
+        guard.make_handler(
+            gstate,
+            upstream_url=f"http://127.0.0.1:{up_port}",
+            resolve_account=lambda tok: _TEST_ACCOUNTS.get(tok or ""),
+        ),
     )
     px_port = proxy.server_address[1]
     t_px = threading.Thread(target=proxy.serve_forever, daemon=True)
@@ -134,7 +149,7 @@ def test_sse_streaming_passthrough(proxy_env):
     assert len(ustate.calls) == 1
 
 
-def test_overage_header_trips_token_blocks_messages_and_isolates_other_accounts(proxy_env):
+def test_overage_header_trips_account_blocks_messages_and_isolates_other_accounts(proxy_env):
     port, ustate, _, clock, state_path = proxy_env
     reset_ts = int(clock.now + 3600)
     ustate.next_headers = {
@@ -148,7 +163,7 @@ def test_overage_header_trips_token_blocks_messages_and_isolates_other_accounts(
     assert s1 == 200
     assert len(ustate.calls) == 1
 
-    # Second call for token A is short-circuited locally with synthetic 429;
+    # Second call for account A is short-circuited locally with synthetic 429;
     # upstream is NOT hit.
     s2, h2, b2 = _req(port, "POST", "/v1/messages", token="secret-token-A", body=b'{"x":2}')
     assert s2 == 429
@@ -160,25 +175,27 @@ def test_overage_header_trips_token_blocks_messages_and_isolates_other_accounts(
     assert "extra usage" in err["error"]["message"].lower()
     assert len(ustate.calls) == 1
 
-    # Non-message endpoints for token A still pass through.
+    # Non-message endpoints for account A still pass through.
     ustate.next_headers = {}
     s3, _, _ = _req(port, "GET", "/api/oauth/usage", token="secret-token-A")
     assert s3 == 200
     assert len(ustate.calls) == 2
 
-    # Different account (token B) is completely unaffected.
+    # Different account (account B) is completely unaffected.
     s4, _, _ = _req(port, "POST", "/v1/messages", token="secret-token-B", body=b'{"x":3}')
     assert s4 == 200
     assert len(ustate.calls) == 3
 
-    # Neither state file nor health endpoint ever leaks raw tokens.
+    # Neither state file nor health endpoint ever leaks raw tokens or emails.
     state_text = state_path.read_text()
     assert "secret-token-A" not in state_text
     assert "secret-token-B" not in state_text
+    assert "a@example.com" not in state_text
     health = guard.health_check("127.0.0.1", port)
     assert health is not None
     assert health["blockedRequests"] == 1
     assert "secret-token-A" not in json.dumps(health)
+    assert "a@example.com" not in json.dumps(health)
 
 
 def test_threshold_trip_auto_clears_after_reset(proxy_env):
@@ -186,6 +203,7 @@ def test_threshold_trip_auto_clears_after_reset(proxy_env):
     reset_ts = int(clock.now + 120)
     ustate.next_headers = {
         "anthropic-ratelimit-unified-status": "allowed",
+        "anthropic-ratelimit-unified-overage-status": "allowed",
         "anthropic-ratelimit-unified-5h-utilization": "0.99",
         "anthropic-ratelimit-unified-5h-reset": str(reset_ts),
     }
@@ -203,6 +221,7 @@ def test_threshold_trip_auto_clears_after_reset(proxy_env):
     clock.now = reset_ts + 5
     ustate.next_headers = {
         "anthropic-ratelimit-unified-status": "allowed",
+        "anthropic-ratelimit-unified-overage-status": "allowed",
         "anthropic-ratelimit-unified-5h-utilization": "0.05",
     }
     s3, _, _ = _req(port, "POST", "/v1/messages", token="tok-thresh", body=b"{}")
@@ -224,3 +243,554 @@ def test_guard_settings_roundtrip(tmp_path: Path):
     set_setting(tmp_path, "guard.blockThreshold", "95")
     cfg = load_guard_settings(tmp_path)
     assert cfg == GuardSettings(port=8419, block_extra_usage=False, block_threshold=95.0)
+
+
+# --- Regression tests for PR #88 review fixes 1-9 -----------------------------
+
+
+# 1. Persist and reload guard-state.json at startup in serve() (dropping expired entries).
+def test_serve_loads_persisted_state_and_drops_expired_entries(tmp_path: Path, monkeypatch):
+    monkeypatch.delenv("ANTHROPIC_BASE_URL", raising=False)
+    clock = _FakeClock()
+    state_path = tmp_path / "guard-state.json"
+
+    active_key = guard.account_key("active@example.com")
+    expired_key = guard.account_key("expired@example.com")
+    persisted = {
+        "updatedAt": clock.now,
+        "blockExtraUsage": True,
+        "blockThreshold": 98.0,
+        "forwardedRequests": 7,
+        "blockedRequests": 2,
+        "trippedAccounts": {
+            active_key: {
+                "reason": "active paid extra usage",
+                "trippedAt": clock.now - 10,
+                "resetsAt": clock.now + 3600,
+                "maxPct": 99.0,
+                "overageStatus": "allowed",
+            },
+            expired_key: {
+                "reason": "old block",
+                "trippedAt": clock.now - 7200,
+                "resetsAt": clock.now - 60,
+                "maxPct": 99.0,
+                "overageStatus": "allowed",
+            },
+        },
+    }
+    state_path.write_text(json.dumps(persisted), encoding="utf-8")
+
+    # Unit check on GuardState.load() with deterministic clock.
+    reloaded = guard.GuardState(state_path=state_path, clock=clock)
+    assert reloaded.load() == 1
+    assert active_key in reloaded.snapshot()["trippedAccounts"]
+    assert expired_key not in reloaded.snapshot()["trippedAccounts"]
+    assert reloaded.check_blocked(active_key) is not None
+    assert reloaded.check_blocked(expired_key) is None
+
+    # Verify serve() actually loads guard-state.json on startup.
+    future_reset = 4_102_444_800.0  # year 2100
+    state_path.write_text(
+        json.dumps({
+            "updatedAt": 1_700_000_000.0,
+            "trippedAccounts": {
+                active_key: {
+                    "reason": "persisted across restart",
+                    "trippedAt": 1_700_000_000.0,
+                    "resetsAt": future_reset,
+                },
+                expired_key: {
+                    "reason": "expired before restart",
+                    "trippedAt": 1_000_000_000.0,
+                    "resetsAt": 1_000_000_100.0,
+                },
+            },
+        }),
+        encoding="utf-8",
+    )
+
+    captured_state: list[guard.GuardState] = []
+    real_make_handler = guard.make_handler
+
+    def _capturing_make_handler(state, **kwargs):
+        captured_state.append(state)
+        return real_make_handler(state, **kwargs)
+
+    class _FakeServer:
+        def __init__(self, addr, handler_cls):
+            self.addr = addr
+            self.handler_cls = handler_cls
+
+        def serve_forever(self):
+            return
+
+        def server_close(self):
+            return
+
+    with (
+        patch.object(guard, "make_handler", side_effect=_capturing_make_handler),
+        patch.object(hub, "http_server_class", return_value=_FakeServer),
+    ):
+        guard.serve("127.0.0.1", 8318, backup_root=tmp_path)
+
+    assert len(captured_state) == 1
+    snap = captured_state[0].snapshot()
+    assert active_key in snap["trippedAccounts"]
+    assert expired_key not in snap["trippedAccounts"]
+
+
+# 2. Account-keyed blocks survive OAuth token refresh; unmapped tokens are refused.
+def test_refreshed_oauth_token_stays_blocked_and_unmapped_token_refused(temp_home: Path, monkeypatch):
+    from ccswap import paths
+
+    backup_root = paths.get_backup_root()
+    backup_root.mkdir(parents=True, exist_ok=True)
+    creds_dir = backup_root / "credentials"
+    creds_dir.mkdir(parents=True, exist_ok=True)
+    claude_dir = paths.get_claude_config_home()
+    claude_dir.mkdir(parents=True, exist_ok=True)
+
+    # Force file backend so CredentialStore reads .enc / .credentials.json cleanly.
+    set_setting(backup_root, "credentials.backend", "file")
+
+    # Seed two managed accounts in sequence.json.
+    (backup_root / "sequence.json").write_text(
+        json.dumps({
+            "activeAccountNumber": 1,
+            "sequence": [1, 2],
+            "accounts": {
+                "1": {"email": "alice@example.com", "organizationUuid": "org-1"},
+                "2": {"email": "bob@example.com", "organizationUuid": "org-2"},
+            },
+        }),
+        encoding="utf-8",
+    )
+
+    def _oauth_json(access_tok: str, refresh_tok: str) -> str:
+        return json.dumps({
+            "claudeAiOauth": {
+                "accessToken": access_tok,
+                "refreshToken": refresh_tok,
+                "expiresAt": 4_102_444_800_000,
+            }
+        })
+
+    # Write backup credentials via CredentialStore (matching ccswap's real store layout).
+    alice_v1 = _oauth_json("sk-ant-oat01-alice-v1", "sk-ant-ort01-alice-r1")
+    bob_v1 = _oauth_json("sk-ant-oat01-bob-v1", "sk-ant-ort01-bob-r1")
+    store = guard.CredentialStore(guard._GuardStoreHost(backup_root))
+    store._write_account_credentials("1", "alice@example.com", alice_v1)
+    store._write_account_credentials("2", "bob@example.com", bob_v1)
+
+    # Set Alice as the active login in .claude.json and .credentials.json.
+    paths.get_global_config_path().write_text(
+        json.dumps({
+            "oauthAccount": {
+                "emailAddress": "alice@example.com",
+                "organizationUuid": "org-1",
+            }
+        }),
+        encoding="utf-8",
+    )
+    paths.get_credentials_path().write_text(alice_v1, encoding="utf-8")
+
+    clock = _FakeClock()
+    ustate = _UpstreamState()
+    upstream = ThreadingHTTPServer(("127.0.0.1", 0), _make_upstream(ustate))
+    up_port = upstream.server_address[1]
+    threading.Thread(target=upstream.serve_forever, daemon=True).start()
+
+    state_path = backup_root / "guard-state.json"
+    gstate = guard.GuardState(state_path=state_path, clock=clock)
+    resolver = guard.AccountTokenResolver(backup_root)
+    proxy = ThreadingHTTPServer(
+        ("127.0.0.1", 0),
+        guard.make_handler(
+            gstate,
+            upstream_url=f"http://127.0.0.1:{up_port}",
+            resolve_account=resolver.resolve,
+        ),
+    )
+    px_port = proxy.server_address[1]
+    threading.Thread(target=proxy.serve_forever, daemon=True).start()
+
+    try:
+        # 1) Alice's v1 token trips the account block.
+        reset_ts = int(clock.now + 3600)
+        ustate.next_headers = {
+            "anthropic-ratelimit-unified-status": "rejected",
+            "anthropic-ratelimit-unified-overage-status": "allowed",
+            "anthropic-ratelimit-unified-reset": str(reset_ts),
+        }
+        s1, _, _ = _req(px_port, "POST", "/v1/messages", token="sk-ant-oat01-alice-v1", body=b"{}")
+        assert s1 == 200
+        assert len(ustate.calls) == 1
+
+        # 2) Claude Code refreshes Alice's OAuth token in place to v2.
+        alice_v2 = _oauth_json("sk-ant-oat01-alice-v2", "sk-ant-ort01-alice-r2")
+        paths.get_credentials_path().write_text(alice_v2, encoding="utf-8")
+
+        # Alice's refreshed v2 token STILL hits the same account block (429, not forwarded).
+        s2, h2, _ = _req(px_port, "POST", "/v1/messages", token="sk-ant-oat01-alice-v2", body=b"{}")
+        assert s2 == 429
+        assert h2["x-ccswap-guard-blocked"] == "true"
+        assert len(ustate.calls) == 1
+
+        # 3) Bob's account is unaffected.
+        ustate.next_headers = {}
+        s3, _, _ = _req(px_port, "POST", "/v1/messages", token="sk-ant-oat01-bob-v1", body=b"{}")
+        assert s3 == 200
+        assert len(ustate.calls) == 2
+
+        # 4) Unknown token cannot be mapped -> refused with 403, NOT forwarded.
+        s4, h4, b4 = _req(px_port, "POST", "/v1/messages", token="sk-ant-oat01-unknown", body=b"{}")
+        assert s4 == 403
+        assert h4["x-ccswap-guard-refused"] == "true"
+        assert "mapped" in json.loads(b4)["error"]["message"].lower()
+        assert len(ustate.calls) == 2
+
+        # 5) Missing auth header -> refused with 403, NOT forwarded.
+        s5, h5, _ = _req(px_port, "POST", "/v1/messages", token=None, body=b"{}")
+        assert s5 == 403
+        assert h5["x-ccswap-guard-refused"] == "true"
+        assert len(ustate.calls) == 2
+
+        # 6) Health check requires no token and never leaks tokens or emails.
+        health = guard.health_check("127.0.0.1", px_port)
+        assert health is not None
+        dumped = json.dumps(health) + state_path.read_text()
+        assert "alice@example.com" not in dumped
+        assert "sk-ant-oat01-alice" not in dumped
+    finally:
+        proxy.shutdown()
+        proxy.server_close()
+        upstream.shutdown()
+        upstream.server_close()
+
+
+# 3. Keep the later reset time when an account already has an active block.
+def test_existing_block_keeps_later_reset_time(tmp_path: Path):
+    clock = _FakeClock()
+    gstate = guard.GuardState(state_path=tmp_path / "guard-state.json", clock=clock)
+    acct = guard.account_key("alice@example.com")
+
+    reset_7d = clock.now + 7 * 86400
+    reset_5h = clock.now + 5 * 3600
+
+    rec_7d = gstate.inspect_response_headers(
+        acct,
+        {
+            "anthropic-ratelimit-unified-status": "allowed",
+            "anthropic-ratelimit-unified-overage-status": "allowed",
+            "anthropic-ratelimit-unified-7d-utilization": "0.99",
+            "anthropic-ratelimit-unified-7d-reset": str(int(reset_7d)),
+        },
+    )
+    assert rec_7d is not None
+    assert rec_7d.resets_at == int(reset_7d)
+
+    # Out-of-order response with earlier 5h reset must NOT shrink the 7d block.
+    rec_after = gstate.inspect_response_headers(
+        acct,
+        {
+            "anthropic-ratelimit-unified-status": "allowed",
+            "anthropic-ratelimit-unified-overage-status": "allowed",
+            "anthropic-ratelimit-unified-5h-utilization": "0.99",
+            "anthropic-ratelimit-unified-5h-reset": str(int(reset_5h)),
+        },
+    )
+    assert rec_after is not None
+    assert rec_after.resets_at == int(reset_7d)
+    assert gstate.check_blocked(acct).resets_at == int(reset_7d)
+
+    # Conversely, a later reset extends an earlier block.
+    acct2 = guard.account_key("bob@example.com")
+    gstate.inspect_response_headers(
+        acct2,
+        {
+            "anthropic-ratelimit-unified-status": "allowed",
+            "anthropic-ratelimit-unified-overage-status": "allowed",
+            "anthropic-ratelimit-unified-5h-utilization": "0.99",
+            "anthropic-ratelimit-unified-5h-reset": str(int(reset_5h)),
+        },
+    )
+    extended = gstate.inspect_response_headers(
+        acct2,
+        {
+            "anthropic-ratelimit-unified-status": "allowed",
+            "anthropic-ratelimit-unified-overage-status": "allowed",
+            "anthropic-ratelimit-unified-7d-utilization": "0.99",
+            "anthropic-ratelimit-unified-7d-reset": str(int(reset_7d)),
+        },
+    )
+    assert extended is not None
+    assert extended.resets_at == int(reset_7d)
+
+
+# 4. Evaluate extra buckets in `limits` returned by parse_unified_ratelimit_headers.
+def test_extra_limits_buckets_evaluated_for_threshold(tmp_path: Path):
+    clock = _FakeClock()
+    gstate = guard.GuardState(state_path=tmp_path / "guard-state.json", clock=clock)
+    acct = guard.account_key("fable@example.com")
+    fable_reset = int(clock.now + 4 * 86400)
+
+    # 5h and 7d are well below threshold, but model-specific 7d_oi (Fable) is at 99%.
+    rec = gstate.inspect_response_headers(
+        acct,
+        {
+            "anthropic-ratelimit-unified-status": "allowed",
+            "anthropic-ratelimit-unified-overage-status": "allowed",
+            "anthropic-ratelimit-unified-5h-utilization": "0.20",
+            "anthropic-ratelimit-unified-7d-utilization": "0.30",
+            "anthropic-ratelimit-unified-7d_oi-utilization": "0.99",
+            "anthropic-ratelimit-unified-7d_oi-reset": str(fable_reset),
+        },
+    )
+    assert rec is not None
+    assert "Fable" in rec.reason
+    assert rec.resets_at == fable_reset
+    assert rec.max_pct == 99.0
+
+
+# 5. Apply 98% threshold only when overage status is allowed or allowed_warning.
+@pytest.mark.parametrize(
+    "overage_status,should_trip",
+    [
+        ("allowed", True),
+        ("allowed_warning", True),
+        ("rejected", False),
+        (None, False),
+    ],
+)
+def test_threshold_only_applies_when_overage_allowed_or_warning(
+    overage_status: str | None, should_trip: bool
+):
+    clock = _FakeClock()
+    gstate = guard.GuardState(clock=clock)
+    acct = guard.account_key("overage@example.com")
+    headers = {
+        "anthropic-ratelimit-unified-status": "allowed",
+        "anthropic-ratelimit-unified-5h-utilization": "0.99",
+        "anthropic-ratelimit-unified-5h-reset": str(int(clock.now + 600)),
+    }
+    if overage_status is not None:
+        headers["anthropic-ratelimit-unified-overage-status"] = overage_status
+
+    rec = gstate.inspect_response_headers(acct, headers)
+    if should_trip:
+        assert rec is not None
+        assert gstate.check_blocked(acct) is not None
+    else:
+        assert rec is None
+        assert gstate.check_blocked(acct) is None
+
+
+# 6. Upstream HTTPSConnection honors HTTPS_PROXY / https_proxy / NO_PROXY.
+def test_upstream_https_connection_honors_https_proxy_and_no_proxy(monkeypatch):
+    for var in ("HTTPS_PROXY", "https_proxy", "NO_PROXY", "no_proxy"):
+        monkeypatch.delenv(var, raising=False)
+    ctx = ssl.create_default_context()
+
+    # Without proxy -> direct connection to api.anthropic.com:443.
+    direct = guard._open_upstream_connection("https", "api.anthropic.com", 443, "api.anthropic.com", ctx)
+    assert (direct.host, direct.port) == ("api.anthropic.com", 443)
+    assert direct._tunnel_host is None
+
+    # With HTTPS_PROXY (including credentials) -> connects to proxy with set_tunnel.
+    monkeypatch.setenv("HTTPS_PROXY", "http://alice:s3cr3t@proxy.corp.local:3128")
+    tunneled = guard._open_upstream_connection("https", "api.anthropic.com", 443, "api.anthropic.com", ctx)
+    assert (tunneled.host, tunneled.port) == ("proxy.corp.local", 3128)
+    assert (tunneled._tunnel_host, tunneled._tunnel_port) == ("api.anthropic.com", 443)
+    expected_auth = "Basic " + base64.b64encode(b"alice:s3cr3t").decode("ascii")
+    assert tunneled._tunnel_headers["Proxy-Authorization"] == expected_auth
+
+    # Lowercase https_proxy overrides HTTPS_PROXY.
+    monkeypatch.setenv("https_proxy", "http://lower.corp.local:8080")
+    lower = guard._open_upstream_connection("https", "api.anthropic.com", 443, "api.anthropic.com", ctx)
+    assert (lower.host, lower.port) == ("lower.corp.local", 8080)
+    assert (lower._tunnel_host, lower._tunnel_port) == ("api.anthropic.com", 443)
+
+    # NO_PROXY matching upstream host bypasses the proxy.
+    monkeypatch.setenv("NO_PROXY", "localhost,.anthropic.com")
+    bypassed = guard._open_upstream_connection("https", "api.anthropic.com", 443, "api.anthropic.com", ctx)
+    assert (bypassed.host, bypassed.port) == ("api.anthropic.com", 443)
+    assert bypassed._tunnel_host is None
+
+    # Empty lowercase https_proxy cancels uppercase HTTPS_PROXY.
+    monkeypatch.delenv("NO_PROXY")
+    monkeypatch.setenv("https_proxy", "")
+    cancelled = guard._open_upstream_connection("https", "api.anthropic.com", 443, "api.anthropic.com", ctx)
+    assert (cancelled.host, cancelled.port) == ("api.anthropic.com", 443)
+    assert cancelled._tunnel_host is None
+
+
+# 7. Streaming failure after response headers does NOT write a second 502 status line.
+def test_streaming_failure_after_headers_does_not_emit_502():
+    class _FailingStreamResponse:
+        status = 200
+        reason = "OK"
+        headers = {"Content-Type": "text/event-stream"}
+
+        def __init__(self):
+            self._calls = 0
+
+        def getheaders(self):
+            return [("Content-Type", "text/event-stream")]
+
+        def read1(self, _n: int) -> bytes:
+            self._calls += 1
+            if self._calls == 1:
+                return b"event: message_start\ndata: {}\n\n"
+            raise ConnectionResetError("upstream reset mid-stream")
+
+    class _FakeConn:
+        def __init__(self, fail_before_headers: bool):
+            self._fail_before = fail_before_headers
+
+        def request(self, *args, **kwargs):
+            if self._fail_before:
+                raise ConnectionRefusedError("upstream down")
+
+        def getresponse(self):
+            return _FailingStreamResponse()
+
+        def close(self):
+            pass
+
+    gstate = guard.GuardState()
+    handler_cls = guard.make_handler(
+        gstate,
+        upstream_url="http://127.0.0.1:9999",
+        resolve_account=lambda _tok: guard.account_key("s@example.com"),
+    )
+    proxy = ThreadingHTTPServer(("127.0.0.1", 0), handler_cls)
+    px_port = proxy.server_address[1]
+    threading.Thread(target=proxy.serve_forever, daemon=True).start()
+
+    try:
+        # Case A: Failure mid-stream after headers -> 200 with initial SSE chunk, NO 502 appended.
+        with patch.object(guard, "_open_upstream_connection", return_value=_FakeConn(False)):
+            status, _hdrs, raw = _req(px_port, "POST", "/v1/messages", token="tok-ok", body=b"{}")
+        assert status == 200
+        assert raw == b"event: message_start\ndata: {}\n\n"
+        assert b"502" not in raw
+        assert b"upstream error" not in raw
+
+        # Case B: Failure before headers -> synthetic 502 JSON.
+        with patch.object(guard, "_open_upstream_connection", return_value=_FakeConn(True)):
+            status2, _hdrs2, raw2 = _req(px_port, "POST", "/v1/messages", token="tok-ok", body=b"{}")
+        assert status2 == 502
+        err = json.loads(raw2)
+        assert err["error"]["type"] == "api_error"
+    finally:
+        proxy.shutdown()
+        proxy.server_close()
+
+
+# 8. Refuse to enable guard if ANTHROPIC_BASE_URL points to another gateway.
+def test_refuses_conflicting_anthropic_base_url_in_env_and_claude_settings(
+    temp_home: Path, monkeypatch, capsys
+):
+    from ccswap import paths
+
+    monkeypatch.delenv("ANTHROPIC_BASE_URL", raising=False)
+    claude_dir = paths.get_claude_config_home()
+    claude_dir.mkdir(parents=True, exist_ok=True)
+    claude_settings = claude_dir / "settings.json"
+
+    # Clean environment -> no conflict.
+    assert guard.detect_conflicting_base_url("127.0.0.1", 8318) is None
+
+    # Already pointing at the guard itself -> no conflict.
+    monkeypatch.setenv("ANTHROPIC_BASE_URL", "http://127.0.0.1:8318")
+    assert guard.detect_conflicting_base_url("127.0.0.1", 8318) is None
+    monkeypatch.setenv("ANTHROPIC_BASE_URL", "http://[::1]:8318")
+    assert guard.detect_conflicting_base_url("::1", 8318) is None
+
+    # Conflicting env var -> refused by guard.serve(), CLI serve, and CLI install.
+    monkeypatch.setenv("ANTHROPIC_BASE_URL", "https://gateway.corp.internal")
+    with pytest.raises(ValueError, match="gateway.corp.internal"):
+        guard.serve("127.0.0.1", 8318)
+
+    with pytest.raises(SystemExit) as exc_serve:
+        cli._guard_command(["serve", "--port", "8318"])
+    assert exc_serve.value.code == 1
+    assert "gateway.corp.internal" in capsys.readouterr().err
+
+    with patch.object(launch_agent, "install") as mock_install:
+        with pytest.raises(SystemExit) as exc_install:
+            cli._guard_command(["install", "--port", "8318"])
+        assert exc_install.value.code == 1
+        mock_install.assert_not_called()
+    assert "gateway.corp.internal" in capsys.readouterr().err
+
+    # Clear env var; set conflicting ANTHROPIC_BASE_URL in Claude's settings.json env.
+    monkeypatch.delenv("ANTHROPIC_BASE_URL")
+    claude_settings.write_text(
+        json.dumps({"env": {"ANTHROPIC_BASE_URL": "http://127.0.0.1:4000"}}),
+        encoding="utf-8",
+    )
+    conflict = guard.detect_conflicting_base_url("127.0.0.1", 8318)
+    assert conflict is not None
+    assert conflict[1] == "http://127.0.0.1:4000"
+    with pytest.raises(ValueError, match="127.0.0.1:4000"):
+        guard.serve("127.0.0.1", 8318)
+
+
+# 9. IPv6 loopback host uses AF_INET6 server and bracketed URLs everywhere.
+def test_ipv6_loopback_uses_ipv6_server_and_brackets_urls(temp_home: Path, monkeypatch, capsys):
+    monkeypatch.delenv("ANTHROPIC_BASE_URL", raising=False)
+
+    assert hub.http_server_class("::1").address_family == socket.AF_INET6
+    assert hub.http_server_class("127.0.0.1").address_family == socket.AF_INET
+    assert guard.format_url("::1", 8318) == "http://[::1]:8318"
+    assert guard.format_url("[::1]", 8318) == "http://[::1]:8318"
+    assert guard.format_url("127.0.0.1", 8318) == "http://127.0.0.1:8318"
+
+    # CLI install prints bracketed IPv6 URL.
+    fake_install = {
+        "label": launch_agent.GUARD_LABEL,
+        "plist": "/tmp/com.ccswap.guard.plist",
+        "stderr_log": "/tmp/com.ccswap.guard.err",
+    }
+    with patch.object(launch_agent, "install", return_value=fake_install):
+        with pytest.raises(SystemExit) as exc:
+            cli._guard_command(["install", "--host", "::1", "--port", "8318"])
+        assert exc.value.code == 0
+    out = capsys.readouterr().out
+    assert "http://[::1]:8318" in out
+    assert "http://::1:8318" not in out
+
+    # CLI status --json reports bracketed IPv6 URL.
+    with (
+        patch.object(guard, "health_check", return_value=None),
+        patch.object(launch_agent, "status", return_value={"installed": False, "loaded": False, "state": None, "pid": None, "plist": ""}),
+    ):
+        with pytest.raises(SystemExit) as exc:
+            cli._guard_command(["status", "--host", "::1", "--port", "8318", "--json"])
+        assert exc.value.code == 1
+    payload = json.loads(capsys.readouterr().out)
+    assert payload["url"] == "http://[::1]:8318"
+
+    # Real IPv6 AF_INET6 server binds ::1 and responds to health_check("::1", port).
+    server_cls = hub.http_server_class("::1")
+    try:
+        srv = server_cls(
+            ("::1", 0),
+            guard.make_handler(
+                guard.GuardState(),
+                resolve_account=lambda _tok: None,
+            ),
+        )
+    except OSError:
+        pytest.skip("IPv6 loopback unavailable in this environment")
+    port = srv.server_address[1]
+    threading.Thread(target=srv.serve_forever, daemon=True).start()
+    try:
+        health = guard.health_check("::1", port)
+        assert health is not None
+        assert health["ok"] is True
+    finally:
+        srv.shutdown()
+        srv.server_close()

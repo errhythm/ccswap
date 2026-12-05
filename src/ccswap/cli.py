@@ -919,15 +919,27 @@ def _guard_command(argv: list[str]) -> None:
             "Use 127.0.0.1 or ::1."
         )
         sys.exit(1)
+    try:
+        guard.check_no_conflicting_base_url(args.host, args.port)
+    except ValueError as exc:
+        error(f"Error: {exc}")
+        sys.exit(1)
+    url = guard.format_url(args.host, args.port)
     print(
-        f"ccswap guard on http://{args.host}:{args.port} "
+        f"ccswap guard on {url} "
         f"(blockExtraUsage={cfg.block_extra_usage}, threshold={cfg.block_threshold:.0f}%)",
         file=sys.stderr,
     )
     try:
         guard.serve(args.host, args.port, debug=args.debug)
+    except ValueError as exc:
+        error(f"Error: {exc}")
+        sys.exit(1)
     except OSError as exc:
-        error(f"Error: cannot listen on {args.host}:{args.port}: {exc.strerror or exc}")
+        error(
+            f"Error: cannot listen on {guard.format_host_port(args.host, args.port)}: "
+            f"{exc.strerror or exc}"
+        )
         sys.exit(1)
     except KeyboardInterrupt:
         pass
@@ -943,14 +955,19 @@ def _guard_service(args) -> int:
                 raise ClaudeSwitchError(
                     f"ccswap guard refuses to bind to non-loopback address {args.host!r}."
                 )
+            try:
+                guard.check_no_conflicting_base_url(args.host, args.port)
+            except ValueError as exc:
+                raise ClaudeSwitchError(str(exc)) from exc
             result = launch_agent.install(
                 label=label, extra_args=("--host", args.host, "--port", str(args.port))
             )
-            print(f"Guard service installed ({result['label']}) on http://{args.host}:{args.port}.")
+            url = guard.format_url(args.host, args.port)
+            print(f"Guard service installed ({result['label']}) on {url}.")
             print(f"  plist: {result['plist']}")
             print(f"  logs:  {result['stderr_log']}")
             print(dimmed(
-                f"Point Claude Code at ANTHROPIC_BASE_URL=http://{args.host}:{args.port}."
+                f"Point Claude Code at ANTHROPIC_BASE_URL={url}."
             ))
             return 0
         if args.action == "uninstall":
@@ -958,11 +975,12 @@ def _guard_service(args) -> int:
             removed = result["was_loaded"] or result["removed_plist"]
             print("Guard service removed." if removed else "Guard service was not installed.")
             return 0
+        url = guard.format_url(args.host, args.port)
         health = guard.health_check(args.host, args.port)
         if getattr(args, "json", False):
             svc = launch_agent.status(label=label) if sys.platform == "darwin" else None
             print(json.dumps({
-                "url": f"http://{args.host}:{args.port}",
+                "url": url,
                 "healthy": health is not None,
                 "health": health,
                 "service": svc,
@@ -972,15 +990,15 @@ def _guard_service(args) -> int:
         if sys.platform == "darwin":
             code = _print_service_status(launch_agent.status(label=label), "Guard", "guard install")
         if health is not None:
-            tripped = len(health.get("trippedTokens") or {})
+            tripped = len(health.get("trippedAccounts") or health.get("trippedTokens") or {})
             print(
-                f"  proxy: http://{args.host}:{args.port} "
+                f"  proxy: {url} "
                 f"(forwarded={health.get('forwardedRequests', 0)}, "
                 f"blocked={health.get('blockedRequests', 0)}, "
-                f"tripped_tokens={tripped})"
+                f"tripped_accounts={tripped})"
             )
             return 0
-        print(dimmed(f"  proxy: not responding at http://{args.host}:{args.port}"))
+        print(dimmed(f"  proxy: not responding at {url}"))
         return code if code != 0 else 1
     except ClaudeSwitchError as exc:
         error(f"Error: {exc}")

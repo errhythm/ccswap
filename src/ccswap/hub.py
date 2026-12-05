@@ -330,11 +330,18 @@ def is_loopback(host: str) -> bool:
         return False
 
 
+class HTTPServer6(ThreadingHTTPServer):
+    address_family = socket.AF_INET6
+
+
+def http_server_class(host: str) -> type[ThreadingHTTPServer]:
+    """Return an IPv6-capable ThreadingHTTPServer subclass for IPv6 hosts."""
+    return HTTPServer6 if ":" in host else ThreadingHTTPServer
+
+
 def serve(host: str = DEFAULT_HOST, port: int = DEFAULT_PORT, debug: bool = False) -> None:
-    server_cls = ThreadingHTTPServer
-    if ":" in host:
-        server_cls = type("HTTPServer6", (ThreadingHTTPServer,), {"address_family": socket.AF_INET6})
-    server = server_cls((host, port), make_handler(ensure_key(), default_snapshots(debug)))
+    server_cls = http_server_class(host)
+    server = server_cls((host.strip("[]"), port), make_handler(ensure_key(), default_snapshots(debug)))
     try:
         server.serve_forever()
     finally:
