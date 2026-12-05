@@ -2,10 +2,12 @@
 
 from __future__ import annotations
 
+import time
 from datetime import datetime, timezone
 
 from ccswap import oauth
 from ccswap.json_output import account_row
+from ccswap.settings import GateThresholds
 from ccswap.switcher import _usage_entry_lines
 from ccswap.usage_store import UsageEntry
 from ccswap.use_plan import UsePlanInput, use_plans
@@ -42,8 +44,8 @@ def test_no_reading_or_disabled_has_no_label():
 
 def test_blocked_waiting_and_their_until():
     plans = use_plans({"1": reading(seven=100), "2": reading(five=100, five_in=H)}, NOW)
-    assert plans["1"] == {"state": "blocked", "until": NOW + 3 * D, "unused_pct": None}
-    assert plans["2"] == {"state": "waiting", "until": NOW + H, "unused_pct": None}
+    assert plans["1"] == {"state": "blocked", "until": NOW + 3 * D, "unused_pct": None, "why": "7d"}
+    assert plans["2"] == {"state": "waiting", "until": NOW + H, "unused_pct": None, "why": "5h at 100%"}
 
 
 def test_blocked_beats_waiting():
@@ -98,6 +100,46 @@ def _paced(actual, elapsed_days):
     return reading(seven=actual, seven_in=(7 - elapsed_days) * D)
 
 
+def test_auto_switch_thresholds_decide_what_counts_as_full():
+    gates = GateThresholds(90.0, {})
+    # 5h at 95% sits past the default auto-switch line: waiting, never "use now".
+    plans = use_plans({"1": reading(five=95, seven_in=1 * D), "2": reading(five=0, seven_in=2 * D)}, NOW, gates)
+    assert plans["1"]["state"] == "waiting" and plans["1"]["why"] == "5h at 95%"
+    assert state(plans, "2") == "use-now"
+    # A weekly at its threshold keeps a label but does not win.
+    plans = use_plans({"1": reading(seven=92, seven_in=1 * D), "2": reading(seven=10, seven_in=2 * D)}, NOW, gates)
+    assert state(plans, "2") == "use-now" and state(plans, "1") == "later"
+    # Without gates only 100% is full.
+    assert state(use_plans({"1": reading(five=95)}, NOW), "1") == "use-now"
+
+
+def test_a_refused_probe_is_waiting_until_it_lifts():
+    r = reading()
+    r.usage["rejected"] = {"resets_at": iso(NOW + H)}
+    plans = use_plans({"1": r}, NOW)
+    assert plans["1"] == {"state": "waiting", "until": NOW + H, "unused_pct": None, "why": "limit reached"}
+
+
+def test_ties_go_to_the_active_account_then_the_lowest_slot_in_any_order():
+    tied = {"10": reading(seven_in=D), "2": reading(seven_in=D), "3": reading(seven_in=D)}
+    assert state(use_plans(tied, NOW), "2") == "use-now"
+    assert state(use_plans(dict(reversed(list(tied.items()))), NOW), "2") == "use-now"
+    assert state(use_plans(tied, NOW, active="3"), "3") == "use-now"
+
+
+def test_the_fallback_winner_says_most_headroom():
+    plans = use_plans({"1": reading(seven=None), "2": reading(five=5, seven=None)}, NOW)
+    assert plans["2"]["why"] == "most headroom"
+    assert _usage_entry_lines(UsageEntry(last_good={"five_hour": win(5, H)}), None, plan=plans["2"])[-1].endswith(
+        "use: now   most headroom")
+
+
+def test_the_use_row_comes_before_the_login_row():
+    entry = UsageEntry(last_good={"five_hour": win(5, H)})
+    lines = _usage_entry_lines(entry, time.time() + H, plan=use_plans({"1": reading()}, NOW)["1"])
+    assert "use:" in lines[-2] and "login" in lines[-1]
+
+
 def test_unused_threshold_boundary():
     winner = reading(seven_in=D)
     # 3.5 days in, 45% used projects 90% total: exactly 10% unused.
@@ -105,7 +147,7 @@ def test_unused_threshold_boundary():
     assert at["2"]["state"] == "unused"
     assert at["2"]["unused_pct"] == 10.0 and at["2"]["until"] == NOW + 3.5 * D
     below = use_plans({"1": winner, "2": _paced(45.5, 3.5)}, NOW)  # 9% unused
-    assert below["2"] == {"state": "later", "until": None, "unused_pct": None}
+    assert below["2"] == {"state": "later", "until": None, "unused_pct": None, "why": None}
 
 
 def test_zero_usage_projects_all_unused():

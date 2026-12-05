@@ -416,9 +416,9 @@ def _use_row(plan: dict) -> tuple[str, str]:
     )
     state = plan["state"]
     if state == "use-now":
-        body = "now   7d resets soonest"
+        body = f"now   {plan.get('why') or '7d resets soonest'}"
     elif state == "waiting":
-        body = f"after {clock}   5h full"
+        body = f"after {clock}   {plan.get('why') or '5h full'}"
     elif state == "blocked":
         body = f"blocked until {clock}   7d full"
     elif state == "unused":
@@ -7318,6 +7318,8 @@ class ClaudeAccountSwitcher:
                 for info in accounts_info
             },
             self._usage_store.clock(),
+            gates=gate_thresholds(load_settings(self.backup_dir)),
+            active=next((str(info[0]) for info in accounts_info if info[4]), None),
         )
 
         if json_output:

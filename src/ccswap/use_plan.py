@@ -12,6 +12,7 @@ from typing import NamedTuple
 
 from ccswap import oauth, pace
 from ccswap.poll_policy import parse_reset_ts
+from ccswap.settings import GateThresholds
 
 # Least share of the week worth calling "unused" at reset; below it is noise.
 UNUSED_MIN_PCT = 10.0
@@ -32,51 +33,77 @@ def _window(usage: dict, key: str, now: float) -> dict | None:
     return None if oauth.window_reset_passed(w, now) else w
 
 
-def use_plans(readings: dict[str, UsePlanInput], now: float) -> dict[str, dict]:
-    """``{account: {"state", "until", "unused_pct"}}``; an absent account has no label.
+def _slot_key(num: str) -> tuple[int, str]:
+    return (len(num), num)  # numeric order for digit strings
 
-    States: ``blocked`` (7d full, until its reset), ``waiting`` (5h full, until
-    its reset), ``use-now`` (headroom and the soonest weekly reset), ``unused``
-    (headroom, but on pace ``unused_pct`` of the week is lost at reset) and
-    ``later``.
+
+def use_plans(
+    readings: dict[str, UsePlanInput],
+    now: float,
+    gates: GateThresholds | None = None,
+    active: str | None = None,
+) -> dict[str, dict]:
+    """``{account: {"state", "until", "unused_pct", "why"}}``; an absent account
+    has no label.
+
+    States: ``blocked`` (7d full, until its reset), ``waiting`` (5h at its
+    auto-switch threshold or a refused probe, until that resets), ``use-now``
+    (room under every threshold and the soonest weekly reset, else the most
+    headroom), ``unused`` (on pace ``unused_pct`` of the week is lost at reset)
+    and ``later``. ``gates`` are auto-switch's thresholds, so "use now" never
+    names an account auto would leave; without them only 100% counts as full.
+    Ties go to ``active``, then the lowest slot, whatever order ``readings`` has.
     """
+    def line(label: str) -> float:
+        return gates.for_label(label) if gates is not None else 100.0
+
     plans: dict[str, dict] = {}
-    headroom: dict[str, tuple[float, float | None, dict | None]] = {}  # (headroom, weekly reset, 7d window)
+    headroom: dict[str, tuple[float, float | None, dict | None, bool]] = {}
     for num, r in readings.items():
         if r.disabled or not isinstance(r.usage, dict):
             continue
         five, seven = _window(r.usage, "five_hour", now), _window(r.usage, "seven_day", now)
+        rejected = r.usage.get("rejected")
+        refused_until = parse_reset_ts(rejected.get("resets_at")) if isinstance(rejected, dict) else None
         if seven and seven["pct"] >= 100:
-            plans[num] = {"state": "blocked", "until": parse_reset_ts(seven.get("resets_at")), "unused_pct": None}
-        elif five and five["pct"] >= 100:
-            plans[num] = {"state": "waiting", "until": parse_reset_ts(five.get("resets_at")), "unused_pct": None}
+            plans[num] = _plan("blocked", parse_reset_ts(seven.get("resets_at")), why="7d")
+        elif five and five["pct"] >= line("5h"):
+            plans[num] = _plan("waiting", parse_reset_ts(five.get("resets_at")), why=f"5h at {five['pct']:.0f}%")
+        elif isinstance(rejected, dict) and (refused_until is None or refused_until > now):
+            plans[num] = _plan("waiting", refused_until, why="limit reached")
         else:
             room = oauth.account_headroom({**r.usage, "five_hour": five, "seven_day": seven}, ())
             if room is not None and room > 0:
                 reset = parse_reset_ts(seven.get("resets_at")) if seven else None
-                headroom[num] = (room, reset if reset is not None and reset > now else None, seven)
+                # A weekly at its threshold keeps its own label but is never "use now".
+                below = not (seven and seven["pct"] >= line("7d"))
+                headroom[num] = (room, reset if reset is not None and reset > now else None, seven, below)
 
-    eligible = [n for n in headroom if not readings[n].standby]
-    ranked = [(headroom[n][1], n) for n in eligible if headroom[n][1] is not None]
-    # min() keeps the first minimal element, so ties go to the earliest slot.
+    def tie(num: str) -> tuple:
+        return (num != active, _slot_key(num))
+
+    eligible = [n for n in headroom if headroom[n][3] and not readings[n].standby]
+    ranked = [n for n in eligible if headroom[n][1] is not None]
+    winner, why = None, None
     if ranked:
-        winner = min(ranked, key=lambda t: t[0])[1]
+        winner, why = min(ranked, key=lambda n: (headroom[n][1], *tie(n))), "7d resets soonest"
     elif eligible:
-        winner = max(eligible, key=lambda n: headroom[n][0])
-    else:
-        winner = None
+        winner, why = min(eligible, key=lambda n: (-headroom[n][0], *tie(n))), "most headroom"
     if winner is not None:
-        plans[winner] = {"state": "use-now", "until": None, "unused_pct": None}
+        plans[winner] = _plan("use-now", None, why=why)
 
-    for num, (_room, reset, seven) in headroom.items():
+    for num, (_room, reset, seven, _below) in headroom.items():
         if num == winner:
             continue
-        r = readings[num]
-        result = pace.compute_pace(seven, fetched_at=r.fetched_at)
+        result = pace.compute_pace(seven, fetched_at=readings[num].fetched_at) if seven else None
         total = pace.projected_total_pct(result) if result else None
         unused = None if total is None else max(0.0, 100.0 - total)
         if unused is not None and unused >= UNUSED_MIN_PCT:
-            plans[num] = {"state": "unused", "until": reset, "unused_pct": unused}
+            plans[num] = _plan("unused", reset, unused_pct=unused)
         else:
-            plans[num] = {"state": "later", "until": None, "unused_pct": None}
+            plans[num] = _plan("later", None)
     return plans
+
+
+def _plan(state: str, until: float | None, *, unused_pct: float | None = None, why: str | None = None) -> dict:
+    return {"state": state, "until": until, "unused_pct": unused_pct, "why": why}
