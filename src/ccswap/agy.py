@@ -33,6 +33,8 @@ _SSH_KEYS = ("SSH_TTY", "SSH_CLIENT", "SSH_CONNECTION")
 _USAGE_TIMEOUT = 45
 _USAGE_PROMPT = "/usage"
 _POLL_SECONDS = 60
+_ORPHAN_TEMPDIR_GRACE_S = 120.0
+_DEFAULT_SPAWN_RUN = spawn.run
 _CLI_MISSING = (
     "Antigravity CLI is not installed. Install it from "
     "https://antigravity.google/docs/getting-started/"
@@ -644,9 +646,14 @@ class AgyAccountSwitcher:
             try:
                 # A warm-up turn needs no slash commands; /usage is one.
                 extra = [] if prompt == _USAGE_PROMPT else ["--sandbox", "--disable-slash-commands"]
-                result = spawn.run([binary, "-p", prompt, "--output-format", "json", *extra],
-                                   cwd=home, env=env, capture_output=True, text=True,
-                                   stdin=subprocess.DEVNULL, timeout=timeout)
+                runner = (
+                    spawn.run_in_process_group
+                    if spawn.run is _DEFAULT_SPAWN_RUN and sys.platform != "win32"
+                    else spawn.run
+                )
+                result = runner([binary, "-p", prompt, "--output-format", "json", *extra],
+                                cwd=home, env=env, capture_output=True, text=True,
+                                stdin=subprocess.DEVNULL, timeout=timeout)
             except (OSError, subprocess.SubprocessError):
                 failure = "Antigravity usage command failed or timed out"
             finally:
@@ -920,7 +927,67 @@ class AgyAccountSwitcher:
                 accounts.append(AccountSnapshot(number, account["email"], "Antigravity", "", number == active,
                                                 "oauth", entry.recovery is None, entry,
                                                 standby=bool(account.get("standby"))))
+            self._reap_orphan_tempdirs()
             return AccountsSnapshot(active, tuple(sorted(accounts, key=lambda account: int(account.number))), time.time())
+
+    def _reap_orphan_tempdirs(self, *, grace_s: float = _ORPHAN_TEMPDIR_GRACE_S) -> int:
+        """Remove stale ``ccswap-agy-*`` temp directories left by detached updaters.
+
+        Must be called while holding ``self._lock()``. Skips any directory
+        referenced by a ``usage-*.json`` recovery marker, any directory still
+        containing an auth token file, and any directory touched within
+        ``grace_s``. Aborts silently if any ``usage-*.json`` cannot be read so
+        an unreadable recovery marker can never lead to deleting its directory.
+        """
+        protected: set[str] = set()
+        try:
+            usage_files = list(self.backup_dir.glob("usage-*.json"))
+        except OSError:
+            return 0
+        for usage_file in usage_files:
+            try:
+                cached = _json_file(usage_file)
+            except AgyError:
+                return 0
+            recovery = cached.get("recovery")
+            if isinstance(recovery, dict) and isinstance(recovery.get("path"), str):
+                recovery_path = Path(recovery["path"])
+                if recovery_path.is_relative_to(self.backup_dir):
+                    parts = recovery_path.relative_to(self.backup_dir).parts
+                    if parts and parts[0].startswith("ccswap-agy-"):
+                        protected.add(parts[0])
+        cutoff = time.time() - grace_s
+        removed = 0
+        try:
+            entries = list(self.backup_dir.iterdir())
+        except OSError:
+            return 0
+        for entry in entries:
+            if not entry.name.startswith("ccswap-agy-") or entry.name in protected:
+                continue
+            try:
+                if entry.is_symlink() or not entry.is_dir():
+                    continue
+                if (entry / _RELATIVE_AUTH).exists() or (entry / _RELATIVE_AUTH).is_symlink():
+                    continue
+                newest = entry.stat().st_mtime
+                for root, dirs, files in os.walk(entry, followlinks=False):
+                    root_path = Path(root)
+                    for name in (*dirs, *files):
+                        try:
+                            st = (root_path / name).lstat()
+                            if st.st_mtime > newest:
+                                newest = st.st_mtime
+                        except OSError:
+                            continue
+                if newest > cutoff:
+                    continue
+                shutil.rmtree(entry, ignore_errors=True)
+                if not entry.exists():
+                    removed += 1
+            except OSError:
+                continue
+        return removed
 
     def usage_status(self, json_output: bool = False) -> dict:
         snapshot = self.accounts_snapshot()

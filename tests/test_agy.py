@@ -1822,3 +1822,96 @@ def test_standby_survives_the_capture_every_switch_performs(provider):
 def test_standby_unset_requires_an_account():
     with pytest.raises(SystemExit):
         cli._provider_command(providers.get("agy"), ["standby", "--unset"])
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="POSIX process groups")
+def test_usage_fetch_kills_lingering_grandchild_and_cleans_tempdir(provider, tmp_path, monkeypatch):
+    two_accounts(provider)
+    marker = tmp_path / "grandchild-wrote-after-exit"
+    grandchild = tmp_path / "grandchild.py"
+    grandchild.write_text(
+        "import os, pathlib, time\n"
+        "time.sleep(0.5)\n"
+        f"pathlib.Path({str(marker)!r}).write_text('late')\n"
+        "p = pathlib.Path(os.environ['HOME']) / '.gemini/antigravity-cli/updater'\n"
+        "p.mkdir(parents=True, exist_ok=True)\n"
+        "(p / 'update_status.json').write_text('{}')\n"
+    )
+    script = tmp_path / "fake-agy"
+    script.write_text(
+        f"#!{sys.executable}\n"
+        "import json, subprocess, sys\n"
+        f"subprocess.Popen([sys.executable, {str(grandchild)!r}], "
+        "stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)\n"
+        f"print({json.dumps(quota())!r})\n"
+    )
+    script.chmod(0o700)
+    monkeypatch.setattr(agy.shutil, "which", lambda name: str(script))
+    monkeypatch.setattr(agy.spawn, "run", agy._DEFAULT_SPAWN_RUN)
+
+    result = provider._invoke_usage("1", agy.Credential.parse(auth()), False)
+    assert len(result["scoped"]) == 5
+    time.sleep(0.6)
+    assert not marker.exists()
+    assert list(provider.backup_dir.glob("ccswap-agy-*")) == []
+
+
+def test_reap_orphan_tempdirs_removes_stale_updater_dirs_and_preserves_protected(provider):
+    two_accounts(provider)
+    stale_orphan = provider.backup_dir / "ccswap-agy-stale1"
+    (stale_orphan / ".gemini/antigravity-cli/updater").mkdir(parents=True)
+    status_file = stale_orphan / ".gemini/antigravity-cli/updater/update_status.json"
+    status_file.write_text('{"success": true}')
+    old = time.time() - 600
+    for p in (status_file, status_file.parent, stale_orphan / ".gemini/antigravity-cli", stale_orphan / ".gemini", stale_orphan):
+        os.utime(p, (old, old))
+
+    fresh_orphan = provider.backup_dir / "ccswap-agy-fresh1"
+    (fresh_orphan / ".gemini/antigravity-cli/updater").mkdir(parents=True)
+
+    with_token = provider.backup_dir / "ccswap-agy-withtoken"
+    (with_token / agy._RELATIVE_AUTH).parent.mkdir(parents=True)
+    (with_token / agy._RELATIVE_AUTH).write_text("{}")
+    for p in (with_token / agy._RELATIVE_AUTH, with_token):
+        os.utime(p, (old, old))
+
+    recovery_dir = provider.backup_dir / "ccswap-agy-recovery"
+    (recovery_dir / ".gemini/antigravity-cli/updater").mkdir(parents=True)
+    os.utime(recovery_dir, (old, old))
+    provider._write(
+        provider.backup_dir / "usage-1.json",
+        {
+            "lastGood": None,
+            "fetchedAt": None,
+            "attemptedAt": None,
+            "error": None,
+            "recovery": {
+                "kind": "refresh-persistence",
+                "path": str((recovery_dir / agy._RELATIVE_AUTH).absolute()),
+            },
+        },
+    )
+
+    with provider._lock():
+        removed = provider._reap_orphan_tempdirs()
+
+    assert removed == 1
+    assert not stale_orphan.exists()
+    assert fresh_orphan.exists()
+    assert with_token.exists()
+    assert recovery_dir.exists()
+
+
+def test_reap_orphan_tempdirs_aborts_when_usage_file_unreadable(provider):
+    two_accounts(provider)
+    stale_orphan = provider.backup_dir / "ccswap-agy-stale2"
+    stale_orphan.mkdir()
+    old = time.time() - 600
+    os.utime(stale_orphan, (old, old))
+    (provider.backup_dir / "usage-1.json").write_text("{not valid json")
+
+    with provider._lock():
+        removed = provider._reap_orphan_tempdirs()
+
+    assert removed == 0
+    assert stale_orphan.exists()
