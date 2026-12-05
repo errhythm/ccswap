@@ -23,7 +23,7 @@ from ccswap.models import AccountSnapshot
 from ccswap.quota_display import QuotaDisplay
 from ccswap.reset_credit_display import reset_credit_display
 from ccswap.subscription import plan_label
-from ccswap.switcher import ERROR_NOTES
+from ccswap.switcher import ERROR_NOTES, _use_row
 from ccswap.tui import data
 from ccswap.tui.data import PROVIDER_LABELS, PROVIDERS, capabilities
 from ccswap.tui.theme import CRIT_PCT, Palette
@@ -178,6 +178,8 @@ def account_windows(last_good: dict | None, now: float | None = None) -> list[Wi
     spend = last_good.get("spend")
     if isinstance(spend, dict):
         amounts = f"${spend['used']:,.2f} / ${spend['limit']:,.2f}"
+        if spend.get("limit_reached"):
+            amounts += " (!)"
         out.append(Window("$$", float(spend["pct"]), spend, False, amounts))
     for key, label in _WINDOWS:
         window = last_good.get(key)
@@ -195,14 +197,13 @@ def account_windows(last_good: dict | None, now: float | None = None) -> list[Wi
         if "group" in window:
             continue
         pct = None if _passed(window, now) else float(window["pct"])
+        share = window.get("share")
+        notes = [
+            "(!)" if pct is not None and pct >= 100 else "",
+            f"max {share:.0f}% of 7d" if isinstance(share, (int, float)) else "",
+        ]
         out.append(
-            Window(
-                window["name"],
-                pct,
-                window,
-                window.get("window") != "5h",
-                "(!)" if pct is not None and pct >= 100 else "",
-            )
+            Window(window["name"], pct, window, window.get("window") != "5h", " ".join(n for n in notes if n))
         )
     return out
 
@@ -262,6 +263,7 @@ def _window_line(
     narrow: bool,
     tick: float | None = None,
     mode: QuotaDisplay = QuotaDisplay(),
+    binding: bool = False,
 ) -> Text:
     result = _pace(window, fetched_at)
     line = Text("  ")
@@ -298,6 +300,8 @@ def _window_line(
         parts.append(reset)
     if window.extra:
         parts.append(window.extra)
+    if binding:
+        parts.append("binding")
     if parts:
         line.append("  " + " · ".join(parts), style=palette.muted)
     return _fit(line, width)
@@ -451,11 +455,65 @@ def _sentinel_lines(acc: AccountSnapshot, palette: Palette, mode: QuotaDisplay) 
     return lines
 
 
+_USE_STYLE = {"use-now": "sev_ok", "waiting": "sev_warn", "blocked": "sev_warn", "unused": "sev_warn"}
+
+
+def _use_lines(acc: AccountSnapshot, palette: Palette) -> list[Text]:
+    """The use-plan line (``ccswap list``'s ``use`` row); nothing for no or odd data."""
+    plan = acc.use_plan
+    if not isinstance(plan, dict):
+        return []
+    try:
+        body = _use_row(plan)[1]
+    except (KeyError, TypeError, ValueError, OverflowError, OSError):
+        return []
+    state = plan.get("state")
+    style = getattr(palette, _USE_STYLE.get(state, "muted"))
+    if state == "unused":
+        style = f"dim {style}"
+    line = Text("  use ", style=palette.muted)
+    line.append(body, style=style)
+    return [line]
+
+
+def _use_marker(acc: AccountSnapshot, now: float) -> tuple[str, str] | None:
+    """Short use-plan marker for the compact row: (text, palette attribute)."""
+    plan = acc.use_plan
+    if not isinstance(plan, dict):
+        return None
+    state, until, unused = plan.get("state"), plan.get("until"), plan.get("unused_pct")
+    if state == "use-now":
+        return "now", "sev_ok"
+    if state == "waiting":
+        return ("wait " + clock_at(until, now) if isinstance(until, (int, float)) else "wait"), "sev_warn"
+    if state == "blocked":
+        return "blocked", "sev_warn"
+    if state == "unused" and isinstance(unused, (int, float)):
+        return f"~{unused:.0f}% unused", "muted"
+    return None
+
+
 def _money_lines(last_good: dict | None, now: float, palette: Palette, *, compact: bool) -> list[Text]:
     from ccswap.tui.widgets import credit_allowance_text, credits_text
 
     reset_display = reset_credit_display(last_good, now)
     lines = []
+    if not compact and isinstance(last_good, dict):
+        off = last_good.get("spend_off")
+        if isinstance(off, dict) and not last_good.get("spend"):
+            if off.get("user_disabled"):
+                why = " (turned off)"
+            elif off.get("reason"):
+                why = f" ({str(off['reason']).replace('_', ' ')})"
+            else:
+                why = ""
+            lines.append(Text(f"  $$ off{why}", style=palette.muted))
+        for early in oauth.recent_early_resets(last_good):
+            try:
+                due = oauth.format_reset(early["due"])[1]
+            except (KeyError, ValueError, TypeError):
+                continue
+            lines.append(Text(f"  Early {early['window']} reset early, was due {due}", style=palette.muted))
     for label, value in (
         ("Credits", credits_text(last_good, now, compact=compact)),
         ("Allowance", credit_allowance_text(last_good, now, compact=compact)),
@@ -520,6 +578,7 @@ def account_block(
         )
     ]
     lines += _status_lines(acc, now, palette, width)
+    lines += _use_lines(acc, palette)
     if acc.usage.sentinel is not None:
         return _join(lines + _sentinel_lines(acc, palette, mode), width)
     last_good = acc.usage.last_good
@@ -536,6 +595,7 @@ def account_block(
             lines.append(line)
         return _join(lines, width)
     stale = acc.usage.age_s is not None and acc.usage.age_s > STALE_OK_S
+    bound = oauth.current_binding(last_good) if isinstance(last_good, dict) else None
     if windows:
         label_w = max(2, *(len(w.label) for w in windows))
         # Gauge from the room left after label, %, and a short reset note.
@@ -546,6 +606,7 @@ def account_block(
                     window, label_w=label_w, gauge_w=gauge_w, width=width, now=now,
                     palette=palette, fetched_at=acc.usage.fetched_at, stale=stale, narrow=narrow,
                     mode=QuotaDisplay() if window.label == "$$" else mode,
+                    binding=window.label == bound,
                     tick=threshold_for("Weekly" if window.label == "wk" else window.label)
                     if threshold_for is not None
                     else None,
@@ -626,6 +687,8 @@ def compact_block(
     if groups:
         sub += _group_lines(groups, width=width, now=now, palette=palette, stale=stale, mode=mode)
     money = _money_lines(last_good, now, palette, compact=True)
+    if marker := _use_marker(acc, now):
+        inline.append("   " + marker[0], style=getattr(palette, marker[1]))
     if head.cell_len + inline.cell_len <= width:
         head.append(inline)
     elif inline:
