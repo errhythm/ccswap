@@ -78,6 +78,12 @@ class SnapshotSource:
             self._reconcile_account(acc, previous.get(acc.number), snap.taken_at)
             for acc in snap.accounts
         )
+        rank = getattr(self.switcher, "snapshot_use_plans", None)  # Claude only
+        if rank is not None and any(new.usage is not old.usage for new, old in zip(accounts, snap.accounts)):
+            # The plans were ranked on the readings just replaced, and ranking
+            # compares accounts, so all of them are worked out again.
+            plans = rank(accounts)
+            accounts = tuple(replace(a, use_plan=plans.get(a.number)) for a in accounts)
         return replace(snap, accounts=accounts)
 
     def _reconcile_account(

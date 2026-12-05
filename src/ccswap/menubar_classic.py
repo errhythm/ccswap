@@ -51,12 +51,14 @@ def _account_rows(pid, spec, state, mode) -> list[MenuRow]:
     if not accounts:
         return [MenuRow("No managed accounts")]
     rows = []
+    plans = {a.number: a.use_plan for a in getattr(getattr(state, "snapshot", None), "accounts", None) or []}
     for (num, email, active, display, _lg, alias, disabled, fetched_at, login_exp, quar) in accounts:
         tip = display if isinstance(display, str) and display != menubar.menu_note(display) else ""
         rows.append(MenuRow(
             menubar.format_account_label(
                 num, email, display, alias=alias, disabled=disabled, fetched_at=fetched_at,
                 login_expires_at=login_exp, quarantined=quar, mode=mode,
+                use_plan=plans.get(num),
             ),
             action="switch_to" if spec.capabilities.switch else None,
             args=(pid, num),

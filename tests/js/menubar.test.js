@@ -471,3 +471,44 @@ test("label toggles change only the suffix on quotas, gauges and switch points",
     }
   }
 });
+
+test("use plan: a line per account, worded like ccswap list, nothing without one", () => {
+  const p = payload();
+  const [a, b] = p.providers[0].accounts;
+  a.usePlan = { state: "use-now", until: null, unusedPct: null, why: "7d resets soonest" };
+  b.usePlan = { state: "blocked", until: "2026-12-09T08:00:00Z", unusedPct: null, why: "7d" };
+  boot(p);
+  open("Claude Code");
+  assert.match($("#view").textContent, /Use now · 7d resets soonest/);
+  assert.match($("#view").textContent, /Blocked until .* · 7d full/);
+  b.usePlan = { state: "unused", until: "2026-12-09T08:00:00Z", unusedPct: 41.6, why: null };
+  boot(p);
+  open("Claude Code");
+  assert.match($("#view").textContent, /~42% of 7d unused at reset/);
+  boot();
+  open("Claude Code");
+  assert.doesNotMatch($("#view").textContent, /Use now|Later|null|undefined/);
+});
+
+test("the overview card shows the active account's use plan", () => {
+  const p = payload();
+  p.providers[0].accounts[0].usePlan = { state: "use-now", until: null, unusedPct: null, why: "7d resets soonest" };
+  boot(p);
+  assert.match($$(".pcard")[0].textContent, /Use now · 7d resets soonest/);
+});
+
+test("the binding window is marked", () => {
+  const p = payload();
+  p.providers[0].accounts[0].usage = Object.assign({}, p.providers[0].accounts[0].usage, { binding: "7d" });
+  boot(p);
+  open("Claude Code");
+  assert.equal($$(".win small").filter((s) => s.textContent === "binding").length, 1);
+});
+
+test("the active account's main window is marked when it binds", () => {
+  const p = payload();
+  p.providers[0].accounts[0].usage = Object.assign({}, p.providers[0].accounts[0].usage, { binding: "5h" });
+  boot(p);
+  open("Claude Code");
+  assert.equal($$(".hero .name small").filter((s) => s.textContent.trim() === "binding").length, 1);
+});

@@ -605,6 +605,23 @@ class TestSnapshotSource:
         source.take(full=True)
         assert fake.fetch_sets == [None, None, None]
 
+    def test_a_restored_older_reading_re_ranks_the_use_plans(self, tmp_path):
+        newer = make_account(1, active=True, entry=make_usage_at(200.0))
+        older = dataclasses.replace(
+            make_account(1, active=True, entry=make_usage_at(100.0)),
+            use_plan={"state": "use-now", "until": None, "unused_pct": None, "why": None},
+        )
+        fake, source = self._source(tmp_path, [newer])
+        ranked = []
+        fake.snapshot_use_plans = lambda accounts: ranked.append(accounts) or {
+            "1": {"state": "waiting", "until": None, "unused_pct": None, "why": "5h at 95%"}}
+        source.take()
+        assert ranked == []  # nothing replaced, the snapshot's own plans stand
+        fake._accounts = [older]
+        acc = source.take().accounts[0]
+        assert acc.usage.fetched_at == 200.0 and acc.use_plan["state"] == "waiting"
+        assert ranked and ranked[0][0].usage.fetched_at == 200.0
+
     def test_store_only_never_fetches(self, tmp_path):
         fake, source = self._source(tmp_path)
         source.take(store_only=True)
@@ -1573,7 +1590,8 @@ class TestDashboard:
                 claude_current,
                 accounts=(
                     dataclasses.replace(
-                        claude_current.accounts[0], usage=make_usage_at(300.0, pct=33.0)
+                        claude_current.accounts[0], usage=make_usage_at(300.0, pct=33.0),
+                        use_plan={"state": "use-now", "until": None, "unused_pct": None, "why": None},
                     ),
                 ),
             )
@@ -1591,6 +1609,8 @@ class TestDashboard:
                 300.0,
                 200.0,
             )
+            # The use plan was computed on the merged usage, so it comes along.
+            assert claude_row.use_plan["state"] == "use-now"
             assert (
                 claude_row.org_uuid,
                 claude_row.org_name,

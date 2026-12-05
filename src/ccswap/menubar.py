@@ -24,7 +24,7 @@ import signal
 import sys
 import time
 from dataclasses import asdict, dataclass
-from datetime import datetime
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import ClassVar
 
@@ -350,6 +350,7 @@ def usage_summary(
     if now is None:
         now = time.time()
     parts: list[str] = []
+    binding = oauth.current_binding(usage)
     rejected = usage.get("rejected")
     if isinstance(rejected, dict):
         # A refused setup-token probe leads the row: the account is at its
@@ -377,6 +378,8 @@ def usage_summary(
             seg = f"{label} {mode.label(window['pct'])}"
             if pace_result and pace_result.ahead:
                 seg += " (ahead)"
+            if label == binding:
+                seg += " (binding)"
             countdown = _live_countdown(window, now)
             if countdown:
                 seg += f" ({countdown})"  # time until this window resets
@@ -428,6 +431,8 @@ def usage_summary(
         pace_result = pace.compute_pace(window, fetched_at=fetched_at)
         if isinstance(window, dict) and isinstance(window.get("pct"), (int, float)) and window.get("name"):
             seg = f"{window['name']} {mode.label(window['pct'])}"
+            if window["name"] == binding:
+                seg += " (binding)"
             if window["pct"] >= 100:
                 seg += " (!)"  # maxed model — the usual reason to switch
             elif pace_result and pace_result.ahead:
@@ -438,8 +443,29 @@ def usage_summary(
             parts.append(seg)
     spend = usage.get("spend")
     if isinstance(spend, dict) and isinstance(spend.get("pct"), (int, float)):
-        parts.append(f"$ {spend['pct']:.0f}%")
+        parts.append(f"$ {spend['pct']:.0f}%" + (" (!)" if spend.get("limit_reached") else ""))
+    elif isinstance(usage.get("spend_off"), dict):
+        off = usage["spend_off"]
+        why = ("turned off" if off.get("user_disabled")
+               else str(off["reason"]).replace("_", " ") if off.get("reason") else "")
+        parts.append(f"$ off ({why})" if why else "$ off")
     return " · ".join(parts) if parts else "usage unavailable"
+
+
+def use_plan_text(plan: dict | None) -> str | None:
+    """Short use-plan suffix for an account row ("use now", "after 14:30",
+    "blocked until Dec 9 08:00"); None for no plan or a state with nothing to say."""
+    state = plan.get("state") if isinstance(plan, dict) else None
+    if state == "use-now":
+        return "use now"
+    if state not in ("waiting", "blocked"):
+        return None
+    until = plan.get("until")
+    clock = (
+        oauth.format_reset(datetime.fromtimestamp(until, timezone.utc).isoformat())[1]
+        if isinstance(until, (int, float)) else "?"
+    )
+    return f"after {clock}" if state == "waiting" else f"blocked until {clock}"
 
 
 def format_account_label(
@@ -453,6 +479,7 @@ def format_account_label(
     login_expires_at: float | None = None,
     quarantined: bool = False,
     mode: QuotaDisplay = QuotaDisplay(),
+    use_plan: dict | None = None,
 ) -> str:
     """Build one account row's menu label.
 
@@ -464,6 +491,8 @@ def format_account_label(
     label = f"{alias}  ({email})" if alias else email
     marker = "  (disabled)" if disabled else ""
     row = f"{num}  {label}{marker}  {usage_summary(usage, now, fetched_at, mode)}"
+    if plan := use_plan_text(use_plan):
+        row += f" · {plan}"
     note = oauth.format_login_expiry(login_expires_at, quarantined, now)
     return f"{row} · {note}" if note else row
 
