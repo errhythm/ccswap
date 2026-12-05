@@ -180,6 +180,33 @@ def test_a_5h_only_window_selection_ignores_the_weekly_threshold():
     assert state(plans, "1") == "use-now"
 
 
+def test_window_selection_scopes_thresholds_and_caps_but_not_a_real_limit():
+    gates = GateThresholds(90.0, {})
+    # 7d-only: a 5h at 95% is not watched, so it doesn't make the account wait.
+    plans = use_plans({"1": reading(five=95, seven_in=D)}, NOW, gates, windows=("7d",))
+    assert state(plans, "1") == "use-now"
+    # ... but a 5h at a real 100% still waits.
+    assert state(use_plans({"1": reading(five=100)}, NOW, gates, windows=("7d",)), "1") == "waiting"
+    # 5h-only: a weekly cap is not applied, a real 100% weekly still blocks.
+    plans = use_plans({"1": reading(seven=60, seven_in=D)}, NOW, gates, caps={"1": 50.0}, windows=("5h",))
+    assert state(plans, "1") == "use-now"
+    assert state(use_plans({"1": reading(seven=100)}, NOW, gates, windows=("5h",)), "1") == "blocked"
+
+
+def test_several_full_windows_block_until_the_last_reset():
+    r = reading(seven=100, seven_in=D)
+    r.usage["scoped"] = [{"name": "Fable", "pct": 100.0, "resets_at": iso(NOW + 3 * D)}]
+    plan = use_plans({"1": r}, NOW, models=("Fable",))["1"]
+    assert (plan["state"], plan["until"], plan["why"]) == ("blocked", NOW + 3 * D, "Fable")
+
+
+def test_unused_is_a_share_of_the_whole_week_even_with_a_cap():
+    # Half the week gone, 20% used: on pace 40% of the week, so 60% unused.
+    r = reading(seven=20, seven_in=3.5 * D)
+    plans = use_plans({"1": reading(seven_in=D), "2": r}, NOW, caps={"2": 50.0})
+    assert plans["2"]["state"] == "unused" and round(plans["2"]["unused_pct"]) == 60
+
+
 def test_unused_threshold_boundary():
     winner = reading(seven_in=D)
     # 3.5 days in, 45% used projects 90% total: exactly 10% unused.

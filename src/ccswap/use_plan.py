@@ -78,34 +78,40 @@ def use_plans(
     for num, r in readings.items():
         if r.disabled or not isinstance(r.usage, dict):
             continue
+        raw = _running(r.usage, now)
+        # Caps and thresholds are auto-switch's view and apply only to the
+        # windows it watches; a window at a real 100% refuses requests anyway.
         usage = _running(weekly_capped(r.usage, (caps or {}).get(num)), now)
-        five, seven = _window(usage, "five_hour", now), _window(usage, "seven_day", now)
+        five, seven = _window(raw, "five_hour", now), _window(raw, "seven_day", now)
         watched = oauth.relevant_windows(usage, models, windows)
         full = [(label, at) for label, pct, at in watched
                 if label not in ("5h", "rejected") and pct >= 100]
-        if seven and seven["pct"] >= 100:
-            full.insert(0, ("7d", seven.get("resets_at")))
+        if seven and seven["pct"] >= 100 and not any(label == "7d" for label, _ in full):
+            full.append(("7d", seven.get("resets_at")))
+        five_line = line("5h") if "5h" in windows else 100.0
         waits = [(parse_reset_ts(five.get("resets_at")), f"5h at {five['pct']:.0f}%")] \
-            if five and five["pct"] >= line("5h") else []
+            if five and five["pct"] >= five_line else []
         rejected = usage.get("rejected")
         if isinstance(rejected, dict):
             lifts = parse_reset_ts(rejected.get("resets_at"))
             if lifts is None or lifts > now:
                 waits.append((lifts, "limit reached"))
         if full:
-            label, at = full[0]
-            plans[num] = _plan("blocked", parse_reset_ts(at), why=label)
+            # Usable only once every full window has reset: the latest decides.
+            known = [(parse_reset_ts(at), label) for label, at in full if parse_reset_ts(at) is not None]
+            until, label = max(known) if known else (None, full[0][0])
+            plans[num] = _plan("blocked", until, why=label)
         elif waits:
-            # Usable only once every wait has lifted: the latest one decides.
             known = [w for w in waits if w[0] is not None]
             until, why = max(known, key=lambda w: w[0]) if known else waits[0]
             plans[num] = _plan("waiting", until, why=why)
         else:
-            room = oauth.account_headroom(usage, models)
+            room = oauth.account_headroom(usage, models, windows)
             if room is not None and room > 0:
                 reset = parse_reset_ts(seven.get("resets_at")) if seven else None
                 # Past a threshold the account keeps its own label but is never "use now".
                 below = all(pct < line("7d" if label == "Weekly" else label) for label, pct, _ in watched)
+                # The projection uses the raw weekly: the row reports a share of the whole week.
                 headroom[num] = (room, reset if reset is not None and reset > now else None, seven, below)
 
     def tie(num: str) -> tuple:
