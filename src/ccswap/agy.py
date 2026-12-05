@@ -1014,8 +1014,8 @@ class AgyAccountSwitcher:
                     regular_found = True
                 ranked.append((
                     is_standby,
-                    count,
                     used is None,
+                    count,
                     used if used is not None else 0.0,
                     order,
                     num,
@@ -1026,7 +1026,7 @@ class AgyAccountSwitcher:
                 ranked = [r for r in ranked if not r[0]]
             if not ranked:
                 return None
-            _, count, _, _, _, num, email, used = min(ranked, key=lambda r: r[:5])
+            _, _, count, _, _, num, email, used = min(ranked, key=lambda r: r[:5])
             if record_lease:
                 pruned.append({"slot": num, "ts": now})
                 atomic_write_text(

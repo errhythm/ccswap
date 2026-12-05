@@ -290,7 +290,10 @@ def _run_launch(args: argparse.Namespace, tail: list[str]) -> None:
         elif want_auto_pick:
             try:
                 picked = auto_pick_slot(
-                    switcher, args.require_session, record_lease=True
+                    switcher,
+                    args.require_session,
+                    record_lease=True,
+                    fail_closed=fail_closed,
                 )
             except Exception as exc:  # a launch must not fail on the picker
                 logging.getLogger(__name__).debug("auto-pick failed", exc_info=True)

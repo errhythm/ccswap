@@ -5835,3 +5835,37 @@ def test_auto_pick_launch_leases_spread_parallel_spawns(monkeypatch, tmp_path):
     assert picks.count("1") == 3
     assert picks.count("2") == 3
     assert picks.count("3") == 3
+
+
+def test_auto_pick_keeps_unexpired_last_good_floor_for_stale_spent_account(monkeypatch):
+    """A spent account whose cached poll aged past STALE_OK_S between polls
+    still has an unexpired 100% window in last_good and must NEVER be picked
+    over a busy account with real headroom."""
+    from unittest.mock import MagicMock
+
+    env = _PickEnv(monkeypatch, {"1": None, "2": _u(seven=47.0)}, active="2", plain=4)
+    stale_spent = MagicMock(
+        decision_value=lambda: None,
+        last_good={"seven_day": {"pct": 100.0, "resets_at": "2099-01-01T00:00:00+00:00"}},
+    )
+    healthy = MagicMock(
+        decision_value=lambda: {"seven_day": {"pct": 47.0, "resets_at": "2099-01-01T00:00:00+00:00"}},
+        last_good={"seven_day": {"pct": 47.0, "resets_at": "2099-01-01T00:00:00+00:00"}},
+    )
+    env.sw.usage_entries_by_account.return_value = {"1": stale_spent, "2": healthy}
+    picked = env.pick(fail_closed=True)
+    assert picked is not None
+    assert picked[0] == "2"
+
+
+def test_pick_least_busy_prefer_known_ranks_known_ahead_of_unknown():
+    from ccswap.session import GateThresholds, pick_least_busy
+
+    picked = pick_least_busy(
+        ["1", "2"],
+        {"1": None, "2": _u(seven=47.0)},
+        {"1": 0, "2": 4},
+        GateThresholds(90.0, {}),
+        prefer_known=True,
+    )
+    assert picked == ("2", 4, 47.0)

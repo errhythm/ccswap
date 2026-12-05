@@ -641,6 +641,31 @@ def _record_launch_lease(backup_dir: Path, slot: str, now: float) -> None:
     atomic_write_json(lease_path, pruned)
 
 
+def _unexpired_usage_floor(last_good: dict) -> dict | None:
+    """Return unexpired windows from ``last_good`` as a monotone lower bound.
+
+    Quota consumption within an active window only increases until its
+    ``resets_at`` passes. When a spent account's cached reading ages past
+    ``STALE_OK_S`` between scheduled polls, keeping its unexpired windows
+    prevents ``auto_pick_slot`` from treating an exhausted account as
+    "unknown usage with room".
+    """
+    out: dict = {}
+    for key in ("five_hour", "seven_day"):
+        win = last_good.get(key)
+        if isinstance(win, dict) and win.get("resets_at") and not oauth.window_reset_passed(win):
+            out[key] = win
+    scoped = last_good.get("scoped")
+    if isinstance(scoped, list):
+        live_scoped = [
+            s for s in scoped
+            if isinstance(s, dict) and s.get("resets_at") and not oauth.window_reset_passed(s)
+        ]
+        if live_scoped:
+            out["scoped"] = live_scoped
+    return out or None
+
+
 def pick_least_busy(
     candidates: list[str],
     usage: dict,
@@ -651,13 +676,15 @@ def pick_least_busy(
     *,
     reserve_5h: float = 0.0,
     reserve_7d: float = 0.0,
+    prefer_known: bool = False,
 ) -> tuple[str, int, float | None] | None:
     """The account a new session should start on, or None when none has room.
 
     Drops an account any of whose gated windows (plus per-live-session
     concurrency reserve) is at or over its own threshold. Then the fewest
-    live sessions wins, known usage ranks before unknown, and ties go to
-    the most headroom, then to the earlier slot.
+    live sessions wins, known usage ranks before unknown (or strictly before
+    live-session count when ``prefer_known`` is True), and ties go to the
+    most headroom, then to the earlier slot.
     Returns ``(slot, live sessions, pct used or None)``.
     """
     ranked = []
@@ -673,17 +700,19 @@ def pick_least_busy(
         if over:
             continue
         used = max((pct for _, pct, _ in windows), default=None)
+        primary, secondary = (used is None, count) if prefer_known else (count, used is None)
         ranked.append((
-            count,
-            used is None,
+            primary,
+            secondary,
             used if used is not None else 0.0,
             order,
             num,
+            count,
             used,
         ))
     if not ranked:
         return None
-    count, _, _, _, num, used = min(ranked, key=lambda r: r[:4])
+    _, _, _, _, num, count, used = min(ranked, key=lambda r: r[:4])
     return num, count, used
 
 
@@ -693,6 +722,7 @@ def auto_pick_slot(
     *,
     record_lease: bool = False,
     apply_reserve: bool = True,
+    fail_closed: bool = False,
 ) -> tuple[str, str, int, float | None] | None:
     """``pick_least_busy`` over stored accounts, from cached usage only.
 
@@ -707,10 +737,12 @@ def auto_pick_slot(
     seq = switcher._get_sequence_data_migrated() or {}
     current = SessionManager._default_login_identity()
     active = switcher._find_account_slot(seq, *current) if current else None
-    usage = {
-        n: e.decision_value()
-        for n, e in switcher.usage_entries_by_account(fetch=set()).items()
-    }
+    usage = {}
+    for n, e in switcher.usage_entries_by_account(fetch=set()).items():
+        dv = e.decision_value()
+        if dv is None and isinstance(getattr(e, "last_good", None), dict):
+            dv = _unexpired_usage_floor(e.last_good)
+        usage[n] = dv
     candidates = [
         n
         for n in switcher.switchable_account_numbers()
@@ -724,6 +756,7 @@ def auto_pick_slot(
     lock_path = switcher.backup_dir / "sessions" / ".launch-leases.lock"
     reserve_5h = run_cfg.reserve_percent_5h if apply_reserve else 0.0
     reserve_7d = run_cfg.reserve_percent_7d if apply_reserve else 0.0
+    prefer_known = fail_closed or run_cfg.fail_closed
 
     def _select() -> tuple[str, str, int, float | None] | None:
         now = time.time()
@@ -737,7 +770,7 @@ def auto_pick_slot(
         picked = pick_least_busy(
             candidates, usage, sessions, gate_thresholds(settings),
             effective_model_names(settings), parse_window_selection(settings.windows),
-            reserve_5h=reserve_5h, reserve_7d=reserve_7d,
+            reserve_5h=reserve_5h, reserve_7d=reserve_7d, prefer_known=prefer_known,
         )
         if picked is None:
             return None
