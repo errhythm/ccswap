@@ -648,7 +648,8 @@ def _unexpired_usage_floor(last_good: dict) -> dict | None:
     ``resets_at`` passes. When a spent account's cached reading ages past
     ``STALE_OK_S`` between scheduled polls, keeping its unexpired windows
     prevents ``auto_pick_slot`` from treating an exhausted account as
-    "unknown usage with room".
+    "unknown usage with room". The floor only rejects: a low stale value
+    says nothing about headroom now, so it never ranks an account.
     """
     out: dict = {}
     for key in ("five_hour", "seven_day"):
@@ -677,6 +678,7 @@ def pick_least_busy(
     reserve_5h: float = 0.0,
     reserve_7d: float = 0.0,
     prefer_known: bool = False,
+    floors: dict | None = None,
 ) -> tuple[str, int, float | None] | None:
     """The account a new session should start on, or None when none has room.
 
@@ -685,14 +687,19 @@ def pick_least_busy(
     live sessions wins, known usage ranks before unknown (or strictly before
     live-session count when ``prefer_known`` is True), and ties go to the
     most headroom, then to the earlier slot.
+    ``floors`` holds stale but unexpired windows per account: they can drop
+    an account like a live reading, but never rank it, so its usage stays
+    unknown.
     Returns ``(slot, live sessions, pct used or None)``.
     """
+    floors = floors or {}
     ranked = []
     for order, num in enumerate(candidates):
         count = sessions.get(num, 0)
         windows = oauth.relevant_windows(usage.get(num), models, account_windows)
+        floor_windows = oauth.relevant_windows(floors.get(num), models, account_windows)
         over = False
-        for label, pct, _ in windows:
+        for label, pct, _ in windows + floor_windows:
             reserve = reserve_5h if label == "5h" else reserve_7d
             if pct + count * reserve >= gates.for_label(label):
                 over = True
@@ -738,10 +745,13 @@ def auto_pick_slot(
     current = SessionManager._default_login_identity()
     active = switcher._find_account_slot(seq, *current) if current else None
     usage = {}
+    floors = {}
     for n, e in switcher.usage_entries_by_account(fetch=set()).items():
         dv = e.decision_value()
         if dv is None and isinstance(getattr(e, "last_good", None), dict):
-            dv = _unexpired_usage_floor(e.last_good)
+            floor = _unexpired_usage_floor(e.last_good)
+            if floor:
+                floors[n] = floor
         usage[n] = dv
     candidates = [
         n
@@ -771,6 +781,7 @@ def auto_pick_slot(
             candidates, usage, sessions, gate_thresholds(settings),
             effective_model_names(settings), parse_window_selection(settings.windows),
             reserve_5h=reserve_5h, reserve_7d=reserve_7d, prefer_known=prefer_known,
+            floors=floors,
         )
         if picked is None:
             return None

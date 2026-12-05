@@ -5869,3 +5869,36 @@ def test_pick_least_busy_prefer_known_ranks_known_ahead_of_unknown():
         prefer_known=True,
     )
     assert picked == ("2", 4, 47.0)
+
+
+def test_auto_pick_stale_low_floor_never_outranks_fresh_reading(monkeypatch):
+    """A stale 10% reading with a future reset says nothing about headroom
+    now: with equal sessions the fresh 50% reading must still win, so the
+    floor only rejects and never ranks."""
+    from unittest.mock import MagicMock
+
+    env = _PickEnv(monkeypatch, {"1": None, "2": _u(seven=50.0)}, active=None)
+    stale_low = MagicMock(
+        decision_value=lambda: None,
+        last_good={"seven_day": {"pct": 10.0, "resets_at": "2099-01-01T00:00:00+00:00"}},
+    )
+    fresh = MagicMock(
+        decision_value=lambda: {"seven_day": {"pct": 50.0, "resets_at": "2099-01-01T00:00:00+00:00"}},
+        last_good={"seven_day": {"pct": 50.0, "resets_at": "2099-01-01T00:00:00+00:00"}},
+    )
+    env.sw.usage_entries_by_account.return_value = {"1": stale_low, "2": fresh}
+    picked = env.pick(fail_closed=True)
+    assert picked is not None
+    assert picked[0] == "2"
+    assert picked[3] == 50.0
+
+
+def test_pick_least_busy_floor_rejects_but_does_not_rank():
+    from ccswap.session import GateThresholds, pick_least_busy
+
+    future = "2099-01-01T00:00:00+00:00"
+    spent = {"seven_day": {"pct": 100.0, "resets_at": future}}
+    low = {"seven_day": {"pct": 10.0, "resets_at": future}}
+    gates = GateThresholds(90.0, {})
+    assert pick_least_busy(["1"], {"1": None}, {"1": 0}, gates, floors={"1": spent}) is None
+    assert pick_least_busy(["1"], {"1": None}, {"1": 0}, gates, floors={"1": low}) == ("1", 0, None)
