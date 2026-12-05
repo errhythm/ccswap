@@ -247,7 +247,9 @@ def is_loaded(label: str = LABEL, uid: int | None = None) -> bool:
     return _launchctl("print", service_target(label, uid)).returncode == 0
 
 
-def restart_running(uid: int | None = None, backup_dir: Path | None = None) -> dict[str, bool]:
+def restart_running(
+    uid: int | None = None, backup_dir: Path | None = None, skip: tuple[str, ...] = ()
+) -> dict[str, bool]:
     """Restart every running ccswap service on the installed build.
 
     Returns label -> restarted for each service that had a process; False
@@ -259,6 +261,8 @@ def restart_running(uid: int | None = None, backup_dir: Path | None = None) -> d
     _require_macos()
     restarted = {}
     for label in _SERVICES:
+        if label in skip:
+            continue
         pid = status(label, uid)["pid"]
         if pid is None:
             continue

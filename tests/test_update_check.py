@@ -780,6 +780,7 @@ class TestRunSelfUpgradeReport:
 
 
 @patch("ccswap.update_check.sys.platform", "darwin")
+@patch("ccswap.update_check._has_menubar_gui", lambda: False)
 @patch("ccswap.launch_agent.status", lambda *a, **k: {"pid": None})  # never the real launchctl
 class TestRunSelfUpgradeRestartsServices:
     """A service keeps running the old build until restarted, so a real
@@ -837,6 +838,45 @@ class TestRunSelfUpgradeRestartsServices:
         ), patch("ccswap.launch_agent.restart_running") as restart:
             assert run_self_upgrade("0.27.2") == 0
         restart.assert_not_called()
+
+
+@patch("ccswap.update_check.sys.platform", "darwin")
+@patch("ccswap.update_check._has_menubar_gui", lambda: True)
+@patch("ccswap.update_check._detect_install_method", lambda: "uv")
+@patch("ccswap.update_check._installed_version_on_disk", lambda: "0.28.0")
+@patch("ccswap.update_check._read_receipt", lambda: {"requirements": [{"name": "ccswap"}]})
+@patch("ccswap.launch_agent.status", lambda *a, **k: {"pid": None})  # never the real launchctl
+class TestRunSelfUpgradeKeepsTheMenuBar:
+    """A plain `uv tool upgrade` drops GUI libraries the receipt doesn't list,
+    so with the menu bar's GUI installed the CLI upgrades the way the menu does,
+    and never restarts the menu bar into a build that can't load it."""
+
+    @patch("ccswap.update_check.subprocess.run")
+    def test_records_the_extra_and_restarts(self, mock_run):
+        mock_run.return_value = MagicMock(returncode=0)
+        with patch("ccswap.launch_agent.restart_running", return_value={}) as restart:
+            assert run_self_upgrade("0.27.2") == 0
+        assert mock_run.call_args_list[0].args[0] == [
+            "uv", "tool", "install", "--upgrade", "ccswap[menubar]"
+        ]
+        restart.assert_called_once_with(skip=())
+
+    @patch("ccswap.update_check.subprocess.run")
+    def test_missing_gui_leaves_the_menu_bar_running(self, mock_run, capsys):
+        def run(cmd, **kwargs):
+            if "-I" in cmd:
+                raise subprocess.CalledProcessError(1, cmd)
+            return MagicMock(returncode=0)
+
+        mock_run.side_effect = run
+        with patch(
+            "ccswap.launch_agent.restart_running", return_value={"com.ccswap.auto": True}
+        ) as restart:
+            assert run_self_upgrade("0.27.2") == 0
+        restart.assert_called_once_with(skip=("com.ccswap.menubar",))
+        captured = capsys.readouterr()
+        assert "ccswap[menubar]" in captured.out + captured.err
+        assert "Restarting com.ccswap.auto." in captured.out
 
 
 @patch("ccswap.update_check.sys.platform", "win32")

@@ -662,6 +662,20 @@ def test_restart_running_restarts_only_services_with_a_process(tmp_path):
     kill.assert_called_once_with(42, launch_agent.signal.SIGUSR1)
 
 
+@pytest.mark.skipif(sys.platform == "win32", reason="no SIGUSR1 on Windows")
+def test_restart_running_skips_the_named_services(tmp_path):
+    # `ccswap upgrade` skips a menu bar the new build can't start.
+    (tmp_path / launch_agent.RESTART_MARKER).write_text("42")
+    with (
+        _launchd({launch_agent.LABEL: [42], launch_agent.HUB_LABEL: [43]}) as mock,
+        patch.object(launch_agent.os, "kill") as kill,
+    ):
+        restarted = launch_agent.restart_running(uid=UID, backup_dir=tmp_path, skip=(launch_agent.LABEL,))
+    assert restarted == {launch_agent.HUB_LABEL: True}
+    assert _kicks(mock) == [["launchctl", "kickstart", "-k", f"gui/{UID}/{launch_agent.HUB_LABEL}"]]
+    kill.assert_not_called()
+
+
 @pytest.mark.parametrize("marker", [None, "41", "junk"])
 def test_restart_running_leaves_a_menubar_without_the_handler_alone(tmp_path, marker):
     # No marker, or another process's: an older build, which SIGUSR1 would kill.

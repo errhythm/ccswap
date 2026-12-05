@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import importlib.util
 import json
 import os
 import re
@@ -397,6 +398,30 @@ def _uv_menubar_upgrade_command() -> list[str]:
     return ["uv", "tool", "upgrade", "ccswap"]
 
 
+def _has_menubar_gui() -> bool:
+    # The CLI runs from the tool environment, so this sees what the menu bar imports.
+    return sys.platform == "darwin" and importlib.util.find_spec("AppKit") is not None
+
+
+def _menubar_gui_loads(classic: bool = False) -> bool:
+    """Whether the installed interpreter can import the menu bar's GUI."""
+    probe = "import AppKit, rumps" if classic else (
+        "import AppKit\n"
+        "try:\n"
+        "    import WebKit\n"
+        "except ImportError:\n"
+        "    import rumps"
+    )
+    try:
+        subprocess.run(
+            [install_python(), "-I", "-c", probe],
+            capture_output=True, text=True, timeout=30, check=True,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return False
+    return True
+
+
 def upgrade_quietly(current_version: str, *, classic: bool = False) -> tuple[str | None, str]:
     """Upgrade from the menu and return the version it can restart into."""
     method = _detect_install_method()
@@ -420,19 +445,7 @@ def upgrade_quietly(current_version: str, *, classic: bool = False) -> tuple[str
 
     # The GUI modules already loaded by the menu can outlive their files on
     # disk. Even a no-op upgrade can prune them. Check the replacement process.
-    probe = "import AppKit, rumps" if classic else (
-        "import AppKit\n"
-        "try:\n"
-        "    import WebKit\n"
-        "except ImportError:\n"
-        "    import rumps"
-    )
-    try:
-        subprocess.run(
-            [install_python(), "-I", "-c", probe],
-            capture_output=True, text=True, timeout=30, check=True,
-        )
-    except (OSError, subprocess.SubprocessError):
+    if not _menubar_gui_loads(classic):
         return None, (
             f"ccswap {after} is installed, but its menu bar could not start. "
             f"Reinstall 'ccswap[menubar]' with {method} and your original install options, then reopen it."
@@ -474,17 +487,22 @@ def _installed_version_on_disk() -> str | None:
     return version or None
 
 
-def _restart_services() -> None:
-    """Restart launchd services so they run the build just installed."""
+def _restart_services(menubar: bool = True) -> None:
+    """Restart launchd services so they run the build just installed.
+
+    ``menubar=False`` leaves the menu bar on its old build, for an upgrade
+    that left it unable to start.
+    """
     if sys.platform != "darwin":
         return
     from ccswap import launch_agent
     from ccswap.exceptions import ClaudeSwitchError
 
+    skip = () if menubar else (launch_agent.LABEL,)
     try:
         if launch_agent.status(launch_agent.AUTO_LABEL)["pid"] is not None:
             print("Waiting for auto-switch to finish its current check (up to a minute)...")
-        restarted = launch_agent.restart_running()
+        restarted = launch_agent.restart_running(skip=skip)
     except ClaudeSwitchError:
         return
     except KeyboardInterrupt:
@@ -539,6 +557,10 @@ def run_self_upgrade(current_version: str | None = None) -> int:
             "If you installed with `pip install -e .`, use `git pull` instead."
         )
         return 1
+    # A plain `uv tool upgrade` drops GUI libraries the receipt doesn't list.
+    gui = _has_menubar_gui()
+    if method == "uv" and gui:
+        cmd = _uv_menubar_upgrade_command()
 
     # Windows: the running ccswap.exe launcher is locked, so an in-process
     # uv/pipx upgrade fails when it tries to replace the executable even
@@ -573,7 +595,14 @@ def run_self_upgrade(current_version: str | None = None) -> int:
     after = _installed_version_on_disk()
     if before and after and after != before:
         print(accent(f"ccswap upgraded: {before} -> {after}"))
-        _restart_services()
+        menubar_ok = not gui or _menubar_gui_loads()
+        if not menubar_ok:
+            warning(
+                f"The menu bar can't start on ccswap {after}, so it keeps running the old "
+                f"version. Reinstall 'ccswap[menubar]' with {method} and your original "
+                "install options, then reopen it."
+            )
+        _restart_services(menubar=menubar_ok)
     elif before and after:
         print(f"ccswap is still at {after}.")
 
