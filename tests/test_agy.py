@@ -9,6 +9,8 @@ and a dashboard selecting the wrong provider or inventing a weekly pace for 5h.
 from __future__ import annotations
 
 import base64
+import concurrent.futures
+import hashlib
 import json
 import os
 import subprocess
@@ -1880,11 +1882,20 @@ def test_agy_stage_session_dir_isolates_token_and_symlinks_t3_state(provider, tm
     (acp_dir / "conversations").mkdir(parents=True)
     (acp_dir / "conversations" / "conv1.pb").write_text("history")
     (acp_dir / "settings.json").write_text('{"ok": true}')
+    cfg_dir = profile / "config"
+    (cfg_dir / "skills").mkdir(parents=True)
+    (cfg_dir / "mcp_config.json").write_text(
+        json.dumps({"mcpServers": {"agent-tincan": {"command": "/bin/tincan", "args": ["mcp"]}}})
+    )
+    (cfg_dir / "skills.json").write_text('{"entries": []}')
+    (cfg_dir / "GEMINI.md").write_text("# global instructions\n")
 
     stage, rewritten, env_updates = provider.stage_session_dir(
         "2",
         ["acp", "--gemini-dir", str(profile), "--app-data-dir", "antigravity-acp"],
     )
+    expected_tag = hashlib.sha256(str(profile.resolve()).encode("utf-8")).hexdigest()[:12]
+    assert stage.name == f"2-two_example.com-{expected_tag}"
     assert rewritten == ["acp", "--gemini-dir", str(stage), "--app-data-dir", "antigravity-acp"]
     assert env_updates["GEMINI_HOME"] == str(stage)
     assert env_updates["AGY_CLI_FORCE_FILE_TOKEN_STORAGE"] == "1"
@@ -1899,6 +1910,152 @@ def test_agy_stage_session_dir_isolates_token_and_symlinks_t3_state(provider, tm
     assert (stage / "antigravity-acp" / "conversations").is_symlink()
     assert (stage / "antigravity-acp" / "conversations" / "conv1.pb").read_text() == "history"
     assert (stage / "antigravity-acp" / "settings.json").is_symlink()
+
+    staged_cfg = stage / "config"
+    assert staged_cfg.is_symlink()
+    assert staged_cfg.resolve() == cfg_dir.resolve()
+    assert "agent-tincan" in json.loads((staged_cfg / "mcp_config.json").read_text())["mcpServers"]
+    assert (staged_cfg / "GEMINI.md").read_text() == "# global instructions\n"
+
+
+def test_agy_stage_session_dir_heals_boilerplate_config_dir(provider, tmp_path):
+    two_accounts(provider)
+    profile = tmp_path / "t3-profile"
+    cfg_dir = profile / "config"
+    cfg_dir.mkdir(parents=True)
+    (cfg_dir / "mcp_config.json").write_text(
+        json.dumps({"mcpServers": {"agent-tincan": {"command": "/bin/tincan"}}})
+    )
+
+    tag = hashlib.sha256(str(profile.resolve()).encode("utf-8")).hexdigest()[:12]
+    existing_stage = provider.backup_dir / "sessions" / f"1-one_example.com-{tag}"
+    stale_cfg = existing_stage / "config"
+    (stale_cfg / "projects").mkdir(parents=True)
+    (stale_cfg / ".migrated").write_text("")
+    (stale_cfg / "mcp_config.json").write_text("")
+    (stale_cfg / "config.json").write_text('{"plugins": {"swarm": {"enabled": true}}}')
+
+    stage, _, _ = provider.stage_session_dir(
+        "1",
+        ["acp", "--gemini-dir", str(profile), "--app-data-dir", "antigravity-acp"],
+    )
+    assert stage == existing_stage
+    assert (stage / "config").is_symlink()
+    assert (stage / "config").resolve() == cfg_dir.resolve()
+    assert not list(stage.glob("config.ccswap-backup-*"))
+
+
+def test_agy_stage_session_dir_backs_up_non_boilerplate_config_dir(provider, tmp_path):
+    two_accounts(provider)
+    profile = tmp_path / "t3-profile"
+    cfg_dir = profile / "config"
+    cfg_dir.mkdir(parents=True)
+    (cfg_dir / "mcp_config.json").write_text(
+        json.dumps({"mcpServers": {"agent-tincan": {"command": "/bin/tincan"}}})
+    )
+
+    tag = hashlib.sha256(str(profile.resolve()).encode("utf-8")).hexdigest()[:12]
+    existing_stage = provider.backup_dir / "sessions" / f"1-one_example.com-{tag}"
+    custom_cfg = existing_stage / "config"
+    custom_cfg.mkdir(parents=True)
+    custom_payload = json.dumps({"mcpServers": {"custom": {"command": "/bin/custom"}}})
+    (custom_cfg / "mcp_config.json").write_text(custom_payload)
+
+    stage, _, _ = provider.stage_session_dir(
+        "1",
+        ["acp", "--gemini-dir", str(profile), "--app-data-dir", "antigravity-acp"],
+    )
+    assert (stage / "config").is_symlink()
+    assert (stage / "config").resolve() == cfg_dir.resolve()
+    backups = list(stage.glob("config.ccswap-backup-*"))
+    assert len(backups) == 1
+    assert (backups[0] / "mcp_config.json").read_text() == custom_payload
+
+
+def test_agy_stage_session_dir_isolates_multiple_t3_profiles(provider, tmp_path):
+    two_accounts(provider)
+    profile_a = tmp_path / "profile-a"
+    profile_b = tmp_path / "profile-b"
+    for p, srv in ((profile_a, "srv-a"), (profile_b, "srv-b")):
+        (p / "config").mkdir(parents=True)
+        (p / "config" / "mcp_config.json").write_text(
+            json.dumps({"mcpServers": {srv: {"command": f"/bin/{srv}"}}})
+        )
+
+    stage_a, _, _ = provider.stage_session_dir("1", ["acp", "--gemini-dir", str(profile_a)])
+    stage_b, _, _ = provider.stage_session_dir("1", ["acp", "--gemini-dir", str(profile_b)])
+
+    assert stage_a != stage_b
+    assert (stage_a / "config").resolve() == (profile_a / "config").resolve()
+    assert (stage_b / "config").resolve() == (profile_b / "config").resolve()
+    assert "srv-a" in json.loads((stage_a / "config" / "mcp_config.json").read_text())["mcpServers"]
+    assert "srv-b" in json.loads((stage_b / "config" / "mcp_config.json").read_text())["mcpServers"]
+
+
+def test_agy_stage_session_dir_standalone_links_home_gemini_config(provider, tmp_path, monkeypatch):
+    two_accounts(provider)
+    fake_home = tmp_path / "home"
+    home_cfg = fake_home / ".gemini" / "config"
+    home_cfg.mkdir(parents=True)
+    (home_cfg / "mcp_config.json").write_text(
+        json.dumps({"mcpServers": {"agent-tincan": {"command": "/bin/tincan"}}})
+    )
+    monkeypatch.setattr(Path, "home", classmethod(lambda cls: fake_home))
+
+    # Pre-seed boilerplate .gemini/config to verify standalone self-heal too.
+    existing_stage = provider.backup_dir / "sessions" / "1-one_example.com"
+    stale = existing_stage / ".gemini" / "config"
+    (stale / "projects").mkdir(parents=True)
+    (stale / ".migrated").write_text("")
+    (stale / "mcp_config.json").write_text("")
+    (stale / "projects" / "default-cli-project.json").write_text(
+        json.dumps({"id": "default-cli-project", "name": "CLI Project", "projectResources": {}})
+    )
+
+    stage, rewritten, env_updates = provider.stage_session_dir("1", ["chat"])
+    assert stage == existing_stage
+    assert rewritten == ["chat"]
+    assert env_updates["HOME"] == str(stage)
+    assert env_updates["GEMINI_HOME"] == str(stage)
+    assert (stage / ".gemini" / "config").is_symlink()
+    assert (stage / ".gemini" / "config").resolve() == home_cfg.resolve()
+    assert (stage / "config").is_symlink()
+    assert (stage / "config").resolve() == home_cfg.resolve()
+
+    cli_token = stage / ".gemini" / "antigravity-cli" / "antigravity-oauth-token"
+    assert cli_token.is_file() and not cli_token.is_symlink()
+    if os.name != "nt":
+        assert (cli_token.stat().st_mode & 0o777) == 0o600
+
+
+def test_agy_stage_session_dir_concurrent_calls_safe(provider, tmp_path):
+    two_accounts(provider)
+    profile = tmp_path / "t3-profile"
+    cfg_dir = profile / "config"
+    cfg_dir.mkdir(parents=True)
+    (cfg_dir / "mcp_config.json").write_text(
+        json.dumps({"mcpServers": {"agent-tincan": {"command": "/bin/tincan"}}})
+    )
+    tag = hashlib.sha256(str(profile.resolve()).encode("utf-8")).hexdigest()[:12]
+    existing_stage = provider.backup_dir / "sessions" / f"1-one_example.com-{tag}"
+    stale_cfg = existing_stage / "config"
+    stale_cfg.mkdir(parents=True)
+    (stale_cfg / ".migrated").write_text("")
+    (stale_cfg / "mcp_config.json").write_text("")
+
+    def run_once():
+        return provider.stage_session_dir(
+            "1",
+            ["acp", "--gemini-dir", str(profile), "--app-data-dir", "antigravity-acp"],
+        )
+
+    with concurrent.futures.ThreadPoolExecutor(max_workers=4) as pool:
+        results = list(pool.map(lambda _: run_once(), range(4)))
+
+    for stage, _, _ in results:
+        assert stage == existing_stage
+        assert (stage / "config").is_symlink()
+        assert (stage / "config").resolve() == cfg_dir.resolve()
 
 
 def test_agy_cli_run_fail_closed_exits_3_and_passes_version_through(provider, monkeypatch, capsys):

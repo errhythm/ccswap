@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import base64
+import hashlib
 import json
 import math
 import os
@@ -1046,11 +1047,11 @@ class AgyAccountSwitcher:
         """Prepare an isolated per-account directory and env for ``ccswap agy run``.
 
         When ``tail`` carries ``--gemini-dir <profileDir>`` (as T3 Code passes to
-        ``agy acp``), stages a private per-account directory under
-        ``~/.claude-swap-backup/agy/sessions/<num>-<slug>`` with an isolated
-        ``0o600`` ``antigravity-oauth-token`` while symlinking shared T3 state
-        (``conversations``, ``brain``, ``builtin``, ``annotations``, ``worktrees``,
-        ``skills``, etc.) back to ``<profileDir>``.
+        ``agy acp``), stages a private per-account, per-profile directory under
+        ``~/.claude-swap-backup/agy/sessions/<num>-<slug>-<profileHash>`` with an
+        isolated ``0o600`` ``antigravity-oauth-token`` while symlinking shared T3
+        state (``config``, ``conversations``, ``brain``, ``builtin``,
+        ``annotations``, ``worktrees``, ``skills``, etc.) back to ``<profileDir>``.
         """
         data = self._roster()
         meta = (data.get("accounts") or {}).get(number)
@@ -1061,8 +1062,6 @@ class AgyAccountSwitcher:
         slug = "".join(c if c.isalnum() or c in "._-" else "_" for c in email)
         sessions_root = self.backup_dir / "sessions"
         _private_dir(sessions_root)
-        stage = sessions_root / f"{number}-{slug}"
-        _private_dir(stage)
 
         gemini_dir_idx: int | None = None
         gemini_dir_val: str | None = None
@@ -1090,49 +1089,155 @@ class AgyAccountSwitcher:
 
         if gemini_dir_val is not None:
             src_root = Path(gemini_dir_val)
-            src_app = src_root / app_data_dir
-            dst_app = stage / app_data_dir
-            _private_dir(dst_app)
-            src_app.mkdir(parents=True, exist_ok=True)
-            for shared_dir in ("conversations", "brain", "builtin", "annotations", "worktrees", "implicit", "mcp", "persistent_terminals"):
-                src_item = src_app / shared_dir
-                if shared_dir in ("conversations", "brain"):
-                    src_item.mkdir(parents=True, exist_ok=True)
-                if src_item.exists():
-                    _ensure_symlink(dst_app / shared_dir, src_item)
-            for shared_file in ("settings.json", "installation_id", "conversation_summaries.db", "conversation_summaries.db-shm", "conversation_summaries.db-wal"):
-                src_item = src_app / shared_file
-                if src_item.exists():
-                    _ensure_symlink(dst_app / shared_file, src_item)
-            src_cli_skills = src_root / "antigravity-cli" / "skills"
-            if src_cli_skills.exists():
-                _private_dir(stage / "antigravity-cli")
-                _ensure_symlink(stage / "antigravity-cli" / "skills", src_cli_skills)
-            # Isolated per-account file tokens (never symlinked).
-            self._write(dst_app / "antigravity-oauth-token", credential.document)
-            self._write(stage / "antigravity-cli" / "antigravity-oauth-token", credential.document)
-            if gemini_dir_idx is not None:
-                if rewritten[gemini_dir_idx].startswith("--gemini-dir="):
-                    rewritten[gemini_dir_idx] = f"--gemini-dir={stage}"
-                else:
-                    rewritten[gemini_dir_idx] = str(stage)
-            env_updates = {
-                "GEMINI_HOME": str(stage),
-                "AGY_CLI_FORCE_FILE_TOKEN_STORAGE": "1",
-                "AGY_ACP_FORCE_FILE_STORAGE": "1",
-            }
+            profile_tag = hashlib.sha256(str(src_root.resolve()).encode("utf-8")).hexdigest()[:12]
+            stage = sessions_root / f"{number}-{slug}-{profile_tag}"
         else:
-            self._write(stage / _RELATIVE_AUTH, credential.document)
-            self._write(stage / "antigravity-acp" / "antigravity-oauth-token", credential.document)
-            env_updates = {
-                "HOME": str(stage),
-                "USERPROFILE": str(stage),
-                "SSH_TTY": "/dev/ccswap-run",
-                "GEMINI_HOME": str(stage),
-                "AGY_CLI_FORCE_FILE_TOKEN_STORAGE": "1",
-                "AGY_ACP_FORCE_FILE_STORAGE": "1",
-            }
+            src_root = None
+            stage = sessions_root / f"{number}-{slug}"
+
+        stage_lock = sessions_root / f".stage-{stage.name}.lock"
+        with FileLock(stage_lock, timeout=5.0):
+            _private_dir(stage)
+            if src_root is not None:
+                src_app = src_root / app_data_dir
+                dst_app = stage / app_data_dir
+                _private_dir(dst_app)
+                src_app.mkdir(parents=True, exist_ok=True)
+                for shared_dir in ("conversations", "brain", "builtin", "annotations", "worktrees", "implicit", "mcp", "persistent_terminals"):
+                    src_item = src_app / shared_dir
+                    if shared_dir in ("conversations", "brain"):
+                        src_item.mkdir(parents=True, exist_ok=True)
+                    if src_item.exists():
+                        _ensure_symlink(dst_app / shared_dir, src_item)
+                for shared_file in ("settings.json", "installation_id", "conversation_summaries.db", "conversation_summaries.db-shm", "conversation_summaries.db-wal"):
+                    src_item = src_app / shared_file
+                    if src_item.exists():
+                        _ensure_symlink(dst_app / shared_file, src_item)
+                src_config = src_root / "config"
+                src_config.mkdir(parents=True, exist_ok=True)
+                _ensure_config_symlink(stage / "config", src_config)
+                src_cli_skills = src_root / "antigravity-cli" / "skills"
+                if src_cli_skills.exists():
+                    _private_dir(stage / "antigravity-cli")
+                    _ensure_symlink(stage / "antigravity-cli" / "skills", src_cli_skills)
+                # Isolated per-account file tokens (never symlinked).
+                self._write(dst_app / "antigravity-oauth-token", credential.document)
+                self._write(stage / "antigravity-cli" / "antigravity-oauth-token", credential.document)
+                if gemini_dir_idx is not None:
+                    if rewritten[gemini_dir_idx].startswith("--gemini-dir="):
+                        rewritten[gemini_dir_idx] = f"--gemini-dir={stage}"
+                    else:
+                        rewritten[gemini_dir_idx] = str(stage)
+                env_updates = {
+                    "GEMINI_HOME": str(stage),
+                    "AGY_CLI_FORCE_FILE_TOKEN_STORAGE": "1",
+                    "AGY_ACP_FORCE_FILE_STORAGE": "1",
+                }
+            else:
+                real_gemini_cfg = Path.home() / ".gemini" / "config"
+                if real_gemini_cfg.is_dir():
+                    _private_dir(stage / ".gemini")
+                    _ensure_config_symlink(stage / ".gemini" / "config", real_gemini_cfg)
+                    _ensure_config_symlink(stage / "config", real_gemini_cfg)
+                self._write(stage / _RELATIVE_AUTH, credential.document)
+                self._write(stage / "antigravity-acp" / "antigravity-oauth-token", credential.document)
+                env_updates = {
+                    "HOME": str(stage),
+                    "USERPROFILE": str(stage),
+                    "SSH_TTY": "/dev/ccswap-run",
+                    "GEMINI_HOME": str(stage),
+                    "AGY_CLI_FORCE_FILE_TOKEN_STORAGE": "1",
+                    "AGY_ACP_FORCE_FILE_STORAGE": "1",
+                }
         return stage, rewritten, env_updates
+
+
+def _is_boilerplate_agy_config(path: Path, src_config: Path) -> bool:
+    """Return True when ``path`` only holds auto-generated empty Antigravity config files."""
+    if path.is_symlink() or not path.is_dir():
+        return False
+    allowed = {".migrated", "config.json", "mcp_config.json", "projects"}
+    try:
+        entries = list(path.iterdir())
+    except OSError:
+        return False
+    for entry in entries:
+        if entry.is_symlink() or entry.name not in allowed:
+            return False
+        try:
+            if entry.name == ".migrated":
+                if not entry.is_file() or entry.stat().st_size != 0:
+                    return False
+            elif entry.name == "mcp_config.json":
+                if not entry.is_file():
+                    return False
+                raw = entry.read_text(encoding="utf-8").strip()
+                if raw:
+                    parsed = json.loads(raw)
+                    if not isinstance(parsed, dict):
+                        return False
+                    if parsed and parsed != {"mcpServers": {}}:
+                        return False
+            elif entry.name == "config.json":
+                if not entry.is_file():
+                    return False
+                raw_bytes = entry.read_bytes()
+                src_cfg_file = src_config / "config.json"
+                if raw_bytes.strip():
+                    if src_cfg_file.is_file() and src_cfg_file.read_bytes() == raw_bytes:
+                        continue
+                    parsed = json.loads(raw_bytes.decode("utf-8"))
+                    if parsed not in ({}, {"plugins": {"swarm": {"enabled": True}}}):
+                        return False
+            elif entry.name == "projects":
+                if not entry.is_dir():
+                    return False
+                for proj in entry.iterdir():
+                    if proj.is_symlink() or not proj.is_file() or proj.name != "default-cli-project.json":
+                        return False
+                    proj_doc = json.loads(proj.read_text(encoding="utf-8"))
+                    if proj_doc != {
+                        "id": "default-cli-project",
+                        "name": "CLI Project",
+                        "projectResources": {},
+                    }:
+                        return False
+        except (OSError, ValueError):
+            return False
+    return True
+
+
+def _ensure_config_symlink(link_path: Path, target: Path) -> None:
+    """Symlink ``link_path -> target``, safely healing boilerplate or backing up custom dirs."""
+    try:
+        target_resolved = target.resolve()
+    except OSError:
+        target_resolved = target
+    if link_path.is_symlink():
+        try:
+            if link_path.resolve() == target_resolved:
+                return
+        except OSError:
+            pass
+        link_path.unlink()
+    elif link_path.exists():
+        try:
+            if link_path.resolve() == target_resolved:
+                return
+        except OSError:
+            pass
+        if _is_boilerplate_agy_config(link_path, target):
+            shutil.rmtree(link_path)
+        else:
+            stamp = int(time.time())
+            backup = link_path.with_name(f"{link_path.name}.ccswap-backup-{stamp}")
+            suffix = 1
+            while backup.exists() or backup.is_symlink():
+                backup = link_path.with_name(f"{link_path.name}.ccswap-backup-{stamp}-{suffix}")
+                suffix += 1
+            link_path.rename(backup)
+    link_path.parent.mkdir(parents=True, exist_ok=True)
+    os.symlink(str(target), str(link_path))
 
 
 def _ensure_symlink(link_path: Path, target: Path) -> None:
