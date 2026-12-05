@@ -330,6 +330,8 @@
     const fail = failureRow(prov);
     if (fail) card.append(fail); // append(null) would print "null"
     if (active && active.note) card.append(h("div", { class: "note", text: active.note }));
+    const activeUse = active && useLine(active);
+    if (activeUse) card.append(activeUse);
     const chip = bind && runsOutChip(bind.w);
     if (chip) card.append(h("div", { class: "actions" }, chip));
     if (active) {

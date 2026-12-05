@@ -13,6 +13,7 @@ import threading
 import sys
 import time
 from datetime import datetime, timezone
+from collections.abc import Sequence
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from stat import S_ISDIR
@@ -2394,11 +2395,8 @@ class ClaudeAccountSwitcher:
         return self._stored_subscription_plans(accounts_info)
 
     def _use_plans(self, accounts_info: list, entries: dict, seq_data: dict) -> dict[str, dict]:
-        """``use_plan.use_plans`` for one collect pass. Judged on the reading
-        and the settings auto-switching decides on, so a stale or failed
-        reading, or one auto would leave, never reads as "use now"."""
-        auto = load_settings(self.backup_dir)
-        return use_plan.use_plans(
+        """``use_plan.use_plans`` for one collect pass."""
+        return self._rank_use_plans(
             {
                 str(info[0]): use_plan.UsePlanInput(
                     usage=entries[str(info[0])].decision_value(),
@@ -2408,9 +2406,31 @@ class ClaudeAccountSwitcher:
                 )
                 for info in accounts_info
             },
+            next((str(info[0]) for info in accounts_info if info[4]), None),
+        )
+
+    def snapshot_use_plans(self, accounts: Sequence[AccountSnapshot]) -> dict[str, dict]:
+        """``use_plan.use_plans`` for snapshot accounts, for a caller that
+        swapped in another reading after the snapshot was taken."""
+        return self._rank_use_plans(
+            {
+                a.number: use_plan.UsePlanInput(
+                    a.usage.decision_value(), a.usage.fetched_at, a.disabled, a.standby)
+                for a in accounts
+            },
+            next((a.number for a in accounts if a.is_active), None),
+        )
+
+    def _rank_use_plans(self, inputs: dict, active: str | None) -> dict[str, dict]:
+        """Judged on the reading and the settings auto-switching decides on,
+        so a stale or failed reading, or one auto would leave, never reads as
+        "use now"."""
+        auto = load_settings(self.backup_dir)
+        return use_plan.use_plans(
+            inputs,
             self._usage_store.clock(),
             gates=gate_thresholds(auto),
-            active=next((str(info[0]) for info in accounts_info if info[4]), None),
+            active=active,
             models=effective_model_names(auto),
             caps=weekly_cap_map(auto.weekly_caps),
             windows=parse_window_selection(auto.windows),

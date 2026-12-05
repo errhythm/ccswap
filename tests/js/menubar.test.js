@@ -490,6 +490,13 @@ test("use plan: a line per account, worded like ccswap list, nothing without one
   assert.doesNotMatch($("#view").textContent, /Use now|Later|null|undefined/);
 });
 
+test("the overview card shows the active account's use plan", () => {
+  const p = payload();
+  p.providers[0].accounts[0].usePlan = { state: "use-now", until: null, unusedPct: null, why: "7d resets soonest" };
+  boot(p);
+  assert.match($$(".pcard")[0].textContent, /Use now · 7d resets soonest/);
+});
+
 test("the binding window is marked", () => {
   const p = payload();
   p.providers[0].accounts[0].usage = Object.assign({}, p.providers[0].accounts[0].usage, { binding: "7d" });
