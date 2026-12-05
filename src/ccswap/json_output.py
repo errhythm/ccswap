@@ -565,6 +565,7 @@ def account_row(
     standby: bool = False,
     login_expires_at: str | None = None,
     subscription_plan: dict | None = None,
+    use_plan: dict | None = None,
 ) -> dict:
     """A full account row for ``--list``. ``backoff_until`` is the live
     backoff only; a lapsed one is the caller's to withhold."""
@@ -599,6 +600,15 @@ def account_row(
     # (see ``subscription``); a slot never fetched emits no key at all.
     if subscription_plan:
         row["plan"] = subscription_plan_fields(subscription_plan)
+    # Additive field: the account's label in the use plan (``use_plan``).
+    if use_plan:
+        until = use_plan["until"]
+        unused = use_plan["unused_pct"]
+        row["usePlan"] = {
+            "state": use_plan["state"],
+            "until": None if until is None else _timestamp(until),
+            "unusedPct": None if unused is None else round(unused, 1),
+        }
     row.update(usage_extra)
     row.update(usage_schedule_fields(next_poll_at, last_429_at, backoff_until))
     return row

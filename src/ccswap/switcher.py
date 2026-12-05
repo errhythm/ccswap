@@ -12,6 +12,7 @@ import shutil
 import threading
 import sys
 import time
+from datetime import datetime, timezone
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from stat import S_ISDIR
@@ -27,7 +28,7 @@ from ccswap.exceptions import (
     SwitchError,
     ValidationError,
 )
-from ccswap import oauth, pace, subscription
+from ccswap import oauth, pace, subscription, use_plan
 from ccswap.claude_locks import claude_config_lock, claude_credentials_lock
 from ccswap.json_output import (
     SCHEMA_VERSION,
@@ -406,8 +407,32 @@ def _plan_marker(record: dict | None, now: float) -> str:
     return marker
 
 
+def _use_row(plan: dict) -> tuple[str, str]:
+    """(label, body) for the ``use`` row of a use plan (``use_plan.use_plans``)."""
+    until = plan["until"]
+    clock = (
+        oauth.format_reset(datetime.fromtimestamp(until, timezone.utc).isoformat())[1]
+        if until is not None else "?"
+    )
+    state = plan["state"]
+    if state == "use-now":
+        body = "now   7d resets soonest"
+    elif state == "waiting":
+        body = f"after {clock}   5h full"
+    elif state == "blocked":
+        body = f"blocked until {clock}   7d full"
+    elif state == "unused":
+        body = f"~{plan['unused_pct']:.0f}% of 7d unused at reset {clock}"
+    else:
+        body = "later"
+    return ("use", body)
+
+
 def _usage_entry_lines(
-    entry: UsageEntry, login_expires_at: float | None = None, mode: QuotaDisplay = QuotaDisplay()
+    entry: UsageEntry,
+    login_expires_at: float | None = None,
+    mode: QuotaDisplay = QuotaDisplay(),
+    plan: dict | None = None,
 ) -> list[str]:
     """Styled usage lines (sans indent) for one account's entry.
 
@@ -427,7 +452,8 @@ def _usage_entry_lines(
     last fetch error, so a failing endpoint is visible instead of a silent
     blank. A "login" row (``_login_row``) ends the block while the slot's
     stored login is due for renewal, whichever branch, so it shows under a
-    sentinel or a missing measurement too.
+    sentinel or a missing measurement too. A ``use`` row (``_use_row``) from
+    the caller's use plan ``plan`` precedes it.
     """
     login_row = _login_row(login_expires_at, entry.sentinel == USAGE_RELOGIN_REQUIRED)
     login_line = muted(_pad_row(*login_row, len(login_row[0]) + 1)) if login_row else None
@@ -445,7 +471,7 @@ def _usage_entry_lines(
         )
         return out
     if entry.last_good is not None:
-        extra = (login_row,) if login_row is not None else ()
+        extra = tuple(r for r in (plan and _use_row(plan), login_row) if r)
         lines = _format_usage_lines(entry.last_good, entry.fetched_at, extra_rows=extra, mode=mode)
         usage_count = len(lines) - len(extra)
         out = []
@@ -7179,6 +7205,7 @@ class ClaudeAccountSwitcher:
         accounts_info: list[tuple[int, str, str, str, bool, str, str]],
         entries: dict[str, UsageEntry],
         plans: dict[str, dict] | None = None,
+        use_plans: dict[str, dict] | None = None,
     ) -> dict:
         """Build the ``--list --json`` payload from gathered account + usage data."""
         active_num: int | None = None
@@ -7211,6 +7238,7 @@ class ClaudeAccountSwitcher:
                     standby=self._standby_from_data(seq_data, str(num)),
                     login_expires_at=oauth.login_expires_at_iso(creds),
                     subscription_plan=(plans or {}).get(str(num)),
+                    use_plan=(use_plans or {}).get(str(num)),
                 )
             )
         payload = {
@@ -7276,10 +7304,25 @@ class ClaudeAccountSwitcher:
                 oauth.relevant_windows(entries[str(info[0])].last_good), sort, now
             ))
 
-        if json_output:
-            return self._build_list_payload(accounts_info, entries, plans)
-
         seq_data = self._get_sequence_data() or {}
+        # Judged on the reading auto-switching decides on, so a stale or failed
+        # one never reads as "use now".
+        use_plans = use_plan.use_plans(
+            {
+                str(info[0]): use_plan.UsePlanInput(
+                    usage=entries[str(info[0])].decision_value(),
+                    fetched_at=entries[str(info[0])].fetched_at,
+                    disabled=self._disabled_from_data(seq_data, str(info[0])),
+                    standby=self._standby_from_data(seq_data, str(info[0])),
+                )
+                for info in accounts_info
+            },
+            self._usage_store.clock(),
+        )
+
+        if json_output:
+            return self._build_list_payload(accounts_info, entries, plans, use_plans)
+
         ui = load_ui_settings(self.backup_dir)
         emails = [info[1] for info in accounts_info]
         print(bolded("Accounts:"))
@@ -7296,7 +7339,9 @@ class ClaudeAccountSwitcher:
             markers += _plan_marker(plans.get(str(num)), self._usage_store.clock())
             print(f"  {num}: {label}{tag}{markers}")
             login_expires_at = oauth.login_expires_at_epoch(creds)
-            for line in _usage_entry_lines(entries[str(num)], login_expires_at, ui.effective_quota_display):
+            for line in _usage_entry_lines(
+                entries[str(num)], login_expires_at, ui.effective_quota_display, use_plans.get(str(num))
+            ):
                 print(f"     {line}")
 
             if show_token_status:

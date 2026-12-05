@@ -1808,7 +1808,8 @@ class TestListAccountsUsage:
         assert "test@example.com (active)" in output
         assert "account2@example.com" in output
         assert "├ 5h:" in output
-        assert "└ 7d:" in output
+        assert "├ 7d:" in output
+        assert "└ use:" in output
         assert five_hour in output
         assert "50%" in output
         assert payload["accounts"][0]["usage"]["fiveHour"]["pct"] == 10.0
@@ -1906,8 +1907,8 @@ class TestListAccountsUsage:
             switcher.list_accounts()
 
         output = capsys.readouterr().out
-        assert "5h:   0%" in output
-        assert "7d: 100%" in output
+        assert "5h:    0%" in output  # label column is as wide as "use:"
+        assert "7d:  100%" in output
         assert "usage unavailable" not in output
 
     def test_list_no_credentials(
