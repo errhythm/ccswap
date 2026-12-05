@@ -1875,6 +1875,40 @@ def test_agy_auto_pick_respects_threshold_standby_and_leases(provider):
     assert provider.auto_pick_account(threshold=90.0, reserve_5h=0.0, reserve_7d=0.0) is None
 
 
+def test_agy_auto_pick_does_not_rank_an_old_reading(provider):
+    two_accounts(provider)
+    old = time.time() - 3600
+    # Account 1's reading is an hour old and looks nearly unused; account 2 is
+    # fresh at 50% used. The old low value must not win the pick.
+    provider._write(
+        provider.backup_dir / "usage-1.json",
+        {"lastGood": _parsed_usage(0.95), "fetchedAt": old, "attemptedAt": old,
+         "error": None, "recovery": None},
+    )
+    provider._write(
+        provider.backup_dir / "usage-2.json",
+        {"lastGood": _parsed_usage(0.50), "fetchedAt": time.time(), "attemptedAt": time.time(),
+         "error": None, "recovery": None},
+    )
+    picked = provider.auto_pick_account(threshold=90.0, reserve_5h=0.0, reserve_7d=0.0, record_lease=False)
+    assert picked is not None
+    assert picked[0] == "2"
+
+
+def test_agy_auto_pick_old_exhausted_reading_still_rejects(provider):
+    two_accounts(provider)
+    old = time.time() - 3600
+    # An old reading over the threshold with unexpired windows still drops the
+    # account: quota only grows until the reset.
+    for number in ("1", "2"):
+        provider._write(
+            provider.backup_dir / f"usage-{number}.json",
+            {"lastGood": _parsed_usage(0.05), "fetchedAt": old, "attemptedAt": old,
+             "error": None, "recovery": None},
+        )
+    assert provider.auto_pick_account(threshold=90.0, reserve_5h=0.0, reserve_7d=0.0, record_lease=False) is None
+
+
 def test_agy_stage_session_dir_isolates_token_and_symlinks_t3_state(provider, tmp_path):
     two_accounts(provider)
     profile = tmp_path / "t3-profile"

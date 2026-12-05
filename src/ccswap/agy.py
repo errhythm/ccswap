@@ -962,7 +962,7 @@ class AgyAccountSwitcher:
         Uses a short file-locked launch lease so simultaneous ``ccswap agy run``
         calls spread cleanly across accounts without blocking on 45s usage polls.
         """
-        from ccswap.agy_autoswitch import gemini_windows
+        from ccswap.agy_autoswitch import MAX_USAGE_AGE_S, gemini_windows
 
         sessions_root = self.backup_dir / "sessions"
         _private_dir(sessions_root)
@@ -1002,6 +1002,16 @@ class AgyAccountSwitcher:
                 is_standby = bool(meta.get("standby"))
                 count = lease_counts.get(num, 0)
                 windows = gemini_windows(cached.get("lastGood"), now)
+                # Same age limit as AgyAutoSwitchEngine. An old reading still
+                # rejects through its unexpired windows, since quota only grows
+                # until the reset, but never ranks: a low old value says nothing
+                # about the room the account has now.
+                fetched = cached.get("fetchedAt")
+                fresh = (
+                    isinstance(fetched, (int, float))
+                    and not isinstance(fetched, bool)
+                    and now - float(fetched) <= MAX_USAGE_AGE_S
+                )
                 over = False
                 for label, pct, _ in windows:
                     reserve = reserve_5h if label == "5h" else reserve_7d
@@ -1010,7 +1020,7 @@ class AgyAccountSwitcher:
                         break
                 if over:
                     continue
-                used = max((pct for _, pct, _ in windows), default=None)
+                used = max((pct for _, pct, _ in windows), default=None) if fresh else None
                 if not is_standby:
                     regular_found = True
                 ranked.append((
