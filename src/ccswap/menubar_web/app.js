@@ -128,7 +128,9 @@
         out.push(norm(Object.assign({}, s, { label: s.window ? s.name : `${s.name} weekly` }), true, s.window === "5h" ? "5h" : "wk"));
       }
     }
-    for (const x of out) x.binding = !!acct.binding && acct.binding === (x.model ? x.label : x.kind === "5h" ? "5h" : "7d");
+    // The row carries binding inside its usage object (lastGoodUsage when the reading is stale).
+    const binding = (acct.usage || acct.lastGoodUsage || {}).binding;
+    for (const x of out) x.binding = !!binding && binding === (x.model ? x.label : x.kind === "5h" ? "5h" : "7d");
     return out;
   }
   // Highest pct of a kind; account-wide windows win unless there are none (Antigravity is all scoped).
@@ -406,7 +408,8 @@
         const w = hero.w;
         const card = h("section", { class: "card hero big " + level(w.pct) });
         card.append(h("div", { class: "head" },
-          h("div", { class: "meta" }, h("div", { class: "name", text: hero.model ? hero.label : hero.kind === "5h" ? "Session" : "Weekly" }),
+          h("div", { class: "meta" }, h("div", { class: "name" }, hero.model ? hero.label : hero.kind === "5h" ? "Session" : "Weekly",
+            hero.binding ? h("small", { text: " binding" }) : null),
             h("div", { class: "sub", text: hero.kind === "5h" ? "5-hour window" : "weekly window" })),
           h("div", { class: "pct" }, `${round(displayPct(w.pct))}`, h("small", { text: "%" + quotaSuffix() }))));
         card.append(h("div", { style: "margin:10px 0 6px" }, bar(w.pct, w.expectedPct)));

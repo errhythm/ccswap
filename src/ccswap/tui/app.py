@@ -369,9 +369,10 @@ class CswapApp(App):
             # older worker may have completed a genuinely newer provider fetch.
             # SnapshotSource has already rejected per-account regressions, so
             # merge its canonical usage rows without restoring stale metadata.
+            # The use plan was computed on those rows, so it travels with them.
             incoming = {acc.number: acc for acc in snap.accounts}
             accounts = tuple(
-                replace(acc, usage=other.usage)
+                replace(acc, usage=other.usage, use_plan=other.use_plan)
                 if (
                     (other := incoming.get(acc.number)) is not None
                     and account_identity(acc) == account_identity(other)

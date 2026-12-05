@@ -492,8 +492,16 @@ test("use plan: a line per account, worded like ccswap list, nothing without one
 
 test("the binding window is marked", () => {
   const p = payload();
-  p.providers[0].accounts[0].binding = "7d";
+  p.providers[0].accounts[0].usage = Object.assign({}, p.providers[0].accounts[0].usage, { binding: "7d" });
   boot(p);
   open("Claude Code");
   assert.equal($$(".win small").filter((s) => s.textContent === "binding").length, 1);
+});
+
+test("the active account's main window is marked when it binds", () => {
+  const p = payload();
+  p.providers[0].accounts[0].usage = Object.assign({}, p.providers[0].accounts[0].usage, { binding: "5h" });
+  boot(p);
+  open("Claude Code");
+  assert.equal($$(".hero .name small").filter((s) => s.textContent.trim() === "binding").length, 1);
 });

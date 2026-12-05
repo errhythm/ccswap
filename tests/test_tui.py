@@ -1573,7 +1573,8 @@ class TestDashboard:
                 claude_current,
                 accounts=(
                     dataclasses.replace(
-                        claude_current.accounts[0], usage=make_usage_at(300.0, pct=33.0)
+                        claude_current.accounts[0], usage=make_usage_at(300.0, pct=33.0),
+                        use_plan={"state": "use-now", "until": None, "unused_pct": None, "why": None},
                     ),
                 ),
             )
@@ -1591,6 +1592,8 @@ class TestDashboard:
                 300.0,
                 200.0,
             )
+            # The use plan was computed on the merged usage, so it comes along.
+            assert claude_row.use_plan["state"] == "use-now"
             assert (
                 claude_row.org_uuid,
                 claude_row.org_name,

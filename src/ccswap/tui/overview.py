@@ -508,7 +508,7 @@ def _money_lines(last_good: dict | None, now: float, palette: Palette, *, compac
             else:
                 why = ""
             lines.append(Text(f"  $$ off{why}", style=palette.muted))
-        for early in oauth.recent_early_resets(last_good):
+        for early in oauth.recent_early_resets(last_good, now):
             try:
                 due = oauth.format_reset(early["due"])[1]
             except (KeyError, ValueError, TypeError):
