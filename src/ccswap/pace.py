@@ -133,6 +133,16 @@ def projected_exhaustion_ts(pace: PaceResult, *, fetched_at: float) -> float | N
     return fetched_at + remaining_pct / rate_pct_per_s
 
 
+def projected_total_pct(pace: PaceResult) -> float | None:
+    """Usage at reset if the current burn rate holds (0 for no usage yet), or
+    None when there's no measurable rate to extrapolate from."""
+    if pace.actual_pct <= 0:
+        return 0.0
+    if pace.elapsed_s <= 0:
+        return None
+    return pace.actual_pct + pace.actual_pct / pace.elapsed_s * (pace.period_s - pace.elapsed_s)
+
+
 def will_last_to_reset(pace: PaceResult) -> bool | None:
     """Whether, at the current burn rate, usage stays under 100% through reset.
 
@@ -150,12 +160,5 @@ def will_last_to_reset(pace: PaceResult) -> bool | None:
     over expected. Deliberate — scripts get the sensitive signal, the UI gets
     the noise-gated one.
     """
-    if pace.actual_pct <= 0:
-        return True  # no usage yet — nothing to run out of before reset
-    if pace.elapsed_s <= 0:
-        return None
-    rate_pct_per_s = pace.actual_pct / pace.elapsed_s
-    if rate_pct_per_s <= 0:
-        return None
-    projected_total_pct = pace.actual_pct + rate_pct_per_s * (pace.period_s - pace.elapsed_s)
-    return projected_total_pct <= 100.0
+    total = projected_total_pct(pace)
+    return None if total is None else total <= 100.0
