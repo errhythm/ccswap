@@ -165,3 +165,15 @@ def test_classic_threshold_uses_the_quota_display_chosen_in_settings():
     assert [row.args for row in labels.children if row.state] == [("left",)]
     threshold = next(row for row in rows if row.label == "Switch at 5% left")
     assert [(row.label, row.args) for row in threshold.children if row.state] == [("5% left", (95,))]
+
+
+def test_account_label_carries_use_plan():
+    state = _state(_acc(1, "a@x.com", True), _acc(2, "b@x.com"))
+    state.snapshot = SimpleNamespace(accounts=[
+        SimpleNamespace(number=1, use_plan={"state": "use-now", "until": None}),
+        SimpleNamespace(number=2, use_plan={"state": "later"}),
+    ])
+    fake = Fake()
+    fake.states["claude"] = state
+    labels = [r.label for r in _walk(mc.menu_spec(fake)) if r.action == "switch_to" and r.args[0] == "claude"]
+    assert labels[0].endswith("5h 10% · use now") and labels[1].endswith("5h 10%")

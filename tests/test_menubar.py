@@ -382,6 +382,31 @@ def test_format_account_label():
     assert label == "2  loc@papaya.asia  5h 42% · 7d 18% · $ 30%"
 
 
+def test_use_plan_text():
+    at = 1796803200.0  # 2026-12-09 08:00 UTC
+    assert menubar.use_plan_text({"state": "use-now"}) == "use now"
+    assert menubar.use_plan_text({"state": "waiting", "until": at}).startswith("after ")
+    assert menubar.use_plan_text({"state": "blocked", "until": None}) == "blocked until ?"
+    assert menubar.use_plan_text({"state": "unused", "until": at}) is None
+    assert menubar.use_plan_text(None) is None and menubar.use_plan_text({"until": at}) is None
+    label = menubar.format_account_label(2, "loc@papaya.asia", _USAGE, use_plan={"state": "use-now"})
+    assert label == "2  loc@papaya.asia  5h 42% · 7d 18% · $ 30% · use now"
+
+
+def test_usage_summary_spend_off_and_binding():
+    far = "2099-01-01T00:00:00+00:00"  # current_binding reads the real clock
+    base = {"five_hour": {"pct": 50, "resets_at": far}, "seven_day": {"pct": 20, "resets_at": far}}
+    assert menubar.usage_summary(
+        {**base, "spend_off": {"reason": "out_of_credits"}}, _NOW).endswith("$ off (out of credits)")
+    assert menubar.usage_summary(
+        {**base, "spend_off": {"user_disabled": True}}, _NOW).endswith("$ off (turned off)")
+    assert menubar.usage_summary({**base, "spend_off": {}}, _NOW).endswith("$ off")
+    capped = {**base, "spend": {"pct": 100.0, "used": 5, "limit": 5, "limit_reached": True}}
+    assert menubar.usage_summary(capped, _NOW).endswith("$ 100% (!)")
+    marked = menubar.usage_summary({**base, "binding": "7d"})
+    assert "7d 20% (binding)" in marked and "5h 50% (binding)" not in marked
+
+
 def test_format_account_label_with_alias():
     label = menubar.format_account_label(2, "loc@papaya.asia", _USAGE, alias="dev")
     assert label == "2  dev  (loc@papaya.asia)  5h 42% · 7d 18% · $ 30%"

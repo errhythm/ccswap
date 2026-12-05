@@ -128,6 +128,7 @@
         out.push(norm(Object.assign({}, s, { label: s.window ? s.name : `${s.name} weekly` }), true, s.window === "5h" ? "5h" : "wk"));
       }
     }
+    for (const x of out) x.binding = !!acct.binding && acct.binding === (x.model ? x.label : x.kind === "5h" ? "5h" : "7d");
     return out;
   }
   // Highest pct of a kind; account-wide windows win unless there are none (Antigravity is all scoped).
@@ -270,12 +271,29 @@
     const line = (name, x) => [h("span", { text: name }), x ? bar(x.w.pct) : h("div", { class: "bar" })];
     return h("div", { class: "mini2" }, ...line("5h", a), ...line("wk", b));
   }
+  // The account's use-plan line, worded as `ccswap list`'s "use" row; null when it has none.
+  function useLine(acct) {
+    const u = acct.usePlan;
+    if (!u) return null;
+    const at = u.until ? clock(u.until) : "?";
+    const text = u.state === "use-now" ? `Use now · ${u.why || "7d resets soonest"}`
+      : u.state === "waiting" ? `After ${at} · ${u.why || "5h full"}`
+      : u.state === "blocked" ? `Blocked until ${at} · ${u.why || "7d"} full`
+      : u.state === "unused" && typeof u.unusedPct === "number" ? `~${round(u.unusedPct)}% of 7d unused at reset ${at}`
+      : u.state === "later" ? "Later" : null;
+    return text && h("div", { class: "muted", text });
+  }
+
   function otherRow(prov, acct) {
     const caps = prov.capabilities;
     const manage = tab === prov.id;
     const email = h("span", { class: "em", title: label(acct), text: label(acct) + (acct.disabled ? " (disabled)" : "") });
-    if (!manage) return h("div", { class: "acct" }, email, miniBars(acct), switchButton(prov, acct));
-    return h("div", { class: "acctwrap" }, h("div", { class: "acct" }, email), h("div", { class: "actions" }, miniBars(acct), h("span", { class: "spacer" }), switchButton(prov, acct),
+    const use = useLine(acct);
+    if (!manage) {
+      const row = h("div", { class: "acct" }, email, miniBars(acct), switchButton(prov, acct));
+      return use ? h("div", { class: "acctwrap" }, row, use) : row;
+    }
+    return h("div", { class: "acctwrap" }, h("div", { class: "acct" }, email), use, h("div", { class: "actions" }, miniBars(acct), h("span", { class: "spacer" }), switchButton(prov, acct),
       caps.disable ? actBtn(acct.disabled ? "Enable" : "Disable", { action: "toggleDisabled", provider: prov.id, number: acct.number, disabled: !acct.disabled }) : null,
       actBtn("Remove", { action: "remove", provider: prov.id, number: acct.number })));
   }
@@ -327,7 +345,8 @@
     const known = typeof w.pct === "number";  // null: no reading, not 0% used
     const wrap = h("div", { class: "win " + (known ? level(w.pct) : "unknown") + (x.model ? " model" : "") },
       h("div", { class: "l" },
-        h("span", { class: "n" }, name, x.model ? h("small", { text: "per-model" }) : (x.kind === "wk" ? h("small", { text: "all models" }) : null)),
+        h("span", { class: "n" }, name, x.model ? h("small", { text: "per-model" }) : (x.kind === "wk" ? h("small", { text: "all models" }) : null),
+          x.binding ? h("small", { text: "binding" }) : null),
         h("span", { style: "color:var(--level);font-weight:600", text: known ? quotaLabel(w.pct) : "?" })),
       bar(w.pct, w.expectedPct),
       w.resetsAt ? h("div", { class: "muted", text: resetLine(w.resetsAt) }) : null);
@@ -380,6 +399,8 @@
         h("span", { class: "chip active", text: "Active" }), h("span", { class: "muted", text: age })));
       if (active.note) wrap.append(h("div", { class: "note", text: active.note }));
       if (active.loginNote) wrap.append(h("div", { class: "muted", text: active.loginNote }));
+      const use = useLine(active);
+      if (use) wrap.append(use);
       const hero = pick(ws, "5h") || pick(ws, "wk");
       if (hero) {
         const w = hero.w;

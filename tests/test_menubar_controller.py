@@ -470,6 +470,19 @@ def test_payload_keys_and_provider_entries(env):
     assert p["providers"][1]["addToken"] is False
 
 
+def test_payload_carries_use_plan(env):
+    sw = env.sw["claude"]
+    plans = [{"state": "waiting", "until": 1796803200.0, "unused_pct": None, "why": "5h at 95%"}, {"state": "later"}]
+    sw.snapshot = replace(sw.snapshot, accounts=tuple(
+        replace(a, use_plan=p) for a, p in zip(sw.snapshot.accounts, plans)))
+    providers = refreshed(env).payload()["providers"]
+    rows = providers[0]["accounts"]
+    assert rows[0]["usePlan"] == {"state": "waiting", "until": "2026-12-09T08:00:00Z", "unusedPct": None,
+                                  "why": "5h at 95%"}
+    assert rows[1]["usePlan"]["until"] is None
+    assert providers[1]["accounts"][0]["usePlan"] is None
+
+
 def test_claude_integrations_load_in_payload(env):
     ctl = env.ctl
     ctl._start_claude_work()

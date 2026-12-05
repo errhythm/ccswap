@@ -27,8 +27,8 @@ Payload (``build_payload``), pushed to the popover page as JSON::
 
 ``section.accounts[]`` rows: number, email, alias, active, disabled,
 **json_output.usage_row_fields(...) (so ``windows`` and ``windowsSource``),
-plus ``note`` (menubar.menu_note of the sentinel), ``plan`` (short plan name or null) and ``loginNote``
-(oauth.format_login_expiry). Built from the controller's snapshots, never
+plus ``note`` (menubar.menu_note of the sentinel), ``plan`` (short plan name or null), ``loginNote``
+(oauth.format_login_expiry) and ``usePlan`` (``list --json``'s, plus ``why``; null without one). Built from the controller's snapshots, never
 from ``list_payload()`` (which fetches).
 """
 
@@ -42,6 +42,7 @@ import sys
 import threading
 import time
 from dataclasses import dataclass, replace
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import Callable
 
@@ -989,6 +990,20 @@ def _plan(acc, provider_label: str) -> str | None:
     return None
 
 
+def _use_plan_row(plan) -> dict | None:
+    """``list --json``'s ``usePlan`` (plus ``why``), or None for no or malformed plan."""
+    if not isinstance(plan, dict) or not plan.get("state"):
+        return None
+    until, unused = plan.get("until"), plan.get("unused_pct")
+    return {
+        "state": plan["state"],
+        "until": datetime.fromtimestamp(until, timezone.utc).isoformat(timespec="seconds").replace("+00:00", "Z")
+        if isinstance(until, (int, float)) else None,
+        "unusedPct": round(unused, 1) if isinstance(unused, (int, float)) else None,
+        "why": plan.get("why"),
+    }
+
+
 def _account_row(acc, now: float, provider_label: str = "") -> dict:
     entry = acc.usage
     quarantined = entry.sentinel == USAGE_RELOGIN_REQUIRED
@@ -1010,6 +1025,7 @@ def _account_row(acc, now: float, provider_label: str = "") -> dict:
                  else entry.recovery.menu_note if entry.recovery else None),
         "loginNote": oauth.format_login_expiry(acc.login_expires_at, quarantined, now),
         "plan": _plan(acc, provider_label),
+        "usePlan": _use_plan_row(acc.use_plan),
     }
 
 
