@@ -98,6 +98,32 @@ def _encode(document: dict) -> str:
     return json.dumps(document, ensure_ascii=True, sort_keys=True, separators=(",", ":"))
 
 
+def _doc_digest(document: dict) -> str:
+    return hashlib.sha256(_encode(document).encode("utf-8")).hexdigest()
+
+
+def _read_staged_credential(path: Path) -> Credential | None:
+    if not path.exists() or path.is_symlink():
+        return None
+    try:
+        return Credential.parse(_json_file(path))
+    except AgyError:
+        return None
+
+
+def _read_staged_baseline_digest(path: Path, email: str) -> str | None:
+    if not path.exists() or path.is_symlink():
+        return None
+    try:
+        document = _json_file(path)
+    except AgyError:
+        return None
+    if document.get("email") != email:
+        return None
+    digest = document.get("sha256")
+    return digest if isinstance(digest, str) and digest else None
+
+
 def _durable_fields(document: dict) -> dict:
     """Return credential fields excluding short-lived access token and expiry."""
     durable = dict(document)
@@ -556,12 +582,20 @@ class AgyAccountSwitcher:
             print(f"Active Antigravity: {active['email']}{standby}" if active else "No managed Antigravity account is active")
         return payload
 
-    def _persist_refresh(self, number: str, baseline: Credential, refreshed: Credential) -> None:
+    def _persist_refresh(
+        self, number: str, baseline: Credential, refreshed: Credential,
+        *, baseline_digest: str | None = None,
+    ) -> None:
         if refreshed.email != baseline.email:
             raise AgyError("Antigravity usage returned a different account identity")
         path = self._credential_path(number)
         current = Credential.parse(_json_file(path))
-        if current.document != baseline.document:
+        changed = (
+            _doc_digest(current.document) != baseline_digest
+            if baseline_digest is not None
+            else current.document != baseline.document
+        )
+        if changed:
             if current.document == refreshed.document:
                 return
             recovery = self.backup_dir / f"refresh-conflict-{number}-{time.time_ns()}.json"
@@ -1049,6 +1083,53 @@ class AgyAccountSwitcher:
         with FileLock(lease_lock, timeout=5.0):
             return _select()
 
+    def _stage_tokens(
+        self,
+        number: str,
+        credential: Credential,
+        token_paths: list[Path],
+        baseline_path: Path,
+    ) -> None:
+        baseline_digest = _read_staged_baseline_digest(baseline_path, credential.email)
+        staged_by_path = {path: _read_staged_credential(path) for path in token_paths}
+        candidates: list[Credential] = []
+        seen_digests: set[str] = set()
+        for staged in staged_by_path.values():
+            if staged is None or staged.email != credential.email:
+                continue
+            digest = _doc_digest(staged.document)
+            if baseline_digest is not None and digest == baseline_digest:
+                continue
+            if staged.document == credential.document:
+                continue
+            if digest not in seen_digests:
+                seen_digests.add(digest)
+                candidates.append(staged)
+        reconciled = credential
+        if candidates:
+            with self._lock():
+                for candidate in candidates:
+                    try:
+                        self._persist_refresh(
+                            number,
+                            credential,
+                            candidate,
+                            baseline_digest=baseline_digest,
+                        )
+                    except _RecoveryRequired as exc:
+                        try:
+                            self._record_recovery(number, self._usage_cache(number), exc.recovery)
+                        except (AgyError, OSError):
+                            pass
+                        raise
+                    reconciled = candidate
+        for path, existing in staged_by_path.items():
+            if existing is None or existing.document != reconciled.document:
+                self._write(path, reconciled.document)
+        reconciled_digest = _doc_digest(reconciled.document)
+        if baseline_digest != reconciled_digest:
+            self._write(baseline_path, {"email": reconciled.email, "sha256": reconciled_digest})
+
     def stage_session_dir(
         self,
         number: str,
@@ -1108,8 +1189,10 @@ class AgyAccountSwitcher:
             stage = sessions_root / f"{number}-{slug}"
 
         stage_lock = sessions_root / f".stage-{stage.name}.lock"
+        baseline_path = sessions_root / f".stage-{stage.name}.baseline.json"
         with FileLock(stage_lock, timeout=5.0):
             _private_dir(stage)
+            credential = self._saved(number, data)
             if src_root is not None:
                 src_app = src_root / app_data_dir
                 dst_app = stage / app_data_dir
@@ -1133,8 +1216,11 @@ class AgyAccountSwitcher:
                     _private_dir(stage / "antigravity-cli")
                     _ensure_symlink(stage / "antigravity-cli" / "skills", src_cli_skills)
                 # Isolated per-account file tokens (never symlinked).
-                self._write(dst_app / "antigravity-oauth-token", credential.document)
-                self._write(stage / "antigravity-cli" / "antigravity-oauth-token", credential.document)
+                token_paths = list(dict.fromkeys((
+                    dst_app / "antigravity-oauth-token",
+                    stage / "antigravity-cli" / "antigravity-oauth-token",
+                )))
+                self._stage_tokens(number, credential, token_paths, baseline_path)
                 if gemini_dir_idx is not None:
                     if rewritten[gemini_dir_idx].startswith("--gemini-dir="):
                         rewritten[gemini_dir_idx] = f"--gemini-dir={stage}"
@@ -1151,8 +1237,11 @@ class AgyAccountSwitcher:
                     _private_dir(stage / ".gemini")
                     _ensure_config_symlink(stage / ".gemini" / "config", real_gemini_cfg)
                     _ensure_config_symlink(stage / "config", real_gemini_cfg)
-                self._write(stage / _RELATIVE_AUTH, credential.document)
-                self._write(stage / "antigravity-acp" / "antigravity-oauth-token", credential.document)
+                token_paths = [
+                    stage / _RELATIVE_AUTH,
+                    stage / "antigravity-acp" / "antigravity-oauth-token",
+                ]
+                self._stage_tokens(number, credential, token_paths, baseline_path)
                 env_updates = {
                     "HOME": str(stage),
                     "USERPROFILE": str(stage),

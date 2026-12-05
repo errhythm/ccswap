@@ -2111,6 +2111,118 @@ def test_agy_stage_session_dir_concurrent_calls_safe(provider, tmp_path):
         assert (stage / "config").resolve() == cfg_dir.resolve()
 
 
+@pytest.mark.parametrize("mode", ["gemini-dir", "standalone"])
+def test_agy_stage_session_dir_persists_refreshed_staged_token_without_touching_matching_files(
+    provider, tmp_path, monkeypatch, mode
+):
+    two_accounts(provider)
+    if mode == "gemini-dir":
+        profile = tmp_path / "t3-profile"
+        (profile / "config").mkdir(parents=True)
+        tail = ["acp", "--gemini-dir", str(profile), "--app-data-dir", "antigravity-acp"]
+    else:
+        fake_home = tmp_path / "home"
+        fake_home.mkdir()
+        monkeypatch.setattr(Path, "home", classmethod(lambda cls: fake_home))
+        tail = ["chat"]
+
+    stage, _, _ = provider.stage_session_dir("1", tail)
+    if mode == "gemini-dir":
+        refreshed_path = stage / "antigravity-acp" / "antigravity-oauth-token"
+        sibling_path = stage / "antigravity-cli" / "antigravity-oauth-token"
+    else:
+        refreshed_path = stage / agy._RELATIVE_AUTH
+        sibling_path = stage / "antigravity-acp" / "antigravity-oauth-token"
+
+    refreshed = auth()
+    refreshed["token"]["refresh_token"] = "synthetic-session-rotated"
+    refreshed["token"]["access_token"] = "synthetic-session-access"
+    provider._write(refreshed_path, refreshed)
+    before_stat = refreshed_path.stat()
+
+    writes = []
+    real_write = provider._write
+
+    def record_write(path, document):
+        writes.append(path)
+        return real_write(path, document)
+
+    monkeypatch.setattr(provider, "_write", record_write)
+
+    provider.stage_session_dir("1", tail)
+
+    assert json.loads(refreshed_path.read_text()) == refreshed
+    assert json.loads(sibling_path.read_text()) == refreshed
+    assert json.loads(provider._credential_path("1").read_text()) == refreshed
+    assert refreshed_path not in writes
+    assert refreshed_path.stat().st_ino == before_stat.st_ino
+    assert refreshed_path.stat().st_mtime_ns == before_stat.st_mtime_ns
+
+    # A subsequent launch with matching files touches nothing.
+    writes.clear()
+    provider.stage_session_dir("1", tail)
+    assert writes == []
+
+
+def test_agy_stage_session_dir_does_not_persist_staged_token_for_different_email(provider, tmp_path):
+    two_accounts(provider)
+    profile = tmp_path / "t3-profile"
+    (profile / "config").mkdir(parents=True)
+    tail = ["acp", "--gemini-dir", str(profile), "--app-data-dir", "antigravity-acp"]
+
+    stage, _, _ = provider.stage_session_dir("1", tail)
+    acp_token = stage / "antigravity-acp" / "antigravity-oauth-token"
+    other_email = auth("two@example.com")
+    other_email["token"]["refresh_token"] = "synthetic-other-email-rotated"
+    provider._write(acp_token, other_email)
+
+    provider.stage_session_dir("1", tail)
+
+    assert json.loads(provider._credential_path("1").read_text()) == auth()
+    assert json.loads(provider._credential_path("2").read_text()) == auth("two@example.com")
+    assert json.loads(acp_token.read_text()) == auth()
+    assert not list(provider.backup_dir.glob("refresh-conflict-1-*.json"))
+
+
+def test_agy_stage_session_dir_records_refresh_conflict_when_backup_also_changed(provider, tmp_path):
+    two_accounts(provider)
+    profile = tmp_path / "t3-profile"
+    (profile / "config").mkdir(parents=True)
+    tail = ["acp", "--gemini-dir", str(profile), "--app-data-dir", "antigravity-acp"]
+
+    stage, _, _ = provider.stage_session_dir("1", tail)
+    acp_token = stage / "antigravity-acp" / "antigravity-oauth-token"
+
+    # When only the backup advanced since the last stage, staging adopts it without rolling back.
+    newer_backup = auth()
+    newer_backup["token"]["refresh_token"] = "synthetic-backup-v2"
+    provider._write(provider._credential_path("1"), newer_backup)
+    provider.stage_session_dir("1", tail)
+    assert json.loads(provider._credential_path("1").read_text()) == newer_backup
+    assert json.loads(acp_token.read_text()) == newer_backup
+
+    # When both the staged token and the backup diverged since the last stage, emit a refresh-conflict.
+    session_refreshed = auth()
+    session_refreshed["token"]["refresh_token"] = "synthetic-session-fork"
+    backup_changed = auth()
+    backup_changed["token"]["refresh_token"] = "synthetic-backup-fork"
+    provider._write(acp_token, session_refreshed)
+    provider._write(provider._credential_path("1"), backup_changed)
+
+    with pytest.raises(agy.AgyError, match="recovery"):
+        provider.stage_session_dir("1", tail)
+
+    assert json.loads(provider._credential_path("1").read_text()) == backup_changed
+    assert json.loads(acp_token.read_text()) == session_refreshed
+    conflicts = list(provider.backup_dir.glob("refresh-conflict-1-*.json"))
+    assert len(conflicts) == 1
+    assert json.loads(conflicts[0].read_text()) == session_refreshed
+    assert provider._usage_cache("1")["recovery"] == {
+        "kind": "refresh-conflict",
+        "path": str(conflicts[0].absolute()),
+    }
+
+
 def test_agy_cli_run_fail_closed_exits_3_and_passes_version_through(provider, monkeypatch, capsys):
     from ccswap import cli
 
