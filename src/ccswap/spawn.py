@@ -44,6 +44,7 @@ import shutil
 import signal
 import subprocess
 import sys
+import threading
 import time
 from collections.abc import Sequence
 from typing import Any
@@ -136,6 +137,15 @@ def _run_in_process_group(
 
     with subprocess.Popen(cmd, **popen_kwargs) as proc:
         timed_out = False
+        # A background descendant that inherited stdout or stderr keeps the
+        # pipes open after the command exits, so communicate() would wait out
+        # the whole timeout. Stop the group as soon as the command itself
+        # exits; the pipes then close and the output read finishes.
+        def _stop_group_on_exit() -> None:
+            proc.wait()
+            _kill_process_group(proc.pid, grace_s=0.1)
+
+        threading.Thread(target=_stop_group_on_exit, name="ccswap-spawn-reaper", daemon=True).start()
         try:
             stdout, stderr = proc.communicate(input=input_data, timeout=timeout)
         except subprocess.TimeoutExpired as exc:

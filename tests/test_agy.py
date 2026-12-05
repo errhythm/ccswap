@@ -1856,6 +1856,34 @@ def test_usage_fetch_kills_lingering_grandchild_and_cleans_tempdir(provider, tmp
     assert list(provider.backup_dir.glob("ccswap-agy-*")) == []
 
 
+@pytest.mark.skipif(sys.platform == "win32", reason="POSIX process groups")
+def test_usage_command_returns_when_background_child_inherits_stdout_and_stderr(tmp_path):
+    """A background child holding the output pipes must not keep a finished command waiting."""
+    marker = tmp_path / "background-wrote-after-exit"
+    background = tmp_path / "background.py"
+    background.write_text(
+        "import pathlib, time\n"
+        "time.sleep(5)\n"
+        f"pathlib.Path({str(marker)!r}).write_text('late')\n"
+    )
+    script = tmp_path / "fake-usage"
+    script.write_text(
+        f"#!{sys.executable}\n"
+        "import subprocess, sys\n"
+        f"subprocess.Popen([sys.executable, {str(background)!r}])\n"
+        "print('done')\n"
+    )
+    script.chmod(0o700)
+
+    started = time.monotonic()
+    result = agy.spawn.run_in_process_group([str(script)], capture_output=True, text=True, timeout=30)
+    assert time.monotonic() - started < 4
+    assert result.returncode == 0, result.stderr
+    assert result.stdout.strip() == "done"
+    time.sleep(0.2)
+    assert not marker.exists()
+
+
 def test_reap_orphan_tempdirs_removes_stale_updater_dirs_and_preserves_protected(provider):
     two_accounts(provider)
     stale_orphan = provider.backup_dir / "ccswap-agy-stale1"
