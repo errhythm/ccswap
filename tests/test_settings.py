@@ -1141,17 +1141,24 @@ class TestWeeklyCaps:
             set_setting(tmp_path, "autoswitch.weeklyCaps", value)
 
 
-class TestFailClosedAndSpendSettings:
-    def test_run_fail_closed_and_reserve_settings_roundtrip(self, tmp_path: Path):
-        from ccswap.settings import load_notify_settings, load_run_settings, set_setting
+class TestSpendSettings:
+    def test_credit_fallback_allow_unlimited_opt_in_is_off_by_default(self, tmp_path: Path):
+        from ccswap.settings import AutoSwitchSettings, load_settings, set_setting, settings_path
 
-        set_setting(tmp_path, "run.failClosed", "true")
-        set_setting(tmp_path, "run.reservePercent5h", "12.5")
-        set_setting(tmp_path, "run.reservePercent7d", "3.5")
+        assert AutoSwitchSettings().credit_fallback_allow_unlimited is False
+        assert load_settings(tmp_path).credit_fallback_allow_unlimited is False
+
+        # Non-bool truthy values must not silently opt into uncapped overage.
+        settings_path(tmp_path).write_text(
+            '{"autoswitch": {"creditFallbackAllowUnlimited": 1}}', encoding="utf-8"
+        )
+        assert load_settings(tmp_path).credit_fallback_allow_unlimited is False
+
+        set_setting(tmp_path, "autoswitch.creditFallbackAllowUnlimited", "true")
+        assert load_settings(tmp_path).credit_fallback_allow_unlimited is True
+
+    def test_spend_step_usd_setting_roundtrip(self, tmp_path: Path):
+        from ccswap.settings import load_notify_settings, set_setting
+
         set_setting(tmp_path, "notify.spendStepUsd", "10")
-
-        run_cfg = load_run_settings(tmp_path)
-        assert run_cfg.fail_closed is True
-        assert run_cfg.reserve_percent_5h == 12.5
-        assert run_cfg.reserve_percent_7d == 3.5
         assert load_notify_settings(tmp_path).spend_step_usd == 10.0

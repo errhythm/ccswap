@@ -295,3 +295,34 @@ def test_spend_alerts_bypass_hourly_dedup_and_format_unlimited():
     ]
     assert "unlimited" in rec.calls[0][2]["CCSWAP_MESSAGE"]
     assert rec.calls[2][1]["used"] == 15.0
+
+
+def test_spend_alerts_are_included_in_default_events():
+    from ccswap.autoswitch import SpendAlertEvent
+
+    defaults = parse_event_kinds(NOTIFY_DEFAULT_EVENTS)
+    assert "spend-active" in defaults
+    assert "spend-increase" in defaults
+
+    n, rec = _notifier()
+    n.handle(
+        SpendAlertEvent(
+            alert_kind="spend-active",
+            account={"number": 1, "email": "a@example.com"},
+            used=1.25,
+            limit=50.0,
+            currency="USD",
+            delta=1.25,
+        )
+    )
+    n.handle(
+        SpendAlertEvent(
+            alert_kind="spend-increase",
+            account={"number": 1, "email": "a@example.com"},
+            used=6.50,
+            limit=50.0,
+            currency="USD",
+            delta=5.25,
+        )
+    )
+    assert [c[1]["event"] for c in rec.calls] == ["spend-active", "spend-increase"]

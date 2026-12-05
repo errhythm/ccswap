@@ -70,6 +70,7 @@ class TestConfigList:
             "autoswitch.antigravityWarmup",
             "autoswitch.homeAccount",
             "autoswitch.creditFallback",
+            "autoswitch.creditFallbackAllowUnlimited",
             "ui.theme",
             "ui.quotaDisplay",
             "ui.quotaLabels",
@@ -82,9 +83,6 @@ class TestConfigList:
             "claude.mod",
             "run.shareHistory",
             "run.autoPick",
-            "run.failClosed",
-            "run.reservePercent5h",
-            "run.reservePercent7d",
             "notify.spendStepUsd",
             "updates.check",
             "usage.headerProbe",
@@ -93,7 +91,7 @@ class TestConfigList:
             "usage.resetGrants",
         ):
             assert key in out
-        assert out.count("(default)") == 59
+        assert out.count("(default)") == 57
 
     def test_set_key_not_marked_default(self, temp_home, capsys):
         _run(["set", "autoswitch.cooldownSeconds", "600"], capsys)
@@ -120,7 +118,7 @@ class TestConfigList:
         assert payload["schemaVersion"] == 1
         assert payload["path"].endswith("settings.json")
         by_key = {entry["key"]: entry for entry in payload["settings"]}
-        assert len(by_key) == 59
+        assert len(by_key) == 57
         assert by_key["autoswitch.warmupFiveHour"]["value"] is False
         assert by_key["autoswitch.codexWarmup"]["value"] is False
         assert by_key["ui.starPrompt"]["value"] is True
