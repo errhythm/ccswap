@@ -44,6 +44,7 @@ from ccswap.fsutil import atomic_write_bytes
 LABEL = "com.ccswap.menubar"
 AUTO_LABEL = "com.ccswap.auto"
 HUB_LABEL = "com.ccswap.hub"
+GUARD_LABEL = "com.ccswap.guard"
 
 # Label -> (subcommand args, launchd ProcessType). A menu bar owner is a UI process;
 # Background would have launchd apply throttled I/O and CPU bands to it. The
@@ -53,6 +54,7 @@ _SERVICES = {
     LABEL: (("menubar",), "Interactive"),
     AUTO_LABEL: (("auto",), "Background"),
     HUB_LABEL: (("hub", "serve"), "Background"),
+    GUARD_LABEL: (("guard", "serve"), "Background"),
 }
 
 # launchd's default PATH is /usr/bin:/bin:/usr/sbin:/sbin, which covers

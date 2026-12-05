@@ -28,6 +28,7 @@ from ccswap.settings import (
     UpdateSettings,
     HistorySettings,
     NotifySettings,
+    GuardSettings,
     UsageSettings,
     _read_raw,
     effective_settings,
@@ -408,6 +409,9 @@ class TestSettingSpecs:
         assert by_section["notify"] == {
             f.name for f in NotifySettings.__dataclass_fields__.values()
         }
+        assert by_section["guard"] == {
+            f.name for f in GuardSettings.__dataclass_fields__.values()
+        }
 
     def test_defaults_match_dataclass(self):
         sources = {
@@ -421,6 +425,7 @@ class TestSettingSpecs:
             "menubar": MenuBarConfig(),
             "telemetry": TelemetrySettings(),
             "notify": NotifySettings(),
+            "guard": GuardSettings(),
             "history": HistorySettings(),
         }
         for spec in SETTING_SPECS.values():

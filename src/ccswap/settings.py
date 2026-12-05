@@ -266,6 +266,15 @@ class NotifySettings:
     events: str = NOTIFY_DEFAULT_EVENTS
 
 
+@dataclass(frozen=True)
+class GuardSettings:
+    """Loopback extra-usage guard proxy settings (``guard`` section); see ``guard.py``."""
+
+    port: int = 8318
+    block_extra_usage: bool = True
+    block_threshold: float = 98.0
+
+
 TITLE_PCT_CHOICES: tuple[str, ...] = ("off", "5h", "7d", "both")
 
 
@@ -299,6 +308,7 @@ _SECTION_DEFAULT_SOURCES = {
     "updates": UpdateSettings,
     "usage": UsageSettings,
     "notify": NotifySettings,
+    "guard": GuardSettings,
     "menubar": MenuBarConfig,
     "telemetry": TelemetrySettings,
     "history": HistorySettings,
@@ -516,6 +526,18 @@ SETTING_SPECS: dict[str, SettingSpec] = {
         SettingSpec(
             "notify", "events", "events", "string",
             help="Comma-separated auto-switch event kinds that run notify.command",
+        ),
+        SettingSpec(
+            "guard", "port", "port", "int", 1024, 65535,
+            help="Loopback port for `ccswap guard serve` (ANTHROPIC_BASE_URL proxy)",
+        ),
+        SettingSpec(
+            "guard", "blockExtraUsage", "block_extra_usage", "bool",
+            help="Block POST /v1/messages locally with HTTP 429 once paid extra usage or threshold is reached",
+        ),
+        SettingSpec(
+            "guard", "blockThreshold", "block_threshold", "float", 50.0, 100.0,
+            help="Utilization percentage at which `ccswap guard` trips and blocks further message requests",
         ),
         SettingSpec(
             "updates", "check", "check", "bool",
@@ -1380,6 +1402,43 @@ def load_notify_settings(backup_root: Path) -> NotifySettings:
     return NotifySettings(**values)
 
 
+def load_guard_settings(backup_root: Path) -> GuardSettings:
+    """Read the ``guard`` section of ``settings.json``."""
+    section = _read_raw(settings_path(backup_root)).get("guard")
+    default = GuardSettings()
+    if not isinstance(section, dict):
+        return default
+    values: dict[str, object] = {}
+    port = section.get("port")
+    if port is not None:
+        if isinstance(port, int) and not isinstance(port, bool) and 1024 <= port <= 65535:
+            values["port"] = port
+        else:
+            _logger.warning(
+                "settings.json: guard.port must be an integer in [1024, 65535], got %r; using %r",
+                port, default.port,
+            )
+    block = section.get("blockExtraUsage")
+    if block is not None:
+        if isinstance(block, bool):
+            values["block_extra_usage"] = block
+        else:
+            _logger.warning(
+                "settings.json: guard.blockExtraUsage must be true or false, got %r; using %r",
+                block, default.block_extra_usage,
+            )
+    threshold = section.get("blockThreshold")
+    if threshold is not None:
+        if isinstance(threshold, (int, float)) and not isinstance(threshold, bool) and 50.0 <= float(threshold) <= 100.0:
+            values["block_threshold"] = float(threshold)
+        else:
+            _logger.warning(
+                "settings.json: guard.blockThreshold must be a number in [50, 100], got %r; using %r",
+                threshold, default.block_threshold,
+            )
+    return GuardSettings(**values)
+
+
 def save_settings(backup_root: Path, settings: AutoSwitchSettings) -> None:
     """Write the autoswitch section, preserving unknown keys and sections."""
     path = settings_write_path(backup_root)
@@ -1589,6 +1648,7 @@ def effective_settings(
         "menubar": load_menubar_settings(backup_root),
         "telemetry": load_telemetry_settings(backup_root),
         "notify": load_notify_settings(backup_root),
+        "guard": load_guard_settings(backup_root),
         "history": load_history_settings(backup_root),
     }
     rows = []
