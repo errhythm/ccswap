@@ -2484,6 +2484,43 @@ class TestRunAutoResolve:
         assert ("run", "2", [], True, None) in calls
         pick.assert_not_called()
 
+    def test_explicit_auto_pick_flag_bypasses_mapping_and_quiet_silences_stderr(
+        self, tmp_path, monkeypatch, capsys
+    ):
+        calls, pick = self._auto_pick_run(
+            tmp_path, monkeypatch, setting=False, mapped=True,
+            picked=("3", "x@y.com", 0, 31.0),
+            extra=["--auto-pick", "--quiet"],
+        )
+        assert ("run", "3", [], True, None) in calls
+        pick.assert_called_once()
+        captured = capsys.readouterr()
+        assert captured.out == ""
+        assert captured.err == ""
+
+    def test_fail_closed_exits_3_when_no_account_has_room(
+        self, tmp_path, monkeypatch, capsys
+    ):
+        with pytest.raises(SystemExit) as exc:
+            self._auto_pick_run(
+                tmp_path, monkeypatch, setting=False, mapped=False,
+                picked=None, extra=["--auto-pick", "--fail-closed", "--quiet"],
+            )
+        assert exc.value.code == 3
+        captured = capsys.readouterr()
+        assert captured.out == ""
+        assert "--fail-closed" in captured.err
+
+    def test_fail_closed_passes_through_version_probe_without_picking(
+        self, tmp_path, monkeypatch, capsys
+    ):
+        calls, pick = self._auto_pick_run(
+            tmp_path, monkeypatch, setting=True, mapped=False,
+            picked=None, extra=["--auto-pick", "--fail-closed", "--quiet", "--", "--version"],
+        )
+        assert ("exec_default", ["--version"]) in calls
+        pick.assert_not_called()
+
     def test_removed_account_falls_back_with_warning(self, tmp_path, monkeypatch, capsys):
         from ccswap.mappings import MappingStore
 

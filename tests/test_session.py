@@ -5799,3 +5799,39 @@ def test_auto_pick_require_session_excludes_active(monkeypatch):
     assert env.pick(require_session=True)[0] == "2"
     only_active = _PickEnv(monkeypatch, {"1": _u(five=1)}, plain=0)
     assert only_active.pick(require_session=True) is None
+
+
+def test_pick_least_busy_respects_concurrency_reserve():
+    from ccswap.session import GateThresholds, pick_least_busy
+
+    # Account 1 is at 80% 5h with 2 live sessions; with reserve_5h=8% its
+    # effective load is 80 + 16 = 96 >= 90, so it is dropped in favor of 2.
+    picked = pick_least_busy(
+        ["1", "2"],
+        {"1": _u(five=80, seven=10), "2": _u(five=50, seven=10)},
+        {"1": 2, "2": 3},
+        GateThresholds(90.0, {}),
+        reserve_5h=8.0,
+        reserve_7d=2.0,
+    )
+    assert picked is not None
+    assert picked[0] == "2"
+
+
+def test_auto_pick_launch_leases_spread_parallel_spawns(monkeypatch, tmp_path):
+    from ccswap.settings import set_setting
+
+    backup = tmp_path / "backup"
+    backup.mkdir()
+    set_setting(backup, "run.reservePercent5h", "0")
+    set_setting(backup, "run.reservePercent7d", "0")
+    env = _PickEnv(
+        monkeypatch,
+        {"1": _u(five=10, seven=10), "2": _u(five=10, seven=10), "3": _u(five=10, seven=10)},
+        plain=0,
+    )
+    env.sw.backup_dir = backup
+    picks = [env.pick(record_lease=True)[0] for _ in range(9)]
+    assert picks.count("1") == 3
+    assert picks.count("2") == 3
+    assert picks.count("3") == 3

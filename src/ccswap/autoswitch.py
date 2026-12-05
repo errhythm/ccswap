@@ -557,6 +557,46 @@ class ErrorEvent(AutoSwitchEvent):
 
 
 @dataclass(frozen=True)
+class SpendAlertEvent(AutoSwitchEvent):
+    """Extra usage spend began (``spend-active``) or jumped by a configured step
+    (``spend-increase``) on an account."""
+
+    kind: ClassVar[str] = "spend-increase"
+    alert_kind: str
+    account: dict
+    used: float
+    limit: float | None
+    currency: str
+    delta: float
+    unlimited: bool = False
+
+    def to_json(self) -> dict:
+        return {"event": self.alert_kind, **self._fields()}
+
+    def _fields(self) -> dict:
+        return {
+            "account": self.account,
+            "used": round(self.used, 2),
+            "limit": None if self.limit is None else round(self.limit, 2),
+            "currency": self.currency,
+            "delta": round(self.delta, 2),
+            "unlimited": self.unlimited,
+        }
+
+    def human(self, mode: QuotaDisplay = QuotaDisplay()) -> str:
+        who = f"Account-{self.account.get('number')}"
+        if self.account.get("email"):
+            who += f" ({self.account['email']})"
+        cap = "unlimited" if self.unlimited or self.limit is None else f"${self.limit:,.2f} cap"
+        if self.alert_kind == "spend-active":
+            return f"extra usage active on {who}: ${self.used:,.2f} spent ({cap})"
+        return (
+            f"extra usage increased on {who}: +${self.delta:,.2f} "
+            f"(total ${self.used:,.2f}, {cap})"
+        )
+
+
+@dataclass(frozen=True)
 class ConfigWarningEvent(AutoSwitchEvent):
     """A configuration value is syntactically fine but provably inert (e.g.
     an ``autoswitch.model`` name no account reports). Not an error: the
@@ -629,7 +669,13 @@ def _credits_confirmed_out(value: dict | str | None) -> bool:
 def _spend_has_room(value: dict | str | None) -> bool:
     """Extra usage is on and its monthly limit is not reached."""
     spend = value.get("spend") if isinstance(value, dict) else None
-    pct = spend.get("pct") if isinstance(spend, dict) else None
+    if not isinstance(spend, dict):
+        return False
+    if spend.get("limit_reached") is True:
+        return False
+    if spend.get("unlimited") is True:
+        return True
+    pct = spend.get("pct")
     return not isinstance(pct, bool) and isinstance(pct, (int, float)) and pct < 100
 
 
@@ -1256,6 +1302,72 @@ class AutoSwitchEngine:
             )
             return TickOutcome.ERROR
 
+    def _check_spend_alerts(self, usage: dict) -> None:
+        """Emit ``spend-active`` when extra usage starts (0 -> >0) and
+        ``spend-increase`` whenever an account's spend rises by at least
+        ``notify.spendStepUsd``."""
+        try:
+            from ccswap.settings import load_notify_settings
+
+            step = load_notify_settings(self.switcher.backup_dir).spend_step_usd
+            if not hasattr(self, "_last_spend_usd"):
+                self._last_spend_usd: dict[str, float] = {}
+            accounts = (self.switcher._get_sequence_data() or {}).get("accounts", {})
+            for num, value in usage.items():
+                if not isinstance(value, dict):
+                    continue
+                spend = value.get("spend")
+                if not isinstance(spend, dict):
+                    continue
+                used = spend.get("used")
+                if isinstance(used, bool) or not isinstance(used, (int, float)):
+                    continue
+                used_f = float(used)
+                prev = self._last_spend_usd.get(num)
+                if prev is None:
+                    self._last_spend_usd[num] = used_f
+                    continue
+                if used_f < prev:
+                    # Billing cycle reset.
+                    self._last_spend_usd[num] = used_f
+                    continue
+                delta = used_f - prev
+                if delta <= 0:
+                    continue
+                email = (accounts.get(num) or {}).get("email", "")
+                ref = {"number": num, "email": email}
+                limit = spend.get("limit")
+                currency = str(spend.get("currency", "USD"))
+                unlimited = bool(spend.get("unlimited") or limit is None)
+                if prev == 0.0 and used_f > 0.0:
+                    self._last_spend_usd[num] = used_f
+                    self._emit(
+                        SpendAlertEvent(
+                            alert_kind="spend-active",
+                            account=ref,
+                            used=used_f,
+                            limit=limit,
+                            currency=currency,
+                            delta=delta,
+                            unlimited=unlimited,
+                        )
+                    )
+                elif delta >= step:
+                    self._last_spend_usd[num] = used_f
+                    self._emit(
+                        SpendAlertEvent(
+                            alert_kind="spend-increase",
+                            account=ref,
+                            used=used_f,
+                            limit=limit,
+                            currency=currency,
+                            delta=delta,
+                            unlimited=unlimited,
+                        )
+                    )
+        except Exception:
+            _logger.debug("spend alert check failed", exc_info=True)
+
     def _check_waste(self, usage: dict) -> None:
         """Warn once per account per weekly reset when much of it is unused.
 
@@ -1501,6 +1613,7 @@ class AutoSwitchEngine:
         )
 
         self._check_waste(usage)
+        self._check_spend_alerts(usage)
 
         if not self._model_check_done:
             self._check_model_names(quarantined, usage)

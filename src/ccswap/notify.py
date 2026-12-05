@@ -63,6 +63,8 @@ _TITLES = {
     "error": "Auto-switch error",
     "config-warning": "Configuration warning",
     "waste-warning": "Quota about to go unused",
+    "spend-active": "Extra usage spend started",
+    "spend-increase": "Extra usage spend increased",
 }
 
 _PROVIDER_NAMES = {"claude": "Claude Code", "codex": "Codex", "agy": "Antigravity"}
@@ -160,14 +162,16 @@ class EventNotifier:
         return cls(settings, provider) if settings.command else None
 
     def wants(self, event) -> bool:
-        if not self.command or event.kind not in self.kinds:
+        kind = getattr(event, "alert_kind", event.kind)
+        if not self.command or kind not in self.kinds:
             return False
         return not getattr(event, "dry_run", False)
 
     def _first_in_window(self, event, message: str) -> bool:
-        if event.kind not in _REPEATING:
+        kind = getattr(event, "alert_kind", event.kind)
+        if kind not in _REPEATING:
             return True
-        key = (event.kind, re.sub(r"\d+", "#", message))
+        key = (kind, re.sub(r"\d+", "#", message))
         now = self._clock()
         with self._lock:
             for k in [k for k, t in self._sent.items() if now - t >= REPEAT_S]:
@@ -182,15 +186,16 @@ class EventNotifier:
         try:
             if not self.wants(event):
                 return
+            kind = getattr(event, "alert_kind", event.kind)
             message = event.human()
             if not self._first_in_window(event, message):
                 return
             payload = json.dumps({**event.to_json(), "provider": self.provider})
             env = {
                 **os.environ,
-                "CCSWAP_EVENT": event.kind,
+                "CCSWAP_EVENT": kind,
                 "CCSWAP_PROVIDER": self.provider,
-                "CCSWAP_TITLE": event_title(event.kind, self.provider),
+                "CCSWAP_TITLE": event_title(kind, self.provider),
                 "CCSWAP_MESSAGE": message,
             }
             if self._background:

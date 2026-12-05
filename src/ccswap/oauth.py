@@ -1296,10 +1296,9 @@ def build_usage_result(data: dict) -> dict | None:
     eu = data.get("extra_usage")
     if eu and eu.get("is_enabled"):
         # Claude Code returns nullable used_credits, monthly_limit, and utilization
-        # (monthly_limit=None = unlimited). The spend line needs a used amount and
-        # a limit, so without either skip just the spend entry; five_hour/seven_day
-        # go through unchanged. utilization is null before any credit is spent, so
-        # it is worked out from the two amounts then.
+        # (monthly_limit=None = unlimited). When monthly_limit is None we still emit
+        # spend with limit=None, pct=None, unlimited=True so unlimited-cap accounts
+        # stay visible to spend alerts and UI warnings.
         used_credits = eu.get("used_credits")
         monthly_limit = eu.get("monthly_limit")
         utilization = eu.get("utilization")
@@ -1324,6 +1323,23 @@ def build_usage_result(data: dict) -> dict | None:
                 result["spend"] = spend_entry
             except (TypeError, ValueError) as e:
                 _logger.debug("extra_usage parse failed: %r", e)
+        elif used_credits is not None and monthly_limit is None:
+            try:
+                spend_entry = {
+                    "used": float(used_credits) / 100,
+                    "limit": None,
+                    "pct": None,
+                    "currency": eu.get("currency", "USD"),
+                    "unlimited": True,
+                }
+                if eu.get("resets_at"):
+                    spend_entry["resets_at"] = eu["resets_at"]
+                    spend_entry["countdown"], spend_entry["clock"] = format_reset(eu["resets_at"])
+                if eu.get("spend_limit_reached") is True:
+                    spend_entry["limit_reached"] = True
+                result["spend"] = spend_entry
+            except (TypeError, ValueError) as e:
+                _logger.debug("extra_usage unlimited parse failed: %r", e)
     elif isinstance(eu, dict) and eu.get("is_enabled") is False:
         reason = eu.get("disabled_reason")
         user_disabled = eu.get("user_disabled") is True

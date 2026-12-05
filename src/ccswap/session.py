@@ -591,6 +591,56 @@ def scan_live_sessions(session_dir: Path) -> tuple[list[ClaudeSession], int]:
     return scan_sessions(claude_dir=session_dir)
 
 
+_LAUNCH_LEASE_TTL_S = 15.0
+
+
+def _active_launch_leases(backup_dir: Path, now: float) -> dict[str, int]:
+    """Count unexpired short-lived launch leases per slot (read-only helper)."""
+    lease_path = backup_dir / "sessions" / ".launch-leases.json"
+    try:
+        raw = json.loads(lease_path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return {}
+    if not isinstance(raw, list):
+        return {}
+    counts: dict[str, int] = {}
+    for entry in raw:
+        if (
+            isinstance(entry, dict)
+            and isinstance(entry.get("slot"), str)
+            and isinstance(entry.get("ts"), (int, float))
+            and now - float(entry["ts"]) < _LAUNCH_LEASE_TTL_S
+        ):
+            slot = entry["slot"]
+            counts[slot] = counts.get(slot, 0) + 1
+    return counts
+
+
+def _record_launch_lease(backup_dir: Path, slot: str, now: float) -> None:
+    """Append a short-lived launch lease under lock so parallel spawns spread."""
+    sessions_dir = backup_dir / "sessions"
+    _mkdir_private(sessions_dir)
+    lease_path = sessions_dir / ".launch-leases.json"
+    try:
+        raw = json.loads(lease_path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        raw = []
+    if not isinstance(raw, list):
+        raw = []
+    pruned = [
+        entry
+        for entry in raw
+        if (
+            isinstance(entry, dict)
+            and isinstance(entry.get("slot"), str)
+            and isinstance(entry.get("ts"), (int, float))
+            and now - float(entry["ts"]) < _LAUNCH_LEASE_TTL_S
+        )
+    ]
+    pruned.append({"slot": slot, "ts": now})
+    atomic_write_json(lease_path, pruned)
+
+
 def pick_least_busy(
     candidates: list[str],
     usage: dict,
@@ -598,22 +648,33 @@ def pick_least_busy(
     gates: GateThresholds,
     models: tuple[str, ...] = (),
     account_windows: tuple[str, ...] = ("5h", "7d"),
+    *,
+    reserve_5h: float = 0.0,
+    reserve_7d: float = 0.0,
 ) -> tuple[str, int, float | None] | None:
     """The account a new session should start on, or None when none has room.
 
-    Drops an account any of whose gated windows is at or over its own
-    threshold. Then the fewest live sessions wins, known usage ranks before
-    unknown, and ties go to the most headroom, then to the earlier slot.
+    Drops an account any of whose gated windows (plus per-live-session
+    concurrency reserve) is at or over its own threshold. Then the fewest
+    live sessions wins, known usage ranks before unknown, and ties go to
+    the most headroom, then to the earlier slot.
     Returns ``(slot, live sessions, pct used or None)``.
     """
     ranked = []
     for order, num in enumerate(candidates):
+        count = sessions.get(num, 0)
         windows = oauth.relevant_windows(usage.get(num), models, account_windows)
-        if any(pct >= gates.for_label(label) for label, pct, _ in windows):
+        over = False
+        for label, pct, _ in windows:
+            reserve = reserve_5h if label == "5h" else reserve_7d
+            if pct + count * reserve >= gates.for_label(label):
+                over = True
+                break
+        if over:
             continue
         used = max((pct for _, pct, _ in windows), default=None)
         ranked.append((
-            sessions.get(num, 0),
+            count,
             used is None,
             used if used is not None else 0.0,
             order,
@@ -627,17 +688,22 @@ def pick_least_busy(
 
 
 def auto_pick_slot(
-    switcher: ClaudeAccountSwitcher, require_session: bool = False
+    switcher: ClaudeAccountSwitcher,
+    require_session: bool = False,
+    *,
+    record_lease: bool = False,
+    apply_reserve: bool = True,
 ) -> tuple[str, str, int, float | None] | None:
     """``pick_least_busy`` over stored accounts, from cached usage only.
 
     Session-mode claudes count per account. Plain claudes on the default login
-    (``~/.claude/sessions``) count against the active account too. The default
-    login is read the way ``SessionManager.run`` reads it, ignoring
-    ``CLAUDE_CONFIG_DIR``. ``require_session`` leaves the active account out so
-    the pick is always a session profile.
+    (``~/.claude/sessions``) count against the active account too. When
+    ``record_lease`` is True, selection and a short-lived launch lease are
+    serialized under a file lock so simultaneous parallel spawns spread across
+    accounts before Claude writes its session PID file.
     """
     settings = load_settings(switcher.backup_dir)
+    run_cfg = load_run_settings(switcher.backup_dir)
     seq = switcher._get_sequence_data_migrated() or {}
     current = SessionManager._default_login_identity()
     active = switcher._find_account_slot(seq, *current) if current else None
@@ -645,8 +711,6 @@ def auto_pick_slot(
         n: e.decision_value()
         for n, e in switcher.usage_entries_by_account(fetch=set()).items()
     }
-    # A sentinel is a known problem with the login. "token expired" is the
-    # exception: Claude Code refreshes that itself on launch.
     candidates = [
         n
         for n in switcher.switchable_account_numbers()
@@ -657,17 +721,36 @@ def auto_pick_slot(
     if not candidates:
         return None
     emails = {n: switcher.account_identity(n)["email"] for n in candidates}
-    sessions = {n: len(switcher.live_session_pids_for(n, emails[n])) for n in candidates}
-    if active in sessions:
-        sessions[active] += len(list_sessions(get_default_claude_config_home()))
-    picked = pick_least_busy(
-        candidates, usage, sessions, gate_thresholds(settings),
-        effective_model_names(settings), parse_window_selection(settings.windows),
-    )
-    if picked is None:
-        return None
-    num, count, used = picked
-    return num, emails[num], count, used
+    lock_path = switcher.backup_dir / "sessions" / ".launch-leases.lock"
+    reserve_5h = run_cfg.reserve_percent_5h if apply_reserve else 0.0
+    reserve_7d = run_cfg.reserve_percent_7d if apply_reserve else 0.0
+
+    def _select() -> tuple[str, str, int, float | None] | None:
+        now = time.time()
+        sessions = {n: len(switcher.live_session_pids_for(n, emails[n])) for n in candidates}
+        if active in sessions:
+            sessions[active] += len(list_sessions(get_default_claude_config_home()))
+        if record_lease:
+            leases = _active_launch_leases(switcher.backup_dir, now)
+            for n in candidates:
+                sessions[n] = sessions.get(n, 0) + leases.get(n, 0)
+        picked = pick_least_busy(
+            candidates, usage, sessions, gate_thresholds(settings),
+            effective_model_names(settings), parse_window_selection(settings.windows),
+            reserve_5h=reserve_5h, reserve_7d=reserve_7d,
+        )
+        if picked is None:
+            return None
+        num, count, used = picked
+        if record_lease:
+            _record_launch_lease(switcher.backup_dir, num, now)
+        return num, emails[num], count, used
+
+    if record_lease:
+        _mkdir_private(lock_path.parent)
+        with FileLock(lock_path, timeout=5.0):
+            return _select()
+    return _select()
 
 
 def pick_mapped_slot(

@@ -182,6 +182,8 @@ def usage_to_json(usage: dict, fetched_at: float | None = None) -> dict:
             spend_out["resetsAt"] = spend["resets_at"]
         if spend.get("limit_reached"):
             spend_out["limitReached"] = True
+        if spend.get("unlimited"):
+            spend_out["unlimited"] = True
         cell = oauth.fresh_reset_strings(spend)
         if cell:
             spend_out["countdown"], spend_out["clock"] = cell
@@ -318,11 +320,22 @@ def usage_from_json(usage: object) -> dict:
         )
     if "spend" in usage:
         spend = usage["spend"]
-        out_spend = _window_from_json(spend, "spend")
-        for key in ("used", "limit"):
-            if not _is_number(spend.get(key)):
-                raise ValueError(f"spend.{key} must be a number")
-            out_spend[key] = float(spend[key])
+        if not isinstance(spend, dict):
+            raise ValueError("spend must be an object")
+        unlimited = spend.get("unlimited") is True
+        if "unlimited" in spend and not isinstance(spend["unlimited"], bool):
+            raise ValueError("spend.unlimited must be a boolean")
+        out_spend = _window_from_json(spend, "spend", nullable=unlimited)
+        if not _is_number(spend.get("used")):
+            raise ValueError("spend.used must be a number")
+        out_spend["used"] = float(spend["used"])
+        if unlimited and spend.get("limit") is None:
+            out_spend["limit"] = None
+            out_spend["unlimited"] = True
+        else:
+            if not _is_number(spend.get("limit")):
+                raise ValueError("spend.limit must be a number")
+            out_spend["limit"] = float(spend["limit"])
         if not isinstance(spend.get("currency"), str):
             raise ValueError("spend.currency must be a string")
         out_spend["currency"] = spend["currency"]

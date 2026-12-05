@@ -247,3 +247,51 @@ def test_dry_run_engine_gets_no_notifier(tmp_path: Path):
 def test_title_names_the_provider():
     assert notify.event_title("switch", "codex") == "Codex: Auto-switched account"
     assert notify.event_title("all-exhausted", "agy") == "Antigravity: All accounts exhausted"
+    assert notify.event_title("spend-active", "claude") == "Claude Code: Extra usage spend started"
+    assert notify.event_title("spend-increase", "claude") == "Claude Code: Extra usage spend increased"
+
+
+def test_spend_alerts_bypass_hourly_dedup_and_format_unlimited():
+    from ccswap.autoswitch import SpendAlertEvent
+
+    clock = FakeClock()
+    n, rec = _notifier(events="spend-active,spend-increase", clock=clock)
+    ev1 = SpendAlertEvent(
+        alert_kind="spend-active",
+        account={"number": 1, "email": "a@example.com"},
+        used=2.50,
+        limit=None,
+        currency="USD",
+        delta=2.50,
+        unlimited=True,
+    )
+    ev2 = SpendAlertEvent(
+        alert_kind="spend-increase",
+        account={"number": 1, "email": "a@example.com"},
+        used=8.00,
+        limit=None,
+        currency="USD",
+        delta=5.50,
+        unlimited=True,
+    )
+    ev3 = SpendAlertEvent(
+        alert_kind="spend-increase",
+        account={"number": 1, "email": "a@example.com"},
+        used=15.00,
+        limit=None,
+        currency="USD",
+        delta=7.00,
+        unlimited=True,
+    )
+    n.handle(ev1)
+    clock.now += 60
+    n.handle(ev2)
+    clock.now += 60
+    n.handle(ev3)
+    assert [c[1]["event"] for c in rec.calls] == [
+        "spend-active",
+        "spend-increase",
+        "spend-increase",
+    ]
+    assert "unlimited" in rec.calls[0][2]["CCSWAP_MESSAGE"]
+    assert rec.calls[2][1]["used"] == 15.0

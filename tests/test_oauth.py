@@ -394,7 +394,7 @@ class TestFetchUsage:
         assert result["spend"]["currency"] == "USD"
 
     def test_extra_usage_unlimited_keeps_other_rows(self):
-        """Unlimited (monthly_limit=None) drops the spend entry without losing five_hour/seven_day."""
+        """Unlimited (monthly_limit=None) preserves spend with unlimited=True without losing five_hour/seven_day."""
         result = self._fetch_with_response({
             "five_hour": {"utilization": 22.0, "resets_at": None},
             "seven_day": {"utilization": 61.0, "resets_at": None},
@@ -409,7 +409,13 @@ class TestFetchUsage:
         assert result is not None
         assert result["five_hour"]["pct"] == 22.0
         assert result["seven_day"]["pct"] == 61.0
-        assert "spend" not in result
+        assert result["spend"] == {
+            "used": 729.0,
+            "limit": None,
+            "pct": None,
+            "currency": "USD",
+            "unlimited": True,
+        }
 
     @pytest.mark.parametrize("used, pct", [(0, 0.0), (12500, 25.0)])
     def test_extra_usage_null_utilization_is_worked_out(self, used, pct):

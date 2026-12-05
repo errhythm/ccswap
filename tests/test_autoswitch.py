@@ -9276,3 +9276,45 @@ class TestCreditFallback:
         }) is TickOutcome.BLOCKED
         assert "all-exhausted" in h.kinds()
         assert h.active_number() == 1
+
+
+class TestSpendAlerts:
+    def test_emits_spend_active_then_step_increases(self, temp_home):
+        from ccswap.autoswitch import SpendAlertEvent
+        from ccswap.settings import set_setting
+
+        h = EngineHarness(temp_home)
+        set_setting(h.switcher.backup_dir, "notify.spendStepUsd", "5")
+        h.seed(1, "a@example.com")
+        h.seed(2, "b@example.com")
+        h.make_live("a@example.com", 1)
+
+        def u(used: float) -> dict:
+            return {
+                "five_hour": {"pct": 50.0},
+                "seven_day": {"pct": 50.0},
+                "spend": {"used": used, "limit": None, "pct": None, "currency": "USD", "unlimited": True},
+            }
+
+        # Baseline: 0 -> no alert
+        h.tick_with_usage({"1": u(0.0), "2": _usage(10.0)})
+        assert not [e for e in h.events if isinstance(e, SpendAlertEvent)]
+
+        # 0 -> 2.50 -> spend-active
+        h.tick_with_usage({"1": u(2.50), "2": _usage(10.0)})
+        spend_events = [e for e in h.events if isinstance(e, SpendAlertEvent)]
+        assert len(spend_events) == 1
+        assert spend_events[-1].alert_kind == "spend-active"
+        assert spend_events[-1].used == 2.50
+
+        # 2.50 -> 4.00 (< $5 step) -> silent
+        h.tick_with_usage({"1": u(4.00), "2": _usage(10.0)})
+        assert len([e for e in h.events if isinstance(e, SpendAlertEvent)]) == 1
+
+        # 4.00 -> 8.00 (>= $5 above 2.50 baseline) -> spend-increase
+        h.tick_with_usage({"1": u(8.00), "2": _usage(10.0)})
+        spend_events = [e for e in h.events if isinstance(e, SpendAlertEvent)]
+        assert len(spend_events) == 2
+        assert spend_events[-1].alert_kind == "spend-increase"
+        assert spend_events[-1].used == 8.00
+        assert spend_events[-1].unlimited is True

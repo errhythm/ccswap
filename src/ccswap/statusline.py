@@ -306,6 +306,11 @@ def _spend_line(live: object, cached: object, p: _Palette) -> str | None:
     else:
         return None
     if pct is None:
+        if isinstance(cached, dict) and cached.get("unlimited") and used is not None:
+            line = f"{_c(p.fg, 'xtra')} {_c(p.severity(100 if used > 0 else 0), f'{sym}{used:.2f}')} {_c(p.muted, '(unlimited)')}"
+            if reset:
+                line += f" {_c(p.muted, '⟳')} {_c(p.fg, _clock(reset, True))}"
+            return line
         return None
     line = f"{_c(p.fg, 'xtra')} {_bar(pct, p)} "
     if used is None or limit is None:

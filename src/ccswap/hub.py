@@ -120,11 +120,12 @@ def claude_body(usage: dict) -> dict:
     spend = usage.get("spend")
     if isinstance(spend, dict):
         # build_usage_result stored cents as currency units; undo that.
+        limit = spend.get("limit")
         body["extra_usage"] = {
             "is_enabled": True,
-            "monthly_limit": spend["limit"] * 100,
+            "monthly_limit": None if limit is None else limit * 100,
             "used_credits": spend["used"] * 100,
-            "utilization": spend["pct"],
+            "utilization": spend.get("pct"),
             "currency": spend.get("currency", "USD"),
         }
     limits = [

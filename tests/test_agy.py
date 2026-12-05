@@ -1822,3 +1822,113 @@ def test_standby_survives_the_capture_every_switch_performs(provider):
 def test_standby_unset_requires_an_account():
     with pytest.raises(SystemExit):
         cli._provider_command(providers.get("agy"), ["standby", "--unset"])
+
+
+def _parsed_usage(remaining: float) -> dict:
+    payload = quota()
+    for group in payload["command"]["data"]["groups"]:
+        for bucket in group["buckets"]:
+            bucket["remaining_fraction"] = remaining
+    return agy.parse_usage(payload)
+
+
+def test_agy_auto_pick_respects_threshold_standby_and_leases(provider):
+    two_accounts(provider)
+    # Seed cached usage: account 1 is at 95% used (remaining 0.05), account 2 is at 20% used (remaining 0.80).
+    provider._write(
+        provider.backup_dir / "usage-1.json",
+        {
+            "lastGood": _parsed_usage(0.05),
+            "fetchedAt": time.time(),
+            "attemptedAt": time.time(),
+            "error": None,
+            "recovery": None,
+        },
+    )
+    provider._write(
+        provider.backup_dir / "usage-2.json",
+        {
+            "lastGood": _parsed_usage(0.80),
+            "fetchedAt": time.time(),
+            "attemptedAt": time.time(),
+            "error": None,
+            "recovery": None,
+        },
+    )
+    picked = provider.auto_pick_account(threshold=90.0, reserve_5h=0.0, reserve_7d=0.0, record_lease=True)
+    assert picked is not None
+    assert picked[0] == "2"
+
+    # When both are over threshold, auto_pick_account returns None.
+    provider._write(
+        provider.backup_dir / "usage-2.json",
+        {
+            "lastGood": _parsed_usage(0.08),
+            "fetchedAt": time.time(),
+            "attemptedAt": time.time(),
+            "error": None,
+            "recovery": None,
+        },
+    )
+    assert provider.auto_pick_account(threshold=90.0, reserve_5h=0.0, reserve_7d=0.0) is None
+
+
+def test_agy_stage_session_dir_isolates_token_and_symlinks_t3_state(provider, tmp_path):
+    two_accounts(provider)
+    profile = tmp_path / "t3-profile"
+    acp_dir = profile / "antigravity-acp"
+    (acp_dir / "conversations").mkdir(parents=True)
+    (acp_dir / "conversations" / "conv1.pb").write_text("history")
+    (acp_dir / "settings.json").write_text('{"ok": true}')
+
+    stage, rewritten, env_updates = provider.stage_session_dir(
+        "2",
+        ["acp", "--gemini-dir", str(profile), "--app-data-dir", "antigravity-acp"],
+    )
+    assert rewritten == ["acp", "--gemini-dir", str(stage), "--app-data-dir", "antigravity-acp"]
+    assert env_updates["GEMINI_HOME"] == str(stage)
+    assert env_updates["AGY_CLI_FORCE_FILE_TOKEN_STORAGE"] == "1"
+    assert env_updates["AGY_ACP_FORCE_FILE_STORAGE"] == "1"
+
+    staged_token = stage / "antigravity-acp" / "antigravity-oauth-token"
+    assert staged_token.is_file() and not staged_token.is_symlink()
+    assert json.loads(staged_token.read_text())["id_token_email"] == "two@example.com"
+    if os.name != "nt":
+        assert (staged_token.stat().st_mode & 0o777) == 0o600
+
+    assert (stage / "antigravity-acp" / "conversations").is_symlink()
+    assert (stage / "antigravity-acp" / "conversations" / "conv1.pb").read_text() == "history"
+    assert (stage / "antigravity-acp" / "settings.json").is_symlink()
+
+
+def test_agy_cli_run_fail_closed_exits_3_and_passes_version_through(provider, monkeypatch, capsys):
+    from ccswap import cli
+
+    two_accounts(provider)
+    capsys.readouterr()
+    for num in ("1", "2"):
+        provider._write(
+            provider.backup_dir / f"usage-{num}.json",
+            {
+                "lastGood": _parsed_usage(0.0),
+                "fetchedAt": time.time(),
+                "attemptedAt": time.time(),
+                "error": None,
+                "recovery": None,
+            },
+        )
+    exec_calls = []
+    monkeypatch.setattr(cli, "_exec_agy", lambda tail, env: exec_calls.append((tail, env)))
+    monkeypatch.setattr(cli.paths, "get_backup_root", lambda: provider.backup_dir.parent)
+    monkeypatch.setattr(agy, "AgyAccountSwitcher", lambda debug=False: provider)
+
+    with pytest.raises(SystemExit) as exc:
+        cli._agy_run_command(["run", "--auto-pick", "--fail-closed", "--quiet", "--", "acp"])
+    assert exc.value.code == 3
+    captured = capsys.readouterr()
+    assert captured.out == ""
+    assert "--fail-closed" in captured.err
+    assert exec_calls == []
+
+    cli._agy_run_command(["run", "--auto-pick", "--fail-closed", "--quiet", "--", "--version"])
+    assert exec_calls == [(["--version"], {})]

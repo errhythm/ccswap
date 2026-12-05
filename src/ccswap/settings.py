@@ -178,6 +178,9 @@ class RunSettings:
 
     share_history: bool = False
     auto_pick: bool = False
+    fail_closed: bool = False
+    reserve_percent_5h: float = 8.0
+    reserve_percent_7d: float = 2.0
 
 
 @dataclass(frozen=True)
@@ -264,6 +267,7 @@ class NotifySettings:
 
     command: str | None = None
     events: str = NOTIFY_DEFAULT_EVENTS
+    spend_step_usd: float = 5.0
 
 
 TITLE_PCT_CHOICES: tuple[str, ...] = ("off", "5h", "7d", "both")
@@ -510,12 +514,28 @@ SETTING_SPECS: dict[str, SettingSpec] = {
             help="A bare ccswap run in an unmapped directory picks the account with the fewest live sessions and room left",
         ),
         SettingSpec(
+            "run", "failClosed", "fail_closed", "bool",
+            help="Exit 3 instead of launching the exhausted default login when ccswap run auto-pick finds no account with room",
+        ),
+        SettingSpec(
+            "run", "reservePercent5h", "reserve_percent_5h", "float", 0.0, 50.0,
+            help="Percentage headroom reserved per live session on 5h-bound windows during ccswap run auto-pick",
+        ),
+        SettingSpec(
+            "run", "reservePercent7d", "reserve_percent_7d", "float", 0.0, 50.0,
+            help="Percentage headroom reserved per live session on 7d-bound windows during ccswap run auto-pick",
+        ),
+        SettingSpec(
             "notify", "command", "command", "string",
             help="Shell command run on auto-switch events (event JSON on stdin; CCSWAP_TITLE, CCSWAP_MESSAGE in env)",
         ),
         SettingSpec(
             "notify", "events", "events", "string",
             help="Comma-separated auto-switch event kinds that run notify.command",
+        ),
+        SettingSpec(
+            "notify", "spendStepUsd", "spend_step_usd", "float", 0.01, 10000.0,
+            help="Dollar increase per account that triggers a spend-increase notification",
         ),
         SettingSpec(
             "updates", "check", "check", "bool",
@@ -1268,10 +1288,25 @@ def load_run_settings(backup_root: Path) -> RunSettings:
     """Load the run section; missing/corrupt file or non-bool value → default."""
     chosen = explicit_share_history(backup_root)
     section = _read_raw(settings_path(backup_root)).get("run")
+    default = RunSettings()
     pick = section.get("autoPick") if isinstance(section, dict) else None
+    fail_closed = section.get("failClosed") if isinstance(section, dict) else None
+    res_5h = section.get("reservePercent5h") if isinstance(section, dict) else None
+    res_7d = section.get("reservePercent7d") if isinstance(section, dict) else None
     return RunSettings(
-        share_history=RunSettings().share_history if chosen is None else chosen,
-        auto_pick=pick if isinstance(pick, bool) else RunSettings().auto_pick,
+        share_history=default.share_history if chosen is None else chosen,
+        auto_pick=pick if isinstance(pick, bool) else default.auto_pick,
+        fail_closed=fail_closed if isinstance(fail_closed, bool) else default.fail_closed,
+        reserve_percent_5h=(
+            float(res_5h)
+            if isinstance(res_5h, (int, float)) and not isinstance(res_5h, bool) and 0.0 <= float(res_5h) <= 50.0
+            else default.reserve_percent_5h
+        ),
+        reserve_percent_7d=(
+            float(res_7d)
+            if isinstance(res_7d, (int, float)) and not isinstance(res_7d, bool) and 0.0 <= float(res_7d) <= 50.0
+            else default.reserve_percent_7d
+        ),
     )
 
 
@@ -1376,6 +1411,15 @@ def load_notify_settings(backup_root: Path) -> NotifySettings:
             _logger.warning(
                 "settings.json: notify.%s must be a non-empty string, got %r; using %r",
                 key, value, getattr(default, field_name),
+            )
+    step = section.get("spendStepUsd")
+    if step is not None:
+        if isinstance(step, (int, float)) and not isinstance(step, bool) and 0.01 <= float(step) <= 10000.0:
+            values["spend_step_usd"] = float(step)
+        else:
+            _logger.warning(
+                "settings.json: notify.spendStepUsd must be a number in [0.01, 10000], got %r; using %r",
+                step, default.spend_step_usd,
             )
     return NotifySettings(**values)
 
