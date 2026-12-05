@@ -662,7 +662,8 @@ class MenuBarController:
 
         self.updating, self._update_dirty = True, True
         try:
-            version, message = upgrade_quietly(__version__)
+            classic = self.settings.style == "classic" or "--classic" in sys.argv
+            version, message = upgrade_quietly(__version__, classic=classic)
         finally:
             self.updating, self._update_dirty = False, True
         if version is None:
@@ -696,7 +697,10 @@ class MenuBarController:
             # The install's interpreter, not the wrapper app's copy: the new
             # start rebuilds the app from the upgraded install and re-execs.
             python = install_python()
-            os.execv(python, [python, "-m", "ccswap", "menubar"])
+            args = ["-m", "ccswap", "menubar"]
+            if "--classic" in sys.argv:
+                args.append("--classic")
+            os.execv(python, [python, *args])
         self.alert(APP, f"Updated to {version}. Quit and reopen the menu bar to use it.")
 
     # ---- actions (main thread, or the popover's action thread) ----------------

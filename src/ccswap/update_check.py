@@ -376,14 +376,37 @@ def ask_to_upgrade(current_version: str) -> bool:
         return False
 
 
-def upgrade_quietly(current_version: str) -> tuple[str | None, str]:
-    """Run the upgrade without a terminal (the menu bar). Returns the version now
-    on disk when it changed, else None, and a one-line message for the user."""
-    cmd = {"uv": ["uv", "tool", "upgrade", "ccswap"], "pipx": ["pipx", "upgrade", "ccswap"]}.get(
-        _detect_install_method() or ""
-    )
-    if cmd is None or sys.platform == "win32":
+def _uv_menubar_upgrade_command() -> list[str]:
+    # uv tool upgrade syncs the requirements in the receipt. A plain ccswap
+    # receipt drops GUI libraries that were added directly to the environment.
+    receipt = _read_receipt()
+    requirements = receipt.get("requirements")
+    if (
+        receipt.keys() <= {"requirements", "entrypoints", "python"}
+        and isinstance(requirements, list)
+        and len(requirements) == 1
+    ):
+        req = requirements[0]
+        if isinstance(req, dict) and req.get("name") == "ccswap" and req.keys() <= {"name", "specifier"}:
+            cmd = ["uv", "tool", "install", "--upgrade"]
+            if python := receipt.get("python"):
+                cmd.extend(["--python", python])
+            return [*cmd, "ccswap[menubar]" + req.get("specifier", "")]
+    # An install command would replace custom constraints, sources or --with
+    # requirements. Let uv retain them (and any already-recorded extras).
+    return ["uv", "tool", "upgrade", "ccswap"]
+
+
+def upgrade_quietly(current_version: str, *, classic: bool = False) -> tuple[str | None, str]:
+    """Upgrade from the menu and return the version it can restart into."""
+    method = _detect_install_method()
+    if method not in {"uv", "pipx"} or sys.platform == "win32":
         return None, "Update ccswap from a terminal: run `ccswap upgrade`."
+    if method == "uv":
+        cmd = _uv_menubar_upgrade_command()
+    else:
+        cmd = ["pipx", "upgrade", "ccswap"]
+
     try:
         result = subprocess.run(cmd, capture_output=True, text=True, timeout=300, check=False)
     except (OSError, subprocess.SubprocessError) as exc:
@@ -392,7 +415,29 @@ def upgrade_quietly(current_version: str) -> tuple[str | None, str]:
         detail = (result.stderr or result.stdout or "").strip().splitlines()
         return None, f"{' '.join(cmd)} failed: {detail[-1] if detail else f'exit {result.returncode}'}"
     after = _installed_version_on_disk()
-    if after and after != current_version:
+    if not after:
+        return None, "Couldn't verify the installed ccswap version. Check it with `ccswap --version`."
+
+    # The GUI modules already loaded by the menu can outlive their files on
+    # disk. Even a no-op upgrade can prune them. Check the replacement process.
+    probe = "import AppKit, rumps" if classic else (
+        "import AppKit\n"
+        "try:\n"
+        "    import WebKit\n"
+        "except ImportError:\n"
+        "    import rumps"
+    )
+    try:
+        subprocess.run(
+            [install_python(), "-I", "-c", probe],
+            capture_output=True, text=True, timeout=30, check=True,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return None, (
+            f"ccswap {after} is installed, but its menu bar could not start. "
+            f"Reinstall 'ccswap[menubar]' with {method} and your original install options, then reopen it."
+        )
+    if after != current_version:
         return after, f"Updated ccswap to {after}."
     return None, (
         f"ccswap is still at {current_version}. Run `ccswap upgrade` in a terminal "
