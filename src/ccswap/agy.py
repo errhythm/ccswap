@@ -34,7 +34,6 @@ _USAGE_TIMEOUT = 45
 _USAGE_PROMPT = "/usage"
 _POLL_SECONDS = 60
 _ORPHAN_TEMPDIR_GRACE_S = 120.0
-_DEFAULT_SPAWN_RUN = spawn.run
 _CLI_MISSING = (
     "Antigravity CLI is not installed. Install it from "
     "https://antigravity.google/docs/getting-started/"
@@ -646,14 +645,9 @@ class AgyAccountSwitcher:
             try:
                 # A warm-up turn needs no slash commands; /usage is one.
                 extra = [] if prompt == _USAGE_PROMPT else ["--sandbox", "--disable-slash-commands"]
-                runner = (
-                    spawn.run_in_process_group
-                    if spawn.run is _DEFAULT_SPAWN_RUN and sys.platform != "win32"
-                    else spawn.run
-                )
-                result = runner([binary, "-p", prompt, "--output-format", "json", *extra],
-                                cwd=home, env=env, capture_output=True, text=True,
-                                stdin=subprocess.DEVNULL, timeout=timeout)
+                result = spawn.run([binary, "-p", prompt, "--output-format", "json", *extra],
+                                   cwd=home, env=env, capture_output=True, text=True,
+                                   stdin=subprocess.DEVNULL, timeout=timeout)
             except (OSError, subprocess.SubprocessError):
                 failure = "Antigravity usage command failed or timed out"
             finally:

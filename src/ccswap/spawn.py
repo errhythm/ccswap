@@ -41,11 +41,8 @@ holds only until it exits, whether that child is ``ps``, ``security`` or a
 import logging
 import os
 import shutil
-import signal
 import subprocess
 import sys
-import threading
-import time
 from collections.abc import Sequence
 from typing import Any
 
@@ -82,93 +79,6 @@ def run(cmd: Sequence[str], **kwargs: Any) -> subprocess.CompletedProcess[Any]:
         if executable is not None and not _inheritable_fds_above_stdio():
             return subprocess.run([executable, *cmd[1:]], close_fds=False, **kwargs)
     return subprocess.run(cmd, **kwargs)
-
-
-def run_in_process_group(
-    cmd: Sequence[str], **kwargs: Any
-) -> subprocess.CompletedProcess[Any]:
-    """Run ``cmd`` in its own POSIX session and reap lingering descendants on exit.
-
-    Falls back to :func:`run` on Windows.
-    """
-    if sys.platform == "win32":
-        return run(cmd, **kwargs)
-    return _run_in_process_group(cmd, {**kwargs, "start_new_session": True})
-
-
-def _kill_process_group(pgid: int, *, grace_s: float = 0.1) -> None:
-    """Terminate any lingering descendants in ``pgid`` (POSIX only)."""
-    try:
-        os.killpg(pgid, signal.SIGTERM)
-    except (ProcessLookupError, PermissionError, OSError):
-        return
-    deadline = time.monotonic() + grace_s
-    while time.monotonic() < deadline:
-        try:
-            os.killpg(pgid, 0)
-        except ProcessLookupError:
-            return
-        except (PermissionError, OSError):
-            return
-        time.sleep(0.01)
-    try:
-        os.killpg(pgid, signal.SIGKILL)
-    except (ProcessLookupError, PermissionError, OSError):
-        pass
-
-
-def _run_in_process_group(
-    cmd: Sequence[str], kwargs: dict[str, Any]
-) -> subprocess.CompletedProcess[Any]:
-    """Run ``cmd`` in its own POSIX session and reap lingering descendants on exit."""
-    popen_kwargs = dict(kwargs)
-    timeout = popen_kwargs.pop("timeout", None)
-    check = popen_kwargs.pop("check", False)
-    input_data = popen_kwargs.pop("input", None)
-    if popen_kwargs.pop("capture_output", False):
-        if "stdout" in popen_kwargs or "stderr" in popen_kwargs:
-            raise ValueError("stdout and stderr arguments may not be used with capture_output.")
-        popen_kwargs["stdout"] = subprocess.PIPE
-        popen_kwargs["stderr"] = subprocess.PIPE
-    if input_data is not None:
-        if "stdin" in popen_kwargs:
-            raise ValueError("stdin and input arguments may not both be used.")
-        popen_kwargs["stdin"] = subprocess.PIPE
-
-    with subprocess.Popen(cmd, **popen_kwargs) as proc:
-        timed_out = False
-        # A background descendant that inherited stdout or stderr keeps the
-        # pipes open after the command exits, so communicate() would wait out
-        # the whole timeout. Stop the group as soon as the command itself
-        # exits; the pipes then close and the output read finishes.
-        def _stop_group_on_exit() -> None:
-            proc.wait()
-            _kill_process_group(proc.pid, grace_s=0.1)
-
-        threading.Thread(target=_stop_group_on_exit, name="ccswap-spawn-reaper", daemon=True).start()
-        try:
-            stdout, stderr = proc.communicate(input=input_data, timeout=timeout)
-        except subprocess.TimeoutExpired as exc:
-            timed_out = True
-            _kill_process_group(proc.pid, grace_s=0.3)
-            try:
-                proc.communicate(timeout=1.0)
-            except subprocess.TimeoutExpired:
-                proc.kill()
-                proc.communicate()
-            raise exc
-        except BaseException:
-            _kill_process_group(proc.pid, grace_s=0.1)
-            proc.wait()
-            raise
-        finally:
-            if not timed_out:
-                _kill_process_group(proc.pid, grace_s=0.1)
-
-        returncode = proc.returncode
-        if check and returncode:
-            raise subprocess.CalledProcessError(returncode, cmd, output=stdout, stderr=stderr)
-        return subprocess.CompletedProcess(cmd, returncode, stdout, stderr)
 
 
 def _spawn_path_applies(cmd: Any, kwargs: dict[str, Any]) -> bool:

@@ -1824,66 +1824,6 @@ def test_standby_unset_requires_an_account():
         cli._provider_command(providers.get("agy"), ["standby", "--unset"])
 
 
-@pytest.mark.skipif(sys.platform == "win32", reason="POSIX process groups")
-def test_usage_fetch_kills_lingering_grandchild_and_cleans_tempdir(provider, tmp_path, monkeypatch):
-    two_accounts(provider)
-    marker = tmp_path / "grandchild-wrote-after-exit"
-    grandchild = tmp_path / "grandchild.py"
-    grandchild.write_text(
-        "import os, pathlib, time\n"
-        "time.sleep(0.5)\n"
-        f"pathlib.Path({str(marker)!r}).write_text('late')\n"
-        "p = pathlib.Path(os.environ['HOME']) / '.gemini/antigravity-cli/updater'\n"
-        "p.mkdir(parents=True, exist_ok=True)\n"
-        "(p / 'update_status.json').write_text('{}')\n"
-    )
-    script = tmp_path / "fake-agy"
-    script.write_text(
-        f"#!{sys.executable}\n"
-        "import json, subprocess, sys\n"
-        f"subprocess.Popen([sys.executable, {str(grandchild)!r}], "
-        "stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)\n"
-        f"print({json.dumps(quota())!r})\n"
-    )
-    script.chmod(0o700)
-    monkeypatch.setattr(agy.shutil, "which", lambda name: str(script))
-    monkeypatch.setattr(agy.spawn, "run", agy._DEFAULT_SPAWN_RUN)
-
-    result = provider._invoke_usage("1", agy.Credential.parse(auth()), False)
-    assert len(result["scoped"]) == 5
-    time.sleep(0.6)
-    assert not marker.exists()
-    assert list(provider.backup_dir.glob("ccswap-agy-*")) == []
-
-
-@pytest.mark.skipif(sys.platform == "win32", reason="POSIX process groups")
-def test_usage_command_returns_when_background_child_inherits_stdout_and_stderr(tmp_path):
-    """A background child holding the output pipes must not keep a finished command waiting."""
-    marker = tmp_path / "background-wrote-after-exit"
-    background = tmp_path / "background.py"
-    background.write_text(
-        "import pathlib, time\n"
-        "time.sleep(5)\n"
-        f"pathlib.Path({str(marker)!r}).write_text('late')\n"
-    )
-    script = tmp_path / "fake-usage"
-    script.write_text(
-        f"#!{sys.executable}\n"
-        "import subprocess, sys\n"
-        f"subprocess.Popen([sys.executable, {str(background)!r}])\n"
-        "print('done')\n"
-    )
-    script.chmod(0o700)
-
-    started = time.monotonic()
-    result = agy.spawn.run_in_process_group([str(script)], capture_output=True, text=True, timeout=30)
-    assert time.monotonic() - started < 4
-    assert result.returncode == 0, result.stderr
-    assert result.stdout.strip() == "done"
-    time.sleep(0.2)
-    assert not marker.exists()
-
-
 def test_reap_orphan_tempdirs_removes_stale_updater_dirs_and_preserves_protected(provider):
     two_accounts(provider)
     stale_orphan = provider.backup_dir / "ccswap-agy-stale1"
@@ -1949,3 +1889,25 @@ def test_reap_orphan_tempdirs_aborts_when_usage_file_unreadable(provider):
 
     assert removed == 0
     assert stale_orphan.exists()
+
+
+def test_reap_orphan_tempdirs_leaves_symlinks_and_plain_files(provider, tmp_path):
+    two_accounts(provider)
+    old = time.time() - 600
+    target = tmp_path / "outside-target"
+    (target / "keep").mkdir(parents=True)
+    os.utime(target, (old, old))
+    link = provider.backup_dir / "ccswap-agy-link"
+    link.symlink_to(target, target_is_directory=True)
+    os.utime(link, (old, old), follow_symlinks=False)
+    plain = provider.backup_dir / "ccswap-agy-plainfile"
+    plain.write_text("not a dir")
+    os.utime(plain, (old, old))
+
+    with provider._lock():
+        removed = provider._reap_orphan_tempdirs()
+
+    assert removed == 0
+    assert link.is_symlink()
+    assert (target / "keep").is_dir()
+    assert plain.read_text() == "not a dir"
