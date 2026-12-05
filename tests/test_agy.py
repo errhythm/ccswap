@@ -1918,6 +1918,25 @@ def test_agy_stage_session_dir_isolates_token_and_symlinks_t3_state(provider, tm
     assert (staged_cfg / "GEMINI.md").read_text() == "# global instructions\n"
 
 
+def test_agy_stage_session_dir_links_a_relative_gemini_dir_by_absolute_path(provider, tmp_path, monkeypatch):
+    two_accounts(provider)
+    profile = tmp_path / "t3-profile"
+    (profile / "antigravity-acp" / "conversations").mkdir(parents=True)
+    (profile / "antigravity-acp" / "conversations" / "conv1.pb").write_text("history")
+    (profile / "config").mkdir()
+    (profile / "config" / "GEMINI.md").write_text("# rules\n")
+    monkeypatch.chdir(tmp_path)
+
+    stage, _, _ = provider.stage_session_dir(
+        "2", ["acp", "--gemini-dir", "./t3-profile", "--app-data-dir", "antigravity-acp"]
+    )
+    conversations = stage / "antigravity-acp" / "conversations"
+    assert os.path.isabs(os.readlink(conversations))
+    assert (conversations / "conv1.pb").read_text() == "history"
+    assert os.path.isabs(os.readlink(stage / "config"))
+    assert (stage / "config" / "GEMINI.md").read_text() == "# rules\n"
+
+
 def test_agy_stage_session_dir_heals_boilerplate_config_dir(provider, tmp_path):
     two_accounts(provider)
     profile = tmp_path / "t3-profile"

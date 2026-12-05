@@ -1088,8 +1088,10 @@ class AgyAccountSwitcher:
                 i += 1
 
         if gemini_dir_val is not None:
-            src_root = Path(gemini_dir_val)
-            profile_tag = hashlib.sha256(str(src_root.resolve()).encode("utf-8")).hexdigest()[:12]
+            # Absolute, so the staged links resolve from the launch directory
+            # rather than from the link's own parent.
+            src_root = Path(gemini_dir_val).resolve()
+            profile_tag = hashlib.sha256(str(src_root).encode("utf-8")).hexdigest()[:12]
             stage = sessions_root / f"{number}-{slug}-{profile_tag}"
         else:
             src_root = None
