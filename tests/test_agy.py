@@ -1897,15 +1897,21 @@ def test_reap_orphan_tempdirs_removes_stale_updater_dirs_and_preserves_protected
     fresh_orphan = provider.backup_dir / "ccswap-agy-fresh1"
     (fresh_orphan / ".gemini/antigravity-cli/updater").mkdir(parents=True)
 
+    def age_tree(root):
+        # Every entry is past the grace period, so only the guard under test
+        # can keep the tree.
+        for path in sorted(root.rglob("*"), reverse=True):
+            os.utime(path, (old, old))
+        os.utime(root, (old, old))
+
     with_token = provider.backup_dir / "ccswap-agy-withtoken"
     (with_token / agy._RELATIVE_AUTH).parent.mkdir(parents=True)
     (with_token / agy._RELATIVE_AUTH).write_text("{}")
-    for p in (with_token / agy._RELATIVE_AUTH, with_token):
-        os.utime(p, (old, old))
+    age_tree(with_token)
 
     recovery_dir = provider.backup_dir / "ccswap-agy-recovery"
     (recovery_dir / ".gemini/antigravity-cli/updater").mkdir(parents=True)
-    os.utime(recovery_dir, (old, old))
+    age_tree(recovery_dir)
     provider._write(
         provider.backup_dir / "usage-1.json",
         {
