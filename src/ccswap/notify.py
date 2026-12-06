@@ -162,13 +162,13 @@ class EventNotifier:
         return cls(settings, provider) if settings.command else None
 
     def wants(self, event) -> bool:
-        kind = getattr(event, "alert_kind", event.kind)
+        kind = event.kind
         if not self.command or kind not in self.kinds:
             return False
         return not getattr(event, "dry_run", False)
 
     def _first_in_window(self, event, message: str) -> bool:
-        kind = getattr(event, "alert_kind", event.kind)
+        kind = event.kind
         if kind not in _REPEATING:
             return True
         key = (kind, re.sub(r"\d+", "#", message))
@@ -186,7 +186,7 @@ class EventNotifier:
         try:
             if not self.wants(event):
                 return
-            kind = getattr(event, "alert_kind", event.kind)
+            kind = event.kind
             message = event.human()
             if not self._first_in_window(event, message):
                 return

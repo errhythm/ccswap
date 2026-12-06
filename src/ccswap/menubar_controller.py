@@ -46,7 +46,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Callable
 
-from ccswap import launch_agent, oauth, subscription
+from ccswap import launch_agent, notify, oauth, subscription
 from ccswap.exceptions import ClaudeSwitchError, CredentialReadError, LockError
 from ccswap.json_output import provider_entry, usage_row_fields
 from ccswap.menubar import (
@@ -597,6 +597,8 @@ class MenuBarController:
                 self.notify(APP, "Quota about to go unused", ev.human(self.quota_display))
             elif kind == "config-warning":
                 self.notify(APP, "Configuration warning", ev.human())
+            elif kind in ("spend-active", "spend-increase"):
+                self.notify(APP, notify.event_title(kind, pid), ev.human())
             elif kind == "error":
                 # A failed tick; the engine retries itself, so say it once per
                 # distinct message, then stay quiet for a while.

@@ -252,12 +252,11 @@ def test_title_names_the_provider():
 
 
 def test_spend_alerts_bypass_hourly_dedup_and_format_unlimited():
-    from ccswap.autoswitch import SpendAlertEvent
+    from ccswap.autoswitch import SpendActiveEvent, SpendAlertEvent, SpendIncreaseEvent
 
     clock = FakeClock()
     n, rec = _notifier(events="spend-active,spend-increase", clock=clock)
-    ev1 = SpendAlertEvent(
-        alert_kind="spend-active",
+    ev1 = SpendActiveEvent(
         account={"number": 1, "email": "a@example.com"},
         used=2.50,
         limit=None,
@@ -265,8 +264,7 @@ def test_spend_alerts_bypass_hourly_dedup_and_format_unlimited():
         delta=2.50,
         unlimited=True,
     )
-    ev2 = SpendAlertEvent(
-        alert_kind="spend-increase",
+    ev2 = SpendIncreaseEvent(
         account={"number": 1, "email": "a@example.com"},
         used=8.00,
         limit=None,
@@ -274,8 +272,7 @@ def test_spend_alerts_bypass_hourly_dedup_and_format_unlimited():
         delta=5.50,
         unlimited=True,
     )
-    ev3 = SpendAlertEvent(
-        alert_kind="spend-increase",
+    ev3 = SpendIncreaseEvent(
         account={"number": 1, "email": "a@example.com"},
         used=15.00,
         limit=None,
@@ -295,10 +292,22 @@ def test_spend_alerts_bypass_hourly_dedup_and_format_unlimited():
     ]
     assert "unlimited" in rec.calls[0][2]["CCSWAP_MESSAGE"]
     assert rec.calls[2][1]["used"] == 15.0
+    # The stream contract: every event line carries schemaVersion and ts.
+    assert {"schemaVersion", "ts"} <= rec.calls[0][1].keys()
+
+
+def test_spend_alert_uses_the_account_currency():
+    from ccswap.autoswitch import SpendIncreaseEvent
+
+    ev = SpendIncreaseEvent(
+        account={"number": 2, "email": ""}, used=12.0, limit=40.0, currency="EUR", delta=6.0,
+    )
+    assert ev.kind == "spend-increase"
+    assert ev.human() == "extra usage increased on Account-2: +EUR 6.00 (total EUR 12.00, EUR 40.00 cap)"
 
 
 def test_spend_alerts_are_included_in_default_events():
-    from ccswap.autoswitch import SpendAlertEvent
+    from ccswap.autoswitch import SpendActiveEvent, SpendAlertEvent, SpendIncreaseEvent
 
     defaults = parse_event_kinds(NOTIFY_DEFAULT_EVENTS)
     assert "spend-active" in defaults
@@ -306,8 +315,7 @@ def test_spend_alerts_are_included_in_default_events():
 
     n, rec = _notifier()
     n.handle(
-        SpendAlertEvent(
-            alert_kind="spend-active",
+        SpendActiveEvent(
             account={"number": 1, "email": "a@example.com"},
             used=1.25,
             limit=50.0,
@@ -316,8 +324,7 @@ def test_spend_alerts_are_included_in_default_events():
         )
     )
     n.handle(
-        SpendAlertEvent(
-            alert_kind="spend-increase",
+        SpendIncreaseEvent(
             account={"number": 1, "email": "a@example.com"},
             used=6.50,
             limit=50.0,

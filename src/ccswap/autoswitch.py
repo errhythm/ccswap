@@ -558,20 +558,14 @@ class ErrorEvent(AutoSwitchEvent):
 
 @dataclass(frozen=True)
 class SpendAlertEvent(AutoSwitchEvent):
-    """Extra usage spend began (``spend-active``) or jumped by a configured step
-    (``spend-increase``) on an account."""
+    """Base for the extra usage spend alerts below; each subclass sets ``kind``."""
 
-    kind: ClassVar[str] = "spend-increase"
-    alert_kind: str
     account: dict
     used: float
     limit: float | None
     currency: str
     delta: float
     unlimited: bool = False
-
-    def to_json(self) -> dict:
-        return {"event": self.alert_kind, **self._fields()}
 
     def _fields(self) -> dict:
         return {
@@ -587,13 +581,28 @@ class SpendAlertEvent(AutoSwitchEvent):
         who = f"Account-{self.account.get('number')}"
         if self.account.get("email"):
             who += f" ({self.account['email']})"
-        cap = "unlimited" if self.unlimited or self.limit is None else f"${self.limit:,.2f} cap"
-        if self.alert_kind == "spend-active":
-            return f"extra usage active on {who}: ${self.used:,.2f} spent ({cap})"
+        sym = "$" if self.currency == "USD" else f"{self.currency} "
+        cap = "unlimited" if self.unlimited or self.limit is None else f"{sym}{self.limit:,.2f} cap"
+        if self.kind == "spend-active":
+            return f"extra usage active on {who}: {sym}{self.used:,.2f} spent ({cap})"
         return (
-            f"extra usage increased on {who}: +${self.delta:,.2f} "
-            f"(total ${self.used:,.2f}, {cap})"
+            f"extra usage increased on {who}: +{sym}{self.delta:,.2f} "
+            f"(total {sym}{self.used:,.2f}, {cap})"
         )
+
+
+@dataclass(frozen=True)
+class SpendActiveEvent(SpendAlertEvent):
+    """Extra usage spend began on an account (0 -> >0)."""
+
+    kind: ClassVar[str] = "spend-active"
+
+
+@dataclass(frozen=True)
+class SpendIncreaseEvent(SpendAlertEvent):
+    """An account's extra usage spend rose by at least ``notify.spendStepUsd``."""
+
+    kind: ClassVar[str] = "spend-increase"
 
 
 @dataclass(frozen=True)
@@ -1395,10 +1404,13 @@ class AutoSwitchEngine:
                         dirty = True
                         continue
                     prev, prev_fetched = prev_entry
+                    # Another engine's older cached reading must never move the
+                    # baseline: rewinding it duplicates an alert, and comparing a
+                    # pre-reset reading to a post-reset baseline fakes one.
+                    if fetched_f is not None and prev_fetched is not None and fetched_f < prev_fetched:
+                        continue
                     if used_f < prev:
-                        # Ignore an older cached reading from another engine so it
-                        # never rewinds the baseline and causes a duplicate alert.
-                        if fetched_f is not None and prev_fetched is not None and fetched_f <= prev_fetched:
+                        if fetched_f is not None and prev_fetched is not None and fetched_f == prev_fetched:
                             continue
                         # Billing cycle reset.
                         book[key] = record
@@ -1411,8 +1423,7 @@ class AutoSwitchEngine:
                         book[key] = record
                         dirty = True
                         events.append(
-                            SpendAlertEvent(
-                                alert_kind="spend-active",
+                            SpendActiveEvent(
                                 account=ref,
                                 used=used_f,
                                 limit=limit,
@@ -1425,8 +1436,7 @@ class AutoSwitchEngine:
                         book[key] = record
                         dirty = True
                         events.append(
-                            SpendAlertEvent(
-                                alert_kind="spend-increase",
+                            SpendIncreaseEvent(
                                 account=ref,
                                 used=used_f,
                                 limit=limit,

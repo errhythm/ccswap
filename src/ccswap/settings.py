@@ -527,7 +527,7 @@ SETTING_SPECS: dict[str, SettingSpec] = {
         ),
         SettingSpec(
             "notify", "spendStepUsd", "spend_step_usd", "float", 0.01, 10000.0,
-            help="Dollar increase per account that triggers a spend-increase notification",
+            help="Spend increase per account, in the account's billing currency, that triggers a spend-increase notification",
         ),
         SettingSpec(
             "updates", "check", "check", "bool",

@@ -9330,7 +9330,7 @@ class TestCreditFallback:
 
 class TestSpendAlerts:
     def test_emits_spend_active_then_step_increases(self, temp_home):
-        from ccswap.autoswitch import SpendAlertEvent
+        from ccswap.autoswitch import SpendActiveEvent, SpendAlertEvent, SpendIncreaseEvent
         from ccswap.settings import set_setting
 
         h = EngineHarness(temp_home)
@@ -9354,7 +9354,7 @@ class TestSpendAlerts:
         h.tick_with_usage({"1": u(2.50), "2": _usage(10.0)})
         spend_events = [e for e in h.events if isinstance(e, SpendAlertEvent)]
         assert len(spend_events) == 1
-        assert spend_events[-1].alert_kind == "spend-active"
+        assert spend_events[-1].kind == "spend-active"
         assert spend_events[-1].used == 2.50
 
         # 2.50 -> 4.00 (< $5 step) -> silent
@@ -9365,12 +9365,12 @@ class TestSpendAlerts:
         h.tick_with_usage({"1": u(8.00), "2": _usage(10.0)})
         spend_events = [e for e in h.events if isinstance(e, SpendAlertEvent)]
         assert len(spend_events) == 2
-        assert spend_events[-1].alert_kind == "spend-increase"
+        assert spend_events[-1].kind == "spend-increase"
         assert spend_events[-1].used == 8.00
         assert spend_events[-1].unlimited is True
 
     def test_persists_baseline_across_once_invocations_and_dedupes_engines(self, temp_home):
-        from ccswap.autoswitch import SpendAlertEvent
+        from ccswap.autoswitch import SpendActiveEvent, SpendAlertEvent, SpendIncreaseEvent
         from ccswap.settings import set_setting
         from ccswap.usage_store import UsageEntry
 
@@ -9398,7 +9398,7 @@ class TestSpendAlerts:
         h.tick_with_usage({"1": u(2.50), "2": _usage(10.0)})
         spend_events = [e for e in h.events if isinstance(e, SpendAlertEvent)]
         assert len(spend_events) == 1
-        assert spend_events[0].alert_kind == "spend-active"
+        assert spend_events[0].kind == "spend-active"
 
         # Second engine (e.g. menu bar alongside daemon) seeing the same reading
         # must NOT emit a duplicate spend-active alert.
@@ -9412,11 +9412,11 @@ class TestSpendAlerts:
         )
         second._check_spend_alerts(
             {"1": u(2.50)},
-            entries={"1": UsageEntry(last_good=u(2.50), fetched_at=100.0)},
+            entries={"1": UsageEntry(last_good=u(2.50), fetched_at=h.clock.now)},
         )
         assert not [e for e in second_events if isinstance(e, SpendAlertEvent)]
 
-        # Fresh engine ticks to $8.00 (fetchedAt=200): fires spend-increase once.
+        # Fresh engine ticks to $8.00 (fetchedAt=now+200): fires spend-increase once.
         first_events: list = []
         first = AutoSwitchEngine(
             h.switcher,
@@ -9427,18 +9427,36 @@ class TestSpendAlerts:
         )
         first._check_spend_alerts(
             {"1": u(8.00)},
-            entries={"1": UsageEntry(last_good=u(8.00), fetched_at=200.0)},
+            entries={"1": UsageEntry(last_good=u(8.00), fetched_at=h.clock.now + 200)},
         )
-        assert [e.alert_kind for e in first_events if isinstance(e, SpendAlertEvent)] == ["spend-increase"]
+        assert [e.kind for e in first_events if isinstance(e, SpendAlertEvent)] == ["spend-increase"]
 
-        # Menu bar ticking right after with an older cached reading ($2.50 at t=150)
+        # Menu bar ticking right after with an older cached reading ($2.50 at now+150)
         # must neither emit nor rewind the baseline to trigger a repeat at $8.00.
         second._check_spend_alerts(
             {"1": u(2.50)},
-            entries={"1": UsageEntry(last_good=u(2.50), fetched_at=150.0)},
+            entries={"1": UsageEntry(last_good=u(2.50), fetched_at=h.clock.now + 150)},
         )
         second._check_spend_alerts(
             {"1": u(8.00)},
-            entries={"1": UsageEntry(last_good=u(8.00), fetched_at=200.0)},
+            entries={"1": UsageEntry(last_good=u(8.00), fetched_at=h.clock.now + 200)},
         )
         assert not [e for e in second_events if isinstance(e, SpendAlertEvent)]
+
+
+def test_spend_alert_ignores_a_pre_reset_reading_older_than_the_baseline(temp_home):
+    """After a billing reset one engine stores $0; another engine's older cached
+    $40 reading must not be compared against it and fake a spend-active."""
+    from ccswap.autoswitch import SpendAlertEvent
+    from ccswap.usage_store import UsageEntry
+
+    h = EngineHarness(temp_home)
+    h.seed(1, "a@example.com")
+    spend = lambda used: {"spend": {"used": used, "limit": 100.0, "pct": used, "currency": "USD"}}
+    events: list = []
+    engine = AutoSwitchEngine(
+        h.switcher, h.settings, on_event=events.append, state_path=h.engine.state_path, clock=h.clock
+    )
+    engine._check_spend_alerts({"1": spend(0.0)}, entries={"1": UsageEntry(last_good=spend(0.0), fetched_at=300.0)})
+    engine._check_spend_alerts({"1": spend(40.0)}, entries={"1": UsageEntry(last_good=spend(40.0), fetched_at=100.0)})
+    assert not [e for e in events if isinstance(e, SpendAlertEvent)]
