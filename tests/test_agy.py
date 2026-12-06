@@ -1822,3 +1822,92 @@ def test_standby_survives_the_capture_every_switch_performs(provider):
 def test_standby_unset_requires_an_account():
     with pytest.raises(SystemExit):
         cli._provider_command(providers.get("agy"), ["standby", "--unset"])
+
+
+def test_reap_orphan_tempdirs_removes_stale_updater_dirs_and_preserves_protected(provider):
+    two_accounts(provider)
+    stale_orphan = provider.backup_dir / "ccswap-agy-stale1"
+    (stale_orphan / ".gemini/antigravity-cli/updater").mkdir(parents=True)
+    status_file = stale_orphan / ".gemini/antigravity-cli/updater/update_status.json"
+    status_file.write_text('{"success": true}')
+    old = time.time() - 600
+    for p in (status_file, status_file.parent, stale_orphan / ".gemini/antigravity-cli", stale_orphan / ".gemini", stale_orphan):
+        os.utime(p, (old, old))
+
+    fresh_orphan = provider.backup_dir / "ccswap-agy-fresh1"
+    (fresh_orphan / ".gemini/antigravity-cli/updater").mkdir(parents=True)
+
+    def age_tree(root):
+        # Every entry is past the grace period, so only the guard under test
+        # can keep the tree.
+        for path in sorted(root.rglob("*"), reverse=True):
+            os.utime(path, (old, old))
+        os.utime(root, (old, old))
+
+    with_token = provider.backup_dir / "ccswap-agy-withtoken"
+    (with_token / agy._RELATIVE_AUTH).parent.mkdir(parents=True)
+    (with_token / agy._RELATIVE_AUTH).write_text("{}")
+    age_tree(with_token)
+
+    recovery_dir = provider.backup_dir / "ccswap-agy-recovery"
+    (recovery_dir / ".gemini/antigravity-cli/updater").mkdir(parents=True)
+    age_tree(recovery_dir)
+    provider._write(
+        provider.backup_dir / "usage-1.json",
+        {
+            "lastGood": None,
+            "fetchedAt": None,
+            "attemptedAt": None,
+            "error": None,
+            "recovery": {
+                "kind": "refresh-persistence",
+                "path": str((recovery_dir / agy._RELATIVE_AUTH).absolute()),
+            },
+        },
+    )
+
+    with provider._lock():
+        removed = provider._reap_orphan_tempdirs()
+
+    assert removed == 1
+    assert not stale_orphan.exists()
+    assert fresh_orphan.exists()
+    assert with_token.exists()
+    assert recovery_dir.exists()
+
+
+def test_reap_orphan_tempdirs_aborts_when_usage_file_unreadable(provider):
+    two_accounts(provider)
+    stale_orphan = provider.backup_dir / "ccswap-agy-stale2"
+    stale_orphan.mkdir()
+    old = time.time() - 600
+    os.utime(stale_orphan, (old, old))
+    (provider.backup_dir / "usage-1.json").write_text("{not valid json")
+
+    with provider._lock():
+        removed = provider._reap_orphan_tempdirs()
+
+    assert removed == 0
+    assert stale_orphan.exists()
+
+
+def test_reap_orphan_tempdirs_leaves_symlinks_and_plain_files(provider, tmp_path):
+    two_accounts(provider)
+    old = time.time() - 600
+    target = tmp_path / "outside-target"
+    (target / "keep").mkdir(parents=True)
+    os.utime(target, (old, old))
+    link = provider.backup_dir / "ccswap-agy-link"
+    link.symlink_to(target, target_is_directory=True)
+    os.utime(link, (old, old), follow_symlinks=False)
+    plain = provider.backup_dir / "ccswap-agy-plainfile"
+    plain.write_text("not a dir")
+    os.utime(plain, (old, old))
+
+    with provider._lock():
+        removed = provider._reap_orphan_tempdirs()
+
+    assert removed == 0
+    assert link.is_symlink()
+    assert (target / "keep").is_dir()
+    assert plain.read_text() == "not a dir"
