@@ -44,6 +44,7 @@ from ccswap.fsutil import atomic_write_bytes
 LABEL = "com.ccswap.menubar"
 AUTO_LABEL = "com.ccswap.auto"
 HUB_LABEL = "com.ccswap.hub"
+GUARD_LABEL = "com.ccswap.guard"
 
 # Label -> (subcommand args, launchd ProcessType). A menu bar owner is a UI process;
 # Background would have launchd apply throttled I/O and CPU bands to it. The
@@ -53,6 +54,7 @@ _SERVICES = {
     LABEL: (("menubar",), "Interactive"),
     AUTO_LABEL: (("auto",), "Background"),
     HUB_LABEL: (("hub", "serve"), "Background"),
+    GUARD_LABEL: (("guard", "serve"), "Background"),
 }
 
 # launchd's default PATH is /usr/bin:/bin:/usr/sbin:/sbin, which covers
@@ -162,8 +164,8 @@ def _path_env(program: list[str]) -> str:
 def _forwarded_env(label: str, env: Mapping[str, str]) -> dict[str, str]:
     """Allowlisted variables of ``env`` for the agent."""
     forwarded = {k: env[k] for k in _FORWARDED_ENV_KEYS if k in env}
-    if label in (AUTO_LABEL, HUB_LABEL):
-        # Both read the installing shell's Claude profile; the hub reads its
+    if label in (AUTO_LABEL, HUB_LABEL, GUARD_LABEL):
+        # All three read the installing shell's Claude profile; the hub reads its
         # Codex home too.
         keys = _AUTO_FORWARDED_ENV_KEYS + (("CODEX_HOME",) if label == HUB_LABEL else ())
         # Inside `ccswap run` the config dir is a throwaway profile under

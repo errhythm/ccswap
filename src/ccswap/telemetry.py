@@ -41,7 +41,7 @@ COMMANDS = frozenset({
     "help", "import", "import-usage", "list", "map", "menubar", "move", "purge",
     "remove", "status", "swap", "switch", "tui", "unclaimed", "unmap", "upgrade", "watch",
 })
-_SILENT = frozenset({"run", "statusline", "hub"})
+_SILENT = frozenset({"run", "statusline", "hub", "guard"})
 PROVIDERS = ("claude", "codex", "agy")
 ROSTERS = {"claude": "sequence.json", "codex": "codex/sequence.json", "agy": "agy/accounts.json"}
 PROMPT = (

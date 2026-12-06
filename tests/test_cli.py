@@ -934,6 +934,16 @@ class TestRunCommand:
         )
         assert "alias <num|email>" in result.stdout
 
+    def test_main_help_mentions_guard(self):
+        result = subprocess.run(
+            [sys.executable, "-m", "ccswap", "--help"],
+            capture_output=True,
+            text=True,
+            env=_subprocess_env(),
+        )
+        assert "guard serve" in result.stdout
+        assert "guard status" in result.stdout
+
     def test_session_error_exits_cleanly(self, capsys):
         class FailingSessionManager:
             def __init__(self, switcher):
