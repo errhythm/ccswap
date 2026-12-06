@@ -49,12 +49,13 @@ GUARD_LABEL = "com.ccswap.guard"
 # Label -> (subcommand args, launchd ProcessType). A menu bar owner is a UI process;
 # Background would have launchd apply throttled I/O and CPU bands to it. The
 # auto-switch loop sleeps between polls and has nobody waiting on it, so
-# Background is what it wants.
+# Background is what it wants. The guard proxy sits in front of every Claude
+# request, so it must not be throttled either.
 _SERVICES = {
     LABEL: (("menubar",), "Interactive"),
     AUTO_LABEL: (("auto",), "Background"),
     HUB_LABEL: (("hub", "serve"), "Background"),
-    GUARD_LABEL: (("guard", "serve"), "Background"),
+    GUARD_LABEL: (("guard", "serve"), "Standard"),
 }
 
 # launchd's default PATH is /usr/bin:/bin:/usr/sbin:/sbin, which covers

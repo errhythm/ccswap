@@ -52,6 +52,7 @@ DEFAULT_UPSTREAM = "https://api.anthropic.com"
 _DEFAULT_RESET_FALLBACK_S = 300.0
 _STREAM_CHUNK_BYTES = 8192
 _UPSTREAM_TIMEOUT_S = 300.0
+MISS_RESCAN_S = 10.0
 _HOP_BY_HOP = frozenset({
     "connection",
     "keep-alive",
@@ -250,8 +251,13 @@ class AccountTokenResolver:
         self.backup_root = backup_root or paths.get_backup_root()
         self._store = CredentialStore(_GuardStoreHost(self.backup_root))
         self._lock = threading.Lock()
+        # Held only while a rescan runs, so mapped tokens never wait on Keychain reads.
+        self._refresh_lock = threading.Lock()
         self._token_to_account: dict[str, str] = {}
         self._seq_stat: tuple[int, int, int] | None = None
+        self._refreshed = False
+        self._misses: dict[str, float] = {}  # token hash -> when a rescan last missed it
+        self._clock = time.monotonic
 
     def _sequence_stat(self) -> tuple[int, int, int] | None:
         try:
@@ -268,14 +274,12 @@ class AccountTokenResolver:
             return None
         return data if isinstance(data, dict) else None
 
-    def _refresh_locked(self) -> None:
+    def _build_map(self, previous: dict[str, str]) -> tuple[dict[str, str], tuple[int, int, int] | None]:
         seq_stat = self._sequence_stat()
         data = self._read_sequence()
         accounts = data.get("accounts") if isinstance(data, dict) else None
         if not isinstance(accounts, dict) or not accounts:
-            self._token_to_account = {}
-            self._seq_stat = seq_stat
-            return
+            return {}, seq_stat
 
         slot_keys: dict[str, str] = {}
         new_map: dict[str, str] = {}
@@ -345,8 +349,8 @@ class AccountTokenResolver:
             except Exception:
                 active_creds = None
             atok = _extract_credential_token(active_creds)
-            if atok:
-                new_map[_token_hash(atok)] = slot_keys[active_slot]
+            if atok and _read_active_claude_identity() == active_identity:
+                new_map.setdefault(_token_hash(atok), slot_keys[active_slot])
 
         # Also check an active managed API-key slot (which has no oauthAccount).
         active_num = data.get("activeAccountNumber") if isinstance(data, dict) else None
@@ -368,12 +372,24 @@ class AccountTokenResolver:
 
         # Preserve prior-generation mappings only for accounts still in sequence.json.
         active_account_keys = set(slot_keys.values())
-        for th, ak in self._token_to_account.items():
+        for th, ak in previous.items():
             if ak in active_account_keys and th not in new_map:
                 new_map[th] = ak
 
-        self._token_to_account = new_map
-        self._seq_stat = seq_stat
+        return new_map, seq_stat
+
+    def _settled(self, th: str) -> tuple[bool, str | None]:
+        """Under ``_lock``: (answer known without a rescan, account or None)."""
+        if self._sequence_stat() != self._seq_stat or not self._refreshed:
+            return False, None
+        hit = self._token_to_account.get(th)
+        if hit is not None:
+            return True, hit
+        # A token that already missed rescans at most once per MISS_RESCAN_S, so a
+        # stray token can't turn every request into Keychain reads. A new token
+        # (e.g. one Claude Code just refreshed) still rescans right away.
+        missed_at = self._misses.get(th)
+        return missed_at is not None and self._clock() - missed_at < MISS_RESCAN_S, None
 
     def resolve(self, raw_token: str | None) -> str | None:
         """Return the account key for ``raw_token``, or ``None`` if unmapped."""
@@ -381,11 +397,26 @@ class AccountTokenResolver:
             return None
         th = _token_hash(raw_token)
         with self._lock:
-            seq_stat = self._sequence_stat()
-            if seq_stat == self._seq_stat and th in self._token_to_account:
-                return self._token_to_account[th]
-            self._refresh_locked()
-            return self._token_to_account.get(th)
+            known, hit = self._settled(th)
+            if known:
+                return hit
+        with self._refresh_lock:
+            with self._lock:  # another thread may have just rescanned
+                known, hit = self._settled(th)
+                if known:
+                    return hit
+                previous = dict(self._token_to_account)
+            new_map, seq_stat = self._build_map(previous)
+            with self._lock:
+                self._token_to_account = new_map
+                self._seq_stat = seq_stat
+                self._refreshed = True
+                now = self._clock()
+                self._misses = {h: t for h, t in self._misses.items() if now - t < MISS_RESCAN_S}
+                hit = new_map.get(th)
+                if hit is None:
+                    self._misses[th] = now
+                return hit
 
 
 def _parse_epoch_header(value: str | None) -> float | None:
@@ -771,6 +802,10 @@ class GuardState:
             _logger.debug("guard failed to persist state", exc_info=True)
 
 
+class _BadRequest(ValueError):
+    """The client's request body can't be parsed."""
+
+
 def _read_request_body(handler: BaseHTTPRequestHandler) -> bytes:
     te = (handler.headers.get("Transfer-Encoding") or "").lower()
     if "chunked" in te:
@@ -782,7 +817,10 @@ def _read_request_body(handler: BaseHTTPRequestHandler) -> bytes:
             size_hex = line.split(b";", 1)[0].strip()
             if not size_hex:
                 continue
-            size = int(size_hex, 16)
+            try:
+                size = int(size_hex, 16)
+            except ValueError:
+                raise _BadRequest("malformed chunk size") from None
             if size == 0:
                 # Consume trailing headers + CRLF.
                 while True:
@@ -854,7 +892,7 @@ def make_handler(
 
             raw_token = extract_request_token(self.headers)
             account_id = resolver_fn(raw_token) if raw_token else None
-            if not account_id:
+            if not account_id and _is_messages_post(self.command, self.path):
                 self._send_json(
                     403,
                     {
@@ -862,9 +900,11 @@ def make_handler(
                         "error": {
                             "type": "permission_error",
                             "message": (
-                                "ccswap guard refused this request: auth token could not be "
-                                "mapped to any managed ccswap account. Run `ccswap add` to "
-                                "register the account."
+                                "ccswap guard refused this request: its auth token doesn't match "
+                                "any managed ccswap account. If you just logged in, run "
+                                "`ccswap add` to register the account; if it's already added, "
+                                "check that the guard can read its credentials (Keychain "
+                                "unlocked) and retry."
                             ),
                         },
                     },
@@ -899,7 +939,14 @@ def make_handler(
                     )
                     return
 
-            body = _read_request_body(self)
+            try:
+                body = _read_request_body(self)
+            except _BadRequest as exc:
+                self._send_json(
+                    400,
+                    {"type": "error", "error": {"type": "invalid_request_error", "message": f"ccswap guard: {exc}"}},
+                )
+                return
             out_headers: dict[str, str] = {}
             for k, v in self.headers.items():
                 if k.lower() in _HOP_BY_HOP or k.lower() == "content-length":

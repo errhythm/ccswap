@@ -447,7 +447,7 @@ def test_refreshed_oauth_token_stays_blocked_and_unmapped_token_refused(temp_hom
         s4, h4, b4 = _req(px_port, "POST", "/v1/messages", token="sk-ant-oat01-unknown", body=b"{}")
         assert s4 == 403
         assert h4["x-ccswap-guard-refused"] == "true"
-        assert "mapped" in json.loads(b4)["error"]["message"].lower()
+        assert "managed ccswap account" in json.loads(b4)["error"]["message"]
         assert len(ustate.calls) == 2
 
         # 5) Missing auth header -> refused with 403, NOT forwarded.
@@ -794,3 +794,86 @@ def test_ipv6_loopback_uses_ipv6_server_and_brackets_urls(temp_home: Path, monke
     finally:
         srv.shutdown()
         srv.server_close()
+
+
+def test_unmapped_token_passes_through_non_message_endpoints(proxy_env):
+    # Only message POSTs need an account; a login not yet added keeps working elsewhere.
+    port, ustate, _, _, _ = proxy_env
+    status, hdrs, _ = _req(port, "GET", "/v1/models", token="sk-ant-oat01-unknown")
+    assert status == 200
+    assert "x-ccswap-guard-refused" not in hdrs
+    assert len(ustate.calls) == 1
+
+
+def test_malformed_chunk_size_returns_400(proxy_env):
+    import socket
+
+    port, ustate, _, _, _ = proxy_env
+    with socket.create_connection(("127.0.0.1", port), timeout=5) as sock:
+        sock.sendall(
+            b"POST /v1/models HTTP/1.1\r\nHost: x\r\nAuthorization: Bearer tok\r\n"
+            b"Transfer-Encoding: chunked\r\n\r\nzz\r\nabc\r\n0\r\n\r\n"
+        )
+        reply = sock.recv(4096)
+    assert reply.split(b"\r\n", 1)[0].endswith(b"400 Bad Request")
+    assert ustate.calls == []
+
+
+def _resolver_with_accounts(tmp_path: Path):
+    (tmp_path / "sequence.json").write_text(
+        json.dumps({
+            "activeAccountNumber": 1,
+            "accounts": {
+                "1": {"email": "alice@example.com", "organizationUuid": "org-1"},
+                "2": {"email": "bob@example.com", "organizationUuid": "org-2"},
+            },
+        }),
+        encoding="utf-8",
+    )
+    return guard.AccountTokenResolver(tmp_path)
+
+
+def test_resolver_rescans_a_repeated_miss_at_most_once_per_window(tmp_path: Path, monkeypatch):
+    resolver = _resolver_with_accounts(tmp_path)
+    now = [100.0]
+    resolver._clock = lambda: now[0]
+    builds: list[int] = []
+
+    def build(previous):
+        builds.append(1)
+        return {}, resolver._sequence_stat()
+
+    monkeypatch.setattr(resolver, "_build_map", build)
+    assert resolver.resolve("stray") is None
+    assert resolver.resolve("stray") is None
+    assert len(builds) == 1  # a repeated miss inside the window doesn't rescan
+    assert resolver.resolve("just-refreshed") is None
+    assert len(builds) == 2  # a new token always gets a rescan
+    now[0] += guard.MISS_RESCAN_S + 1
+    assert resolver.resolve("stray") is None
+    assert len(builds) == 3
+
+
+def test_active_credential_never_remaps_a_backup_token(tmp_path: Path, monkeypatch):
+    from types import SimpleNamespace
+
+    resolver = _resolver_with_accounts(tmp_path)
+    creds = lambda tok: json.dumps({"claudeAiOauth": {"accessToken": tok, "refreshToken": "r"}})
+    backups = {"1": creds("tok-alice"), "2": creds("tok-bob")}
+    store = resolver._store
+    monkeypatch.setattr(store, "_read_account_credentials", lambda slot, email, cached=False: backups[slot])
+    monkeypatch.setattr(store, "_read_previous_backup", lambda slot, email: "")
+    active = {"tok": "tok-bob"}
+    monkeypatch.setattr(store, "_read_active_credentials", lambda: SimpleNamespace(value=creds(active["tok"])))
+    identities = iter([("alice@example.com", "org-1")] * 2)
+    monkeypatch.setattr(guard, "_read_active_claude_identity", lambda: next(identities))
+
+    # Mid-switch: .claude.json still says Alice, the Keychain already holds Bob's token.
+    new_map, _ = resolver._build_map({})
+    assert new_map[guard._token_hash("tok-bob")] == guard.account_key("bob@example.com", "org-2")
+
+    # A token read while the active identity changed is not mapped at all.
+    active["tok"] = "tok-new"
+    identities = iter([("alice@example.com", "org-1"), ("bob@example.com", "org-2")])
+    new_map, _ = resolver._build_map({})
+    assert guard._token_hash("tok-new") not in new_map
