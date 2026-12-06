@@ -1016,6 +1016,161 @@ def _print_provider_list(switcher, json_output: bool = False, sort: str | None =
         print(json.dumps(switcher.list_payload(sort), indent=2))
 
 
+def _exec_agy(tail: list[str], env_updates: dict[str, str]) -> None:
+    """Replace this process with ``agy`` (or run as a child on Windows)."""
+    import shutil
+
+    binary = shutil.which("agy")
+    if binary is None and Path("/opt/homebrew/bin/agy").is_file():
+        binary = "/opt/homebrew/bin/agy"
+    if binary is None:
+        raise ClaudeSwitchError(
+            "Antigravity CLI ('agy') was not found on PATH."
+        )
+    env = dict(os.environ)
+    env.update(env_updates)
+    if sys.platform == "win32":
+        from ccswap import spawn
+
+        result = spawn.run([binary, *tail], env=env)
+        sys.exit(result.returncode)
+    os.execvpe(binary, [binary, *tail], env)
+
+
+def _agy_run_command(argv: list[str]) -> None:
+    """Handle ``ccswap agy run [NUM|EMAIL] [flags] [-- <agy args>]``."""
+    if "--" in argv:
+        split = argv.index("--")
+        head, tail = list(argv[:split]), list(argv[split + 1 :])
+    else:
+        head, tail = list(argv), []
+    # Strip the leading 'run' verb token while keeping any options around it.
+    for idx, token in enumerate(head):
+        if token == "run":
+            head.pop(idx)
+            break
+
+    parser = argparse.ArgumentParser(
+        prog=f"{_prog_name()} agy run",
+        description=(
+            "Launch Antigravity CLI ('agy') with an isolated per-account token "
+            "profile while preserving shared conversation state."
+        ),
+    )
+    parser.add_argument(
+        "account",
+        nargs="?",
+        metavar="NUM|EMAIL",
+        help="Saved Antigravity account to run (number or email).",
+    )
+    parser.add_argument(
+        "--auto-pick",
+        action="store_true",
+        help="Pick the least-busy Antigravity account with headroom under the autoswitch threshold.",
+    )
+    parser.add_argument(
+        "--fail-closed",
+        action="store_true",
+        help="Exit with status 3 instead of launching plain agy when no account has room.",
+    )
+    parser.add_argument(
+        "--quiet",
+        action="store_true",
+        help="Suppress informational notices on stderr before exec'ing agy.",
+    )
+    parser.add_argument(
+        "--debug",
+        action="store_true",
+        help="Enable debug logging",
+    )
+    args = parser.parse_args(head)
+
+    with contextlib.redirect_stdout(sys.stderr):
+        _agy_run_launch(args, tail)
+
+
+def _agy_run_launch(args: argparse.Namespace, tail: list[str]) -> None:
+    """Resolve an Antigravity account, stage its isolated directory, and exec agy."""
+    try:
+        from ccswap.agy import AgyAccountSwitcher, AgyError
+        from ccswap.settings import load_run_settings, load_settings
+
+        if tail in (["--version"], ["-v"], ["--help"], ["-h"]):
+            _exec_agy(tail, {})
+            return
+
+        provider = AgyAccountSwitcher(debug=args.debug)
+        backup_root = paths.get_backup_root()
+        run_cfg = load_run_settings(backup_root)
+        settings = load_settings(backup_root)
+        fail_closed = args.fail_closed or getattr(run_cfg, "fail_closed", False)
+        want_auto_pick = args.auto_pick or run_cfg.auto_pick
+
+        num: str | None = None
+        if args.account is not None:
+            data = provider._roster()
+            num = provider._resolve(args.account, data)
+        elif want_auto_pick:
+            picked = provider.auto_pick_account(
+                threshold=settings.threshold,
+                reserve_5h=getattr(run_cfg, "reserve_percent_5h", 0.0),
+                reserve_7d=getattr(run_cfg, "reserve_percent_7d", 0.0),
+                record_lease=True,
+                hard_ceiling=100.0 if fail_closed else None,
+            )
+            if picked is not None:
+                num, pick_email, count, used = picked
+                if not args.quiet:
+                    mode = load_ui_settings(backup_root).effective_quota_display
+                    quota = mode.label(used) if used is not None else "usage unknown"
+                    print(
+                        dimmed(
+                            f"ccswap agy run: picked account {num} ({pick_email}), "
+                            f"{count} active lease{'' if count == 1 else 's'}, {quota}"
+                        )
+                    )
+            else:
+                if fail_closed:
+                    error(
+                        "ccswap agy run: no Antigravity account has room under the "
+                        "autoswitch threshold; refusing to launch (--fail-closed)."
+                    )
+                    sys.exit(3)
+                if not args.quiet:
+                    print(
+                        dimmed(
+                            "ccswap agy run: no Antigravity account has room — "
+                            "launching default agy."
+                        )
+                    )
+                _exec_agy(tail, {})
+                return
+        else:
+            # AGY keeps no activeAccountNumber in its roster: the active
+            # account is the saved one matching the native login.
+            data = provider._roster()
+            active = None
+            if data.get("accounts"):
+                try:
+                    login = provider._native()
+                except AgyError:
+                    login = None
+                active = provider._matching(data, login.credential) if login else None
+            if active is None:
+                _exec_agy(tail, {})
+                return
+            num = active
+
+        _, rewritten_tail, env_updates = provider.stage_session_dir(num, tail)
+        _exec_agy(rewritten_tail, env_updates)
+    except ClaudeSwitchError as exc:
+        error(f"Error: {exc}")
+        sys.exit(1)
+    except KeyboardInterrupt:
+        print(f"\n{dimmed('Operation cancelled')}")
+        sys.exit(130)
+
+
 def _provider_command(spec, argv: list[str]) -> None:
     """Handle ``ccswap <provider> <verb>`` for any registered provider.
 
@@ -1024,6 +1179,9 @@ def _provider_command(spec, argv: list[str]) -> None:
     """
     if spec.cli is not None:
         spec.cli(argv)
+        return
+    if spec.id == "agy" and next((arg for arg in argv if not arg.startswith("-")), None) == "run":
+        _agy_run_command(argv)
         return
     caps = spec.capabilities
     parser = argparse.ArgumentParser(prog=f"{_prog_name()} {spec.id}")

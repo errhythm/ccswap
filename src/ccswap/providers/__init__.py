@@ -125,7 +125,7 @@ PROVIDERS: dict[str, ProviderSpec] = {
     "agy": ProviderSpec(
         "agy",
         "Antigravity",
-        Capabilities(restart_after_switch=True, standby=True),
+        Capabilities(restart_after_switch=True, standby=True, session_mode=True),
         _agy,
     ),
 }
