@@ -2811,6 +2811,13 @@ class ClaudeAccountSwitcher:
         """Public wrapper: PIDs of live ``cswap run`` sessions for a slot."""
         return self._live_session_pids(account_num, email)
 
+    def live_session_starts_for(self, account_num: str, email: str) -> list[float]:
+        """Start times (epoch seconds) of live ``cswap run`` sessions for a slot."""
+        from ccswap.session import scan_live_sessions
+
+        sessions, _ = scan_live_sessions(self._session_dir(account_num, email))
+        return [s.started_at / 1000 for s in sessions]
+
     def session_profile_quiescent_for(self, account_num: str, email: str) -> bool:
         """No live ``cswap run`` session on a slot, and every record was readable."""
         from ccswap.session import profile_is_quiescent
