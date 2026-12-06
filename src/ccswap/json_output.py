@@ -103,7 +103,8 @@ def _scoped_window_to_json(entry: dict, fetched_at: float | None) -> dict:
     until then instead of asking again (``oauth._add_scoped_limits``). It
     survives export so a machine importing the reading keeps it too.
     """
-    if entry.get("window") == "5h":
+    # Weekly pace only fits a 7-day window; an unknown Antigravity window gets none.
+    if entry.get("window", "weekly") != "weekly":
         out = _window_to_json(entry)
     else:
         out = _weekly_window_to_json(entry, fetched_at)

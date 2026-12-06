@@ -52,7 +52,7 @@ def provider(monkeypatch, block_real_keychain):
     monkeypatch.setattr(agy.shutil, "which", lambda name: fake_binary)
 
     def usage(argv, **kwargs):
-        assert argv == [fake_binary, "-p", "/usage", "--output-format", "json"]
+        assert argv == [fake_binary, "usage", "--json"]
         return SimpleNamespace(returncode=0, stdout=json.dumps(quota()), stderr="")
 
     monkeypatch.setattr(agy.spawn, "run", usage)
@@ -472,6 +472,56 @@ def test_usage_resolves_relative_path_before_changing_directory(provider, monkey
     monkeypatch.setattr(agy.spawn, "run", subprocess.run)
     result = provider._invoke_usage("1", agy.Credential.parse(auth()), False)
     assert len(result["scoped"]) == 5
+
+
+def test_unknown_window_is_kept_and_cached(provider):
+    document = quota()
+    document["command"]["data"]["groups"][0]["buckets"][0]["window"] = "daily"
+    windows = agy.parse_usage(document)["scoped"]
+    assert len(windows) == 5 and windows[0]["window"] == "daily"
+    native(auth())
+    provider.add_account()
+    provider._write(provider.backup_dir / "usage-1.json", {"lastGood": {"scoped": windows}})
+    provider.accounts_snapshot(fetch=set())  # cache validation accepts it
+
+
+@pytest.mark.parametrize("bad", ["", None, 5])
+def test_malformed_window_is_rejected(bad):
+    document = quota()
+    document["command"]["data"]["groups"][0]["buckets"][0]["window"] = bad
+    with pytest.raises(agy.AgyError, match="quota"):
+        agy.parse_usage(document)
+
+
+def test_old_cli_without_usage_subcommand_falls_back_to_print_mode(provider, monkeypatch):
+    calls = []
+
+    def run(argv, **kwargs):
+        calls.append((argv[1:], kwargs["timeout"]))
+        if argv[1] == "usage":
+            return SimpleNamespace(returncode=2, stdout="", stderr='error: unexpected argument "usage"\n')
+        return SimpleNamespace(returncode=0, stdout=json.dumps(quota()), stderr="")
+
+    monkeypatch.setattr(agy.spawn, "run", run)
+    native(auth())
+    provider.add_account()
+    assert len(provider.accounts_snapshot().accounts[0].usage.last_good["scoped"]) == 5
+    assert [argv for argv, _ in calls] == [["usage", "--json"], ["-p", "/usage", "--output-format", "json"]]
+    assert calls[1][1] <= calls[0][1]
+
+
+def test_other_usage_failure_does_not_fall_back(provider, monkeypatch):
+    calls = []
+
+    def run(argv, **kwargs):
+        calls.append(argv[1:])
+        return SimpleNamespace(returncode=1, stdout="", stderr="please sign in")
+
+    monkeypatch.setattr(agy.spawn, "run", run)
+    native(auth())
+    provider.add_account()
+    assert provider.accounts_snapshot().accounts[0].usage.last_error == "Antigravity usage command failed"
+    assert calls == [["usage", "--json"]]
 
 
 @pytest.mark.parametrize("bad", [True, -0.1, 1.01, float("nan"), "0.5", None])
