@@ -532,6 +532,25 @@ def test_malformed_quota_fraction_is_rejected(bad):
         agy.parse_usage(document)
 
 
+def test_list_json_row_gives_unknown_window_no_length_or_weekly_pace(provider, monkeypatch, capsys, provider_factory):
+    document = quota()
+    document["command"]["data"]["groups"][0]["buckets"][0].update(window="daily", remaining_fraction=0.1)
+    monkeypatch.setattr(agy.spawn, "run", lambda argv, **kw: SimpleNamespace(
+        returncode=0, stdout=json.dumps(document), stderr=""))
+    native(auth())
+    provider.add_account()
+    capsys.readouterr()
+    provider_factory("agy", lambda debug=False: provider)
+    cli._provider_command(providers.get("agy"), ["list", "--json"])
+    row = json.loads(capsys.readouterr().out)["accounts"][0]
+    daily = next(w for w in row["windows"] if w["id"].endswith("/daily"))
+    assert daily["durationS"] is None and "aheadOfPace" not in daily and "expectedPct" not in daily
+    weekly = next(w for w in row["windows"] if w["id"] == "Claude and GPT models/Claude and GPT models-weekly/weekly")
+    assert weekly["durationS"] == 7 * 24 * 3600
+    scoped = next(w for w in row["usage"]["scoped"] if w["window"] == "daily")
+    assert "aheadOfPace" not in scoped and "expectedPct" not in scoped
+
+
 def test_cli_json_includes_usage_and_safe_error_envelope(provider, monkeypatch, capsys, provider_factory):
     two_accounts(provider)
     capsys.readouterr()

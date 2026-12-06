@@ -97,7 +97,8 @@ def _weekly_window_to_json(entry: dict, fetched_at: float | None) -> dict:
 
 def _scoped_window_to_json(entry: dict, fetched_at: float | None) -> dict:
     """Project a scoped window, carrying its name and, for Antigravity, its
-    ``window`` ("5h" or "weekly"). A 5h bucket gets no weekly pace fields.
+    ``window`` ("5h", "weekly", or a newer name Antigravity sends). Only
+    weekly windows get weekly pace fields.
 
     ``probeAfter`` marks a row the header probe read as spent and keeps
     until then instead of asking again (``oauth._add_scoped_limits``). It
@@ -227,11 +228,11 @@ def usage_windows(usage: dict, fetched_at: float | None = None) -> list[dict]:
     """
     out: list[dict] = []
 
-    def add(wid: str, label: str, entry: dict, duration: int, scope: dict | None) -> None:
+    def add(wid: str, label: str, entry: dict, duration: int | None, scope: dict | None) -> None:
         body = (
-            _window_to_json(entry)
-            if duration == _DURATION_5H_S
-            else _weekly_window_to_json(entry, fetched_at)
+            _weekly_window_to_json(entry, fetched_at)
+            if duration == _DURATION_7D_S
+            else _window_to_json(entry)
         )
         out.append(
             {"id": wid, "label": label, "pct": body.pop("pct"), **body,
@@ -245,7 +246,8 @@ def usage_windows(usage: dict, fetched_at: float | None = None) -> list[dict]:
     if "weekly" in usage:
         add("weekly", "Weekly", usage["weekly"], _DURATION_7D_S, None)
     for entry in usage.get("scoped", ()):
-        duration = _DURATION_5H_S if entry.get("window") == "5h" else _DURATION_7D_S
+        # An Antigravity window we don't know has no known length: null, and no weekly pace.
+        duration = {"5h": _DURATION_5H_S, "weekly": _DURATION_7D_S}.get(entry.get("window", "weekly"))
         if "group" in entry:
             window = entry.get("window", "weekly")
             # Groups can share a bucket, so the group is part of the id.
