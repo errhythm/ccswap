@@ -884,3 +884,23 @@ def test_is_messages_post_normalizes_slashes_and_query():
     assert guard._is_messages_post("post", "/v1/messages/?beta=true")
     assert not guard._is_messages_post("POST", "/v1/messages/count_tokens")
     assert not guard._is_messages_post("GET", "/v1/messages")
+
+
+def test_conflicting_base_url_in_project_or_managed_settings(temp_home: Path, tmp_path: Path, monkeypatch):
+    monkeypatch.delenv("ANTHROPIC_BASE_URL", raising=False)
+    project = tmp_path / "proj"
+    (project / ".claude").mkdir(parents=True)
+    monkeypatch.chdir(project)
+    managed = tmp_path / "managed-settings.json"
+    monkeypatch.setattr(guard, "_managed_settings_path", lambda: managed)
+    assert guard.detect_conflicting_base_url("127.0.0.1", 8318) is None
+
+    (project / ".claude" / "settings.local.json").write_text(
+        json.dumps({"env": {"ANTHROPIC_BASE_URL": "https://proj-gw.example"}}), encoding="utf-8"
+    )
+    assert guard.detect_conflicting_base_url("127.0.0.1", 8318)[1] == "https://proj-gw.example"
+
+    (project / ".claude" / "settings.local.json").unlink()
+    managed.write_text(json.dumps({"env": {"ANTHROPIC_BASE_URL": "https://corp-gw.example"}}), encoding="utf-8")
+    source, url = guard.detect_conflicting_base_url("127.0.0.1", 8318)
+    assert url == "https://corp-gw.example" and str(managed) in source

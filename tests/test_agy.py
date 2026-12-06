@@ -1891,8 +1891,11 @@ def test_reap_orphan_tempdirs_aborts_when_usage_file_unreadable(provider):
     assert stale_orphan.exists()
 
 
-def test_reap_orphan_tempdirs_leaves_symlinks_and_plain_files(provider, tmp_path):
+def test_reap_orphan_tempdirs_leaves_symlinks_and_plain_files(provider, tmp_path, monkeypatch):
     two_accounts(provider)
+    # rmtree itself refuses symlinks, so record calls: the reaper must not even try.
+    removed_paths: list = []
+    monkeypatch.setattr(agy.shutil, "rmtree", lambda path, *a, **k: removed_paths.append(path))
     old = time.time() - 600
     target = tmp_path / "outside-target"
     (target / "keep").mkdir(parents=True)
@@ -1912,3 +1915,4 @@ def test_reap_orphan_tempdirs_leaves_symlinks_and_plain_files(provider, tmp_path
     assert link.is_symlink()
     assert (target / "keep").is_dir()
     assert plain.read_text() == "not a dir"
+    assert removed_paths == []

@@ -508,7 +508,8 @@ SETTING_SPECS: dict[str, SettingSpec] = {
             choices=("auto", "file"),
             help=(
                 "macOS: file never touches the Keychain (for headless/SSH-only "
-                "machines); auto detects it"
+                "machines); auto detects it. A running `ccswap guard` reads it "
+                "once at start, so restart the guard after a change"
             ),
         ),
         SettingSpec(
