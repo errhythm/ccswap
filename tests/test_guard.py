@@ -877,3 +877,10 @@ def test_active_credential_never_remaps_a_backup_token(tmp_path: Path, monkeypat
     identities = iter([("alice@example.com", "org-1"), ("bob@example.com", "org-2")])
     new_map, _ = resolver._build_map({})
     assert guard._token_hash("tok-new") not in new_map
+
+
+def test_is_messages_post_normalizes_slashes_and_query():
+    assert guard._is_messages_post("POST", "//v1/messages")
+    assert guard._is_messages_post("post", "/v1/messages/?beta=true")
+    assert not guard._is_messages_post("POST", "/v1/messages/count_tokens")
+    assert not guard._is_messages_post("GET", "/v1/messages")

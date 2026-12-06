@@ -1385,7 +1385,7 @@ class AutoSwitchEngine:
                 key = f"{email.lower()}:{org}" if email else str(num)
                 ref = {"number": num, "email": email}
                 limit = spend.get("limit")
-                currency = str(spend.get("currency", "USD"))
+                currency = str(spend.get("currency") or "USD")
                 unlimited = bool(spend.get("unlimited") or limit is None)
                 observations.append((key, used_f, fetched_f, ref, limit, currency, unlimited))
             if not observations:

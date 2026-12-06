@@ -29,6 +29,7 @@ import json
 import logging
 import math
 import os
+import re
 import ssl
 import threading
 import time
@@ -432,7 +433,8 @@ def _parse_epoch_header(value: str | None) -> float | None:
 def _is_messages_post(method: str, path: str) -> bool:
     if method.upper() != "POST":
         return False
-    clean = urlsplit(path).path.rstrip("/")
+    # Split off the query by hand: urlsplit reads "//v1/messages" as host "v1".
+    clean = re.sub(r"/+", "/", path.split("?", 1)[0]).rstrip("/")
     return clean == "/v1/messages"
 
 
