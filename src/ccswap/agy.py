@@ -3,7 +3,9 @@
 from __future__ import annotations
 
 import base64
+import hashlib
 import json
+import logging
 import math
 import os
 import shutil
@@ -18,7 +20,7 @@ from pathlib import Path
 
 from ccswap import macos_keychain, paths, spawn, usage_history
 from ccswap.settings import load_ui_settings
-from ccswap.exceptions import ClaudeSwitchError
+from ccswap.exceptions import ClaudeSwitchError, LockError
 from ccswap.fsutil import atomic_write_text
 from ccswap.json_output import SCHEMA_VERSION, usage_row_fields
 from ccswap.locking import FileLock
@@ -34,6 +36,8 @@ _USAGE_TIMEOUT = 45
 _USAGE_PROMPT = "/usage"
 _POLL_SECONDS = 60
 _ORPHAN_TEMPDIR_GRACE_S = 120.0
+_LAUNCH_LEASE_LOCK_TIMEOUT_S = 15.0
+_STAGE_LOCK_TIMEOUT_S = 15.0
 _CLI_MISSING = (
     "Antigravity CLI is not installed. Install it from "
     "https://antigravity.google/docs/getting-started/"
@@ -98,6 +102,32 @@ def _encode(document: dict) -> str:
     return json.dumps(document, ensure_ascii=True, sort_keys=True, separators=(",", ":"))
 
 
+def _doc_digest(document: dict) -> str:
+    return hashlib.sha256(_encode(document).encode("utf-8")).hexdigest()
+
+
+def _read_staged_credential(path: Path) -> Credential | None:
+    if not path.exists() or path.is_symlink():
+        return None
+    try:
+        return Credential.parse(_json_file(path))
+    except AgyError:
+        return None
+
+
+def _read_staged_baseline_digest(path: Path, email: str) -> str | None:
+    if not path.exists() or path.is_symlink():
+        return None
+    try:
+        document = _json_file(path)
+    except AgyError:
+        return None
+    if document.get("email") != email:
+        return None
+    digest = document.get("sha256")
+    return digest if isinstance(digest, str) and digest else None
+
+
 def _durable_fields(document: dict) -> dict:
     """Return credential fields excluding short-lived access token and expiry."""
     durable = dict(document)
@@ -106,6 +136,29 @@ def _durable_fields(document: dict) -> dict:
         durable["token"] = {key: value for key, value in token.items()
                             if key not in ("access_token", "expiry")}
     return durable
+
+
+def _token_expiry_ts(document: dict) -> float | None:
+    token = document.get("token")
+    raw = token.get("expiry") if isinstance(token, dict) else None
+    if not isinstance(raw, str) or not raw:
+        return None
+    try:
+        dt = datetime.fromisoformat(raw.replace("Z", "+00:00"))
+        if dt.tzinfo is None:
+            return None
+        return dt.timestamp()
+    except (ValueError, OverflowError):
+        return None
+
+
+def _newer_access_credential(current: Credential, refreshed: Credential) -> Credential:
+    """Between two copies with identical durable fields, keep the newer access token."""
+    cur_ts = _token_expiry_ts(current.document)
+    ref_ts = _token_expiry_ts(refreshed.document)
+    if ref_ts is not None and (cur_ts is None or ref_ts > cur_ts):
+        return refreshed
+    return current
 
 
 @dataclass(frozen=True)
@@ -556,18 +609,34 @@ class AgyAccountSwitcher:
             print(f"Active Antigravity: {active['email']}{standby}" if active else "No managed Antigravity account is active")
         return payload
 
-    def _persist_refresh(self, number: str, baseline: Credential, refreshed: Credential) -> None:
+    def _persist_refresh(
+        self, number: str, baseline: Credential, refreshed: Credential,
+        *, baseline_digest: str | None = None,
+    ) -> Credential:
         if refreshed.email != baseline.email:
             raise AgyError("Antigravity usage returned a different account identity")
         path = self._credential_path(number)
         current = Credential.parse(_json_file(path))
-        if current.document != baseline.document:
+        changed = (
+            _doc_digest(current.document) != baseline_digest
+            if baseline_digest is not None
+            else current.document != baseline.document
+        )
+        if changed:
             if current.document == refreshed.document:
-                return
+                return current
+            if _durable_fields(current.document) == _durable_fields(refreshed.document):
+                # Same refresh_token and durable metadata — only short-lived
+                # access_token/expiry diverged across concurrent refreshes.
+                winner = _newer_access_credential(current, refreshed)
+                if winner.document != current.document:
+                    self._write(path, winner.document)
+                return winner
             recovery = self.backup_dir / f"refresh-conflict-{number}-{time.time_ns()}.json"
             self._write(recovery, refreshed.document)
             raise _RecoveryRequired(UsageRecovery("refresh-conflict", str(recovery.absolute())))
         self._write(path, refreshed.document)
+        return refreshed
 
     def _sync_active_native_refresh(
         self, number: str, baseline: Credential, original: NativeLogin, refreshed: Credential
@@ -1002,3 +1071,402 @@ class AgyAccountSwitcher:
                 if account.usage.last_error:
                     print(f"  {account.usage.last_error}")
         return payload
+
+    def read_cached_accounts(self) -> tuple[dict, dict[str, dict]]:
+        """Read ``accounts.json`` and cached ``usage-*.json`` without invoking ``agy``."""
+        data = self._roster()
+        caches = {number: self._usage_cache(number) for number in data["accounts"]}
+        return data, caches
+
+    def auto_pick_account(
+        self,
+        *,
+        threshold: float,
+        reserve_5h: float = 0.0,
+        reserve_7d: float = 0.0,
+        record_lease: bool = True,
+        hard_ceiling: float | None = None,
+    ) -> tuple[str, str, int, float | None] | None:
+        """Pick the healthiest saved Antigravity account below ``threshold`` from cache.
+
+        Uses a short file-locked launch lease so simultaneous ``ccswap agy run``
+        calls spread cleanly across accounts without blocking on 45s usage polls.
+        """
+        from ccswap.agy_autoswitch import MAX_USAGE_AGE_S, gemini_windows
+
+        data, caches = self.read_cached_accounts()
+        accounts = data.get("accounts") or {}
+        if not accounts:
+            return None
+
+        sessions_root = self.backup_dir / "sessions"
+        _private_dir(sessions_root)
+        lease_lock = sessions_root / ".launch-leases.lock"
+        lease_file = sessions_root / ".launch-leases.json"
+        lease_ttl = 15.0
+
+        def _select(*, write_lease: bool) -> tuple[str, str, int, float | None] | None:
+            now = time.time()
+            try:
+                raw_leases = json.loads(lease_file.read_text(encoding="utf-8"))
+            except (OSError, ValueError):
+                raw_leases = []
+            if not isinstance(raw_leases, list):
+                raw_leases = []
+            pruned = [
+                e for e in raw_leases
+                if isinstance(e, dict)
+                and isinstance(e.get("slot"), str)
+                and isinstance(e.get("ts"), (int, float))
+                and now - float(e["ts"]) < lease_ttl
+            ]
+            lease_counts: dict[str, int] = {}
+            for e in pruned:
+                lease_counts[e["slot"]] = lease_counts.get(e["slot"], 0) + 1
+
+            def _rank(limit: float, r5: float, r7: float, *, require_known: bool = False):
+                ranked = []
+                regular_found = False
+                for order, (num, meta) in enumerate(sorted(accounts.items(), key=lambda kv: int(kv[0]))):
+                    cached = caches.get(num) or {}
+                    if cached.get("recovery") is not None:
+                        continue
+                    is_standby = bool(meta.get("standby"))
+                    count = lease_counts.get(num, 0)
+                    windows = gemini_windows(cached.get("lastGood"), now)
+                    # Same age limit as AgyAutoSwitchEngine. An old reading still
+                    # rejects through its unexpired windows, since quota only grows
+                    # until the reset, but never ranks: a low old value says nothing
+                    # about the room the account has now.
+                    fetched = cached.get("fetchedAt")
+                    fresh = (
+                        isinstance(fetched, (int, float))
+                        and not isinstance(fetched, bool)
+                        and now - float(fetched) <= MAX_USAGE_AGE_S
+                    )
+                    over = False
+                    for label, pct, _ in windows:
+                        reserve = r5 if label == "5h" else r7
+                        if pct + count * reserve >= limit:
+                            over = True
+                            break
+                    if over:
+                        continue
+                    used = max((pct for _, pct, _ in windows), default=None) if fresh else None
+                    if require_known and used is None:
+                        continue
+                    if not is_standby:
+                        regular_found = True
+                    ranked.append((
+                        is_standby,
+                        used is None,
+                        count,
+                        used if used is not None else 0.0,
+                        order,
+                        num,
+                        str(meta.get("email", "")),
+                        used,
+                    ))
+                if regular_found:
+                    ranked = [r for r in ranked if not r[0]]
+                return ranked
+
+            ranked = _rank(threshold, reserve_5h, reserve_7d)
+            if not ranked and hard_ceiling is not None and hard_ceiling > threshold:
+                ranked = _rank(hard_ceiling, 0.0, 0.0, require_known=True)
+            if not ranked:
+                return None
+            _, _, count, _, _, num, email, used = min(ranked, key=lambda r: r[:5])
+            if write_lease:
+                pruned.append({"slot": num, "ts": now})
+                atomic_write_text(
+                    lease_file,
+                    json.dumps(pruned, ensure_ascii=True, separators=(",", ":")),
+                )
+            return num, email, count, used
+
+        if record_lease:
+            try:
+                with FileLock(lease_lock, timeout=_LAUNCH_LEASE_LOCK_TIMEOUT_S):
+                    return _select(write_lease=True)
+            except LockError:
+                logging.getLogger(__name__).warning(
+                    "Launch lease lock busy at %s; selecting account without recording a lease",
+                    lease_lock,
+                )
+                return _select(write_lease=False)
+        return _select(write_lease=False)
+
+    def _stage_tokens(
+        self,
+        number: str,
+        credential: Credential,
+        token_paths: list[Path],
+        baseline_path: Path,
+    ) -> None:
+        baseline_digest = _read_staged_baseline_digest(baseline_path, credential.email)
+        staged_by_path = {path: _read_staged_credential(path) for path in token_paths}
+        candidates: list[Credential] = []
+        seen_digests: set[str] = set()
+        for staged in staged_by_path.values():
+            if staged is None or staged.email != credential.email:
+                continue
+            digest = _doc_digest(staged.document)
+            if baseline_digest is not None and digest == baseline_digest:
+                continue
+            if staged.document == credential.document:
+                continue
+            if digest not in seen_digests:
+                seen_digests.add(digest)
+                candidates.append(staged)
+        reconciled = credential
+        loop_baseline_digest = baseline_digest
+        if candidates:
+            with self._lock():
+                for candidate in candidates:
+                    try:
+                        reconciled = self._persist_refresh(
+                            number,
+                            credential,
+                            candidate,
+                            baseline_digest=loop_baseline_digest,
+                        )
+                    except _RecoveryRequired as exc:
+                        try:
+                            self._record_recovery(number, self._usage_cache(number), exc.recovery)
+                        except (AgyError, OSError):
+                            pass
+                        raise
+                    credential = reconciled
+                    loop_baseline_digest = _doc_digest(reconciled.document)
+        for path, existing in staged_by_path.items():
+            if existing is None or existing.document != reconciled.document:
+                self._write(path, reconciled.document)
+        reconciled_digest = _doc_digest(reconciled.document)
+        if baseline_digest != reconciled_digest:
+            self._write(baseline_path, {"email": reconciled.email, "sha256": reconciled_digest})
+
+    def stage_session_dir(
+        self,
+        number: str,
+        tail: list[str],
+    ) -> tuple[Path, list[str], dict[str, str]]:
+        """Prepare an isolated per-account directory and env for ``ccswap agy run``.
+
+        When ``tail`` carries ``--gemini-dir <profileDir>`` (as T3 Code passes to
+        ``agy acp``), stages a private per-account, per-profile directory under
+        ``~/.claude-swap-backup/agy/sessions/<num>-<slug>-<profileHash>`` with an
+        isolated ``0o600`` ``antigravity-oauth-token`` while symlinking shared T3
+        state (``config``, ``conversations``, ``brain``, ``builtin``,
+        ``annotations``, ``worktrees``, ``skills``, etc.) back to ``<profileDir>``.
+        """
+        data = self._roster()
+        meta = (data.get("accounts") or {}).get(number)
+        if not isinstance(meta, dict):
+            raise AgyError(f"Antigravity account {number} not found")
+        credential = self._saved(number, data)
+        email = credential.email
+        slug = "".join(c if c.isalnum() or c in "._-" else "_" for c in email)
+        sessions_root = self.backup_dir / "sessions"
+        _private_dir(sessions_root)
+
+        gemini_dir_idx: int | None = None
+        gemini_dir_val: str | None = None
+        app_data_dir = "antigravity-acp"
+        rewritten = list(tail)
+        i = 0
+        while i < len(rewritten):
+            arg = rewritten[i]
+            if arg == "--gemini-dir" and i + 1 < len(rewritten):
+                gemini_dir_idx = i + 1
+                gemini_dir_val = rewritten[i + 1]
+                i += 2
+            elif arg.startswith("--gemini-dir="):
+                gemini_dir_idx = i
+                gemini_dir_val = arg.split("=", 1)[1]
+                i += 1
+            elif arg == "--app-data-dir" and i + 1 < len(rewritten):
+                app_data_dir = rewritten[i + 1]
+                i += 2
+            elif arg.startswith("--app-data-dir="):
+                app_data_dir = arg.split("=", 1)[1]
+                i += 1
+            else:
+                i += 1
+
+        if gemini_dir_val is not None:
+            # Absolute, so the staged links resolve from the launch directory
+            # rather than from the link's own parent.
+            src_root = Path(gemini_dir_val).resolve()
+            profile_tag = hashlib.sha256(str(src_root).encode("utf-8")).hexdigest()[:12]
+            stage = sessions_root / f"{number}-{slug}-{profile_tag}"
+        else:
+            src_root = None
+            stage = sessions_root / f"{number}-{slug}"
+
+        stage_lock = sessions_root / f".stage-{stage.name}.lock"
+        baseline_path = sessions_root / f".stage-{stage.name}.baseline.json"
+        with FileLock(stage_lock, timeout=_STAGE_LOCK_TIMEOUT_S):
+            _private_dir(stage)
+            credential = self._saved(number, data)
+            if src_root is not None:
+                src_app = src_root / app_data_dir
+                dst_app = stage / app_data_dir
+                _private_dir(dst_app)
+                src_app.mkdir(parents=True, exist_ok=True)
+                for shared_dir in ("conversations", "brain", "builtin", "annotations", "worktrees", "implicit", "mcp", "persistent_terminals"):
+                    src_item = src_app / shared_dir
+                    if shared_dir in ("conversations", "brain"):
+                        src_item.mkdir(parents=True, exist_ok=True)
+                    if src_item.exists():
+                        _ensure_symlink(dst_app / shared_dir, src_item)
+                for shared_file in ("settings.json", "installation_id", "conversation_summaries.db", "conversation_summaries.db-shm", "conversation_summaries.db-wal"):
+                    src_item = src_app / shared_file
+                    if src_item.exists():
+                        _ensure_symlink(dst_app / shared_file, src_item)
+                src_config = src_root / "config"
+                src_config.mkdir(parents=True, exist_ok=True)
+                _ensure_config_symlink(stage / "config", src_config)
+                src_cli_skills = src_root / "antigravity-cli" / "skills"
+                if src_cli_skills.exists():
+                    _private_dir(stage / "antigravity-cli")
+                    _ensure_symlink(stage / "antigravity-cli" / "skills", src_cli_skills)
+                # Isolated per-account file tokens (never symlinked).
+                token_paths = list(dict.fromkeys((
+                    dst_app / "antigravity-oauth-token",
+                    stage / "antigravity-cli" / "antigravity-oauth-token",
+                )))
+                self._stage_tokens(number, credential, token_paths, baseline_path)
+                if gemini_dir_idx is not None:
+                    if rewritten[gemini_dir_idx].startswith("--gemini-dir="):
+                        rewritten[gemini_dir_idx] = f"--gemini-dir={stage}"
+                    else:
+                        rewritten[gemini_dir_idx] = str(stage)
+                env_updates = {
+                    "GEMINI_HOME": str(stage),
+                    "AGY_CLI_FORCE_FILE_TOKEN_STORAGE": "1",
+                    "AGY_ACP_FORCE_FILE_STORAGE": "1",
+                }
+            else:
+                real_gemini_cfg = Path.home() / ".gemini" / "config"
+                if real_gemini_cfg.is_dir():
+                    _private_dir(stage / ".gemini")
+                    _ensure_config_symlink(stage / ".gemini" / "config", real_gemini_cfg)
+                    _ensure_config_symlink(stage / "config", real_gemini_cfg)
+                token_paths = [
+                    stage / _RELATIVE_AUTH,
+                    stage / "antigravity-acp" / "antigravity-oauth-token",
+                ]
+                self._stage_tokens(number, credential, token_paths, baseline_path)
+                env_updates = {
+                    "HOME": str(stage),
+                    "USERPROFILE": str(stage),
+                    "SSH_TTY": "/dev/ccswap-run",
+                    "GEMINI_HOME": str(stage),
+                    "AGY_CLI_FORCE_FILE_TOKEN_STORAGE": "1",
+                    "AGY_ACP_FORCE_FILE_STORAGE": "1",
+                }
+        return stage, rewritten, env_updates
+
+
+def _is_boilerplate_agy_config(path: Path, src_config: Path) -> bool:
+    """Return True when ``path`` only holds auto-generated empty Antigravity config files."""
+    if path.is_symlink() or not path.is_dir():
+        return False
+    allowed = {".migrated", "config.json", "mcp_config.json", "projects"}
+    try:
+        entries = list(path.iterdir())
+    except OSError:
+        return False
+    for entry in entries:
+        if entry.is_symlink() or entry.name not in allowed:
+            return False
+        try:
+            if entry.name == ".migrated":
+                if not entry.is_file() or entry.stat().st_size != 0:
+                    return False
+            elif entry.name == "mcp_config.json":
+                if not entry.is_file():
+                    return False
+                raw = entry.read_text(encoding="utf-8").strip()
+                if raw:
+                    parsed = json.loads(raw)
+                    if not isinstance(parsed, dict):
+                        return False
+                    if parsed and parsed != {"mcpServers": {}}:
+                        return False
+            elif entry.name == "config.json":
+                if not entry.is_file():
+                    return False
+                raw_bytes = entry.read_bytes()
+                src_cfg_file = src_config / "config.json"
+                if raw_bytes.strip():
+                    if src_cfg_file.is_file() and src_cfg_file.read_bytes() == raw_bytes:
+                        continue
+                    parsed = json.loads(raw_bytes.decode("utf-8"))
+                    if parsed not in ({}, {"plugins": {"swarm": {"enabled": True}}}):
+                        return False
+            elif entry.name == "projects":
+                if not entry.is_dir():
+                    return False
+                for proj in entry.iterdir():
+                    if proj.is_symlink() or not proj.is_file() or proj.name != "default-cli-project.json":
+                        return False
+                    proj_doc = json.loads(proj.read_text(encoding="utf-8"))
+                    if proj_doc != {
+                        "id": "default-cli-project",
+                        "name": "CLI Project",
+                        "projectResources": {},
+                    }:
+                        return False
+        except (OSError, ValueError):
+            return False
+    return True
+
+
+def _ensure_config_symlink(link_path: Path, target: Path) -> None:
+    """Symlink ``link_path -> target``, safely healing boilerplate or backing up custom dirs."""
+    try:
+        target_resolved = target.resolve()
+    except OSError:
+        target_resolved = target
+    if link_path.is_symlink():
+        try:
+            if link_path.resolve() == target_resolved:
+                return
+        except OSError:
+            pass
+        link_path.unlink()
+    elif link_path.exists():
+        try:
+            if link_path.resolve() == target_resolved:
+                return
+        except OSError:
+            pass
+        if _is_boilerplate_agy_config(link_path, target):
+            shutil.rmtree(link_path)
+        else:
+            stamp = int(time.time())
+            backup = link_path.with_name(f"{link_path.name}.ccswap-backup-{stamp}")
+            suffix = 1
+            while backup.exists() or backup.is_symlink():
+                backup = link_path.with_name(f"{link_path.name}.ccswap-backup-{stamp}-{suffix}")
+                suffix += 1
+            link_path.rename(backup)
+    link_path.parent.mkdir(parents=True, exist_ok=True)
+    os.symlink(str(target), str(link_path))
+
+
+def _ensure_symlink(link_path: Path, target: Path) -> None:
+    """Create or update a symlink ``link_path -> target`` without touching target."""
+    if link_path.is_symlink():
+        try:
+            if link_path.resolve() == target.resolve():
+                return
+        except OSError:
+            pass
+        link_path.unlink()
+    elif link_path.exists():
+        return
+    link_path.parent.mkdir(parents=True, exist_ok=True)
+    os.symlink(str(target), str(link_path))
