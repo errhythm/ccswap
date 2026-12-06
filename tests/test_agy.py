@@ -1896,10 +1896,11 @@ def test_reap_orphan_tempdirs_leaves_symlinks_and_plain_files(provider, tmp_path
     old = time.time() - 600
     target = tmp_path / "outside-target"
     (target / "keep").mkdir(parents=True)
+    # Age the whole target tree so the symlink guard, not the age check, keeps it.
+    os.utime(target / "keep", (old, old))
     os.utime(target, (old, old))
     link = provider.backup_dir / "ccswap-agy-link"
     link.symlink_to(target, target_is_directory=True)
-    os.utime(link, (old, old), follow_symlinks=False)
     plain = provider.backup_dir / "ccswap-agy-plainfile"
     plain.write_text("not a dir")
     os.utime(plain, (old, old))
