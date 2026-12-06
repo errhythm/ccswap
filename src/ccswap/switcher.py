@@ -182,10 +182,15 @@ def _usage_rows(usage: dict, fetched_at: float | None = None, mode: QuotaDisplay
     spend = usage.get("spend")
     if spend:
         used = spend["used"]
-        limit = spend["limit"]
-        pct = spend["pct"]
+        limit = spend.get("limit")
+        pct = spend.get("pct")
         cell = oauth.fresh_reset_strings(spend)
-        if cell:
+        if limit is None or pct is None:
+            if cell:
+                rows.append(("$$", f"  -    resets {cell[1]:<12}  ${used:,.2f} (unlimited)"))
+            else:
+                rows.append(("$$", f"  -    ${used:,.2f} (unlimited)"))
+        elif cell:
             rows.append(("$$", f"{pct:>3.0f}%   resets {cell[1]:<12}  ${used:,.2f} / ${limit:,.2f}"))
         else:
             rows.append(("$$", f"{pct:>3.0f}%   ${used:,.2f} / ${limit:,.2f}"))

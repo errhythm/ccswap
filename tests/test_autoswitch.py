@@ -9276,3 +9276,169 @@ class TestCreditFallback:
         }) is TickOutcome.BLOCKED
         assert "all-exhausted" in h.kinds()
         assert h.active_number() == 1
+
+    def test_unlimited_spend_does_not_park_without_opt_in(self, h):
+        from ccswap.autoswitch import _spend_has_room
+
+        unlimited = {
+            "five_hour": {"pct": 100.0},
+            "seven_day": {"pct": 0.0},
+            "spend": {"used": 4.0, "limit": None, "pct": None, "currency": "USD", "unlimited": True},
+        }
+        unlimited_capped = {
+            "five_hour": {"pct": 100.0},
+            "seven_day": {"pct": 0.0},
+            "spend": {
+                "used": 4.0, "limit": None, "pct": None,
+                "currency": "USD", "unlimited": True, "limit_reached": True,
+            },
+        }
+        assert _spend_has_room(unlimited) is False
+        assert _spend_has_room(unlimited, allow_unlimited=True) is True
+        assert _spend_has_room(unlimited_capped, allow_unlimited=True) is False
+
+        assert h.tick_with_usage({
+            "1": self._usage(100), "2": self._usage(100), "3": unlimited,
+        }) is TickOutcome.BLOCKED
+        assert "all-exhausted" in h.kinds()
+        assert h.active_number() == 1
+
+    def test_unlimited_spend_parks_only_when_opted_in(self, h):
+        h.settings = replace(h.settings, credit_fallback_allow_unlimited=True)
+        h.engine = h._make_engine()
+        unlimited = {
+            "five_hour": {"pct": 100.0},
+            "seven_day": {"pct": 0.0},
+            "spend": {"used": 4.0, "limit": None, "pct": None, "currency": "USD", "unlimited": True},
+        }
+        assert h.tick_with_usage({
+            "1": self._usage(100), "2": self._usage(100), "3": unlimited,
+        }) is TickOutcome.SWITCHED
+        assert h.active_number() == 3
+        assert self._switches(h) == ["credit-fallback"]
+        assert h.state()["creditFallbackParked"] == "3"
+
+        # Turning the opt-in back off ends the park on the next tick.
+        h.settings = replace(h.settings, credit_fallback_allow_unlimited=False)
+        h.engine = h._make_engine()
+        assert h.tick_with_usage({
+            "1": self._usage(100), "2": self._usage(85), "3": unlimited,
+        }) is TickOutcome.SWITCHED
+        assert h.active_number() == 2
+        assert "creditFallbackParked" not in h.state()
+
+
+class TestSpendAlerts:
+    def test_emits_spend_active_then_step_increases(self, temp_home):
+        from ccswap.autoswitch import SpendAlertEvent
+        from ccswap.settings import set_setting
+
+        h = EngineHarness(temp_home)
+        set_setting(h.switcher.backup_dir, "notify.spendStepUsd", "5")
+        h.seed(1, "a@example.com")
+        h.seed(2, "b@example.com")
+        h.make_live("a@example.com", 1)
+
+        def u(used: float) -> dict:
+            return {
+                "five_hour": {"pct": 50.0},
+                "seven_day": {"pct": 50.0},
+                "spend": {"used": used, "limit": None, "pct": None, "currency": "USD", "unlimited": True},
+            }
+
+        # Baseline: 0 -> no alert
+        h.tick_with_usage({"1": u(0.0), "2": _usage(10.0)})
+        assert not [e for e in h.events if isinstance(e, SpendAlertEvent)]
+
+        # 0 -> 2.50 -> spend-active
+        h.tick_with_usage({"1": u(2.50), "2": _usage(10.0)})
+        spend_events = [e for e in h.events if isinstance(e, SpendAlertEvent)]
+        assert len(spend_events) == 1
+        assert spend_events[-1].alert_kind == "spend-active"
+        assert spend_events[-1].used == 2.50
+
+        # 2.50 -> 4.00 (< $5 step) -> silent
+        h.tick_with_usage({"1": u(4.00), "2": _usage(10.0)})
+        assert len([e for e in h.events if isinstance(e, SpendAlertEvent)]) == 1
+
+        # 4.00 -> 8.00 (>= $5 above 2.50 baseline) -> spend-increase
+        h.tick_with_usage({"1": u(8.00), "2": _usage(10.0)})
+        spend_events = [e for e in h.events if isinstance(e, SpendAlertEvent)]
+        assert len(spend_events) == 2
+        assert spend_events[-1].alert_kind == "spend-increase"
+        assert spend_events[-1].used == 8.00
+        assert spend_events[-1].unlimited is True
+
+    def test_persists_baseline_across_once_invocations_and_dedupes_engines(self, temp_home):
+        from ccswap.autoswitch import SpendAlertEvent
+        from ccswap.settings import set_setting
+        from ccswap.usage_store import UsageEntry
+
+        h = EngineHarness(temp_home)
+        set_setting(h.switcher.backup_dir, "notify.spendStepUsd", "5")
+        h.seed(1, "a@example.com")
+        h.seed(2, "b@example.com")
+        h.make_live("a@example.com", 1)
+
+        def u(used: float) -> dict:
+            return {
+                "five_hour": {"pct": 50.0},
+                "seven_day": {"pct": 50.0},
+                "spend": {"used": used, "limit": None, "pct": None, "currency": "USD", "unlimited": True},
+            }
+
+        # Tick 1 (like first `auto --once`): records baseline $0.00 to disk.
+        h.engine = h._make_engine()
+        h.tick_with_usage({"1": u(0.0), "2": _usage(10.0)})
+        assert not [e for e in h.events if isinstance(e, SpendAlertEvent)]
+        assert h.state()["spendBaseline"]["a@example.com:"]["used"] == 0.0
+
+        # Tick 2 (fresh engine, like second `auto --once`): fires spend-active.
+        h.engine = h._make_engine()
+        h.tick_with_usage({"1": u(2.50), "2": _usage(10.0)})
+        spend_events = [e for e in h.events if isinstance(e, SpendAlertEvent)]
+        assert len(spend_events) == 1
+        assert spend_events[0].alert_kind == "spend-active"
+
+        # Second engine (e.g. menu bar alongside daemon) seeing the same reading
+        # must NOT emit a duplicate spend-active alert.
+        second_events: list = []
+        second = AutoSwitchEngine(
+            h.switcher,
+            h.settings,
+            on_event=second_events.append,
+            state_path=h.engine.state_path,
+            clock=h.clock,
+        )
+        second._check_spend_alerts(
+            {"1": u(2.50)},
+            entries={"1": UsageEntry(last_good=u(2.50), fetched_at=100.0)},
+        )
+        assert not [e for e in second_events if isinstance(e, SpendAlertEvent)]
+
+        # Fresh engine ticks to $8.00 (fetchedAt=200): fires spend-increase once.
+        first_events: list = []
+        first = AutoSwitchEngine(
+            h.switcher,
+            h.settings,
+            on_event=first_events.append,
+            state_path=h.engine.state_path,
+            clock=h.clock,
+        )
+        first._check_spend_alerts(
+            {"1": u(8.00)},
+            entries={"1": UsageEntry(last_good=u(8.00), fetched_at=200.0)},
+        )
+        assert [e.alert_kind for e in first_events if isinstance(e, SpendAlertEvent)] == ["spend-increase"]
+
+        # Menu bar ticking right after with an older cached reading ($2.50 at t=150)
+        # must neither emit nor rewind the baseline to trigger a repeat at $8.00.
+        second._check_spend_alerts(
+            {"1": u(2.50)},
+            entries={"1": UsageEntry(last_good=u(2.50), fetched_at=150.0)},
+        )
+        second._check_spend_alerts(
+            {"1": u(8.00)},
+            entries={"1": UsageEntry(last_good=u(8.00), fetched_at=200.0)},
+        )
+        assert not [e for e in second_events if isinstance(e, SpendAlertEvent)]

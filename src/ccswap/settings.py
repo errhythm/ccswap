@@ -116,6 +116,9 @@ class AutoSwitchSettings:
     # Account to move to once every account is spent, while it has extra-usage
     # credits left. Stored like ``home_account``. None = off.
     credit_fallback: str | None = None
+    # Allow creditFallback to park on an account with unlimited (uncapped)
+    # extra-usage spend. Off by default so paid overage never runs uncapped.
+    credit_fallback_allow_unlimited: bool = False
     # Also switch the shared Antigravity login from ``ccswap auto``, using the
     # same threshold, gates, cooldown and strategy on its Gemini quota.
     # Opt-in like Codex auto-switching.
@@ -250,7 +253,7 @@ class HistorySettings:
 # Event kinds ``notify.events`` selects by default: the ones a person away
 # from the terminal would act on. ``poll``, ``sleep`` and ``no-switch`` fire
 # every tick and are never sent unless named.
-NOTIFY_DEFAULT_EVENTS = "switch,account-quarantined,all-exhausted,error"
+NOTIFY_DEFAULT_EVENTS = "switch,account-quarantined,all-exhausted,error,spend-active,spend-increase"
 
 
 @dataclass(frozen=True)
@@ -264,6 +267,7 @@ class NotifySettings:
 
     command: str | None = None
     events: str = NOTIFY_DEFAULT_EVENTS
+    spend_step_usd: float = 5.0
 
 
 TITLE_PCT_CHOICES: tuple[str, ...] = ("off", "5h", "7d", "both")
@@ -457,6 +461,10 @@ SETTING_SPECS: dict[str, SettingSpec] = {
             help="Account with extra-usage credits to use once every account is spent (number or email)",
         ),
         SettingSpec(
+            "autoswitch", "creditFallbackAllowUnlimited", "credit_fallback_allow_unlimited", "bool",
+            help="Allow creditFallback to park on an account with unlimited (uncapped) extra-usage spend",
+        ),
+        SettingSpec(
             "ui", "theme", "theme", "choice", choices=("dark", "light", "auto"),
             help="Color theme; auto follows the terminal background",
         ),
@@ -516,6 +524,10 @@ SETTING_SPECS: dict[str, SettingSpec] = {
         SettingSpec(
             "notify", "events", "events", "string",
             help="Comma-separated auto-switch event kinds that run notify.command",
+        ),
+        SettingSpec(
+            "notify", "spendStepUsd", "spend_step_usd", "float", 0.01, 10000.0,
+            help="Dollar increase per account that triggers a spend-increase notification",
         ),
         SettingSpec(
             "updates", "check", "check", "bool",
@@ -958,7 +970,13 @@ def _clamped(settings: AutoSwitchSettings) -> AutoSwitchSettings:
             else:
                 kwargs[spec.field] = (
                     value is True
-                    if spec.field in ("warmup_five_hour", "codex_warmup", "antigravity", "antigravity_warmup")
+                    if spec.field in (
+                        "warmup_five_hour",
+                        "codex_warmup",
+                        "antigravity",
+                        "antigravity_warmup",
+                        "credit_fallback_allow_unlimited",
+                    )
                     else bool(value)
                 )
         elif spec.kind == "string":
@@ -1376,6 +1394,15 @@ def load_notify_settings(backup_root: Path) -> NotifySettings:
             _logger.warning(
                 "settings.json: notify.%s must be a non-empty string, got %r; using %r",
                 key, value, getattr(default, field_name),
+            )
+    step = section.get("spendStepUsd")
+    if step is not None:
+        if isinstance(step, (int, float)) and not isinstance(step, bool) and 0.01 <= float(step) <= 10000.0:
+            values["spend_step_usd"] = float(step)
+        else:
+            _logger.warning(
+                "settings.json: notify.spendStepUsd must be a number in [0.01, 10000], got %r; using %r",
+                step, default.spend_step_usd,
             )
     return NotifySettings(**values)
 

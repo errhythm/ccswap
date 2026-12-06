@@ -177,10 +177,18 @@ def account_windows(last_good: dict | None, now: float | None = None) -> list[Wi
     out: list[Window] = []
     spend = last_good.get("spend")
     if isinstance(spend, dict):
-        amounts = f"${spend['used']:,.2f} / ${spend['limit']:,.2f}"
-        if spend.get("limit_reached"):
-            amounts += " (!)"
-        out.append(Window("$$", float(spend["pct"]), spend, False, amounts))
+        limit = spend.get("limit")
+        pct = spend.get("pct")
+        if limit is None or pct is None:
+            amounts = f"${spend['used']:,.2f} (unlimited)"
+            if spend.get("limit_reached"):
+                amounts += " (!)"
+            out.append(Window("$$", None, spend, False, amounts))
+        else:
+            amounts = f"${spend['used']:,.2f} / ${limit:,.2f}"
+            if spend.get("limit_reached"):
+                amounts += " (!)"
+            out.append(Window("$$", float(pct), spend, False, amounts))
     for key, label in _WINDOWS:
         window = last_good.get(key)
         if isinstance(window, dict):

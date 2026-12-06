@@ -557,6 +557,46 @@ class ErrorEvent(AutoSwitchEvent):
 
 
 @dataclass(frozen=True)
+class SpendAlertEvent(AutoSwitchEvent):
+    """Extra usage spend began (``spend-active``) or jumped by a configured step
+    (``spend-increase``) on an account."""
+
+    kind: ClassVar[str] = "spend-increase"
+    alert_kind: str
+    account: dict
+    used: float
+    limit: float | None
+    currency: str
+    delta: float
+    unlimited: bool = False
+
+    def to_json(self) -> dict:
+        return {"event": self.alert_kind, **self._fields()}
+
+    def _fields(self) -> dict:
+        return {
+            "account": self.account,
+            "used": round(self.used, 2),
+            "limit": None if self.limit is None else round(self.limit, 2),
+            "currency": self.currency,
+            "delta": round(self.delta, 2),
+            "unlimited": self.unlimited,
+        }
+
+    def human(self, mode: QuotaDisplay = QuotaDisplay()) -> str:
+        who = f"Account-{self.account.get('number')}"
+        if self.account.get("email"):
+            who += f" ({self.account['email']})"
+        cap = "unlimited" if self.unlimited or self.limit is None else f"${self.limit:,.2f} cap"
+        if self.alert_kind == "spend-active":
+            return f"extra usage active on {who}: ${self.used:,.2f} spent ({cap})"
+        return (
+            f"extra usage increased on {who}: +${self.delta:,.2f} "
+            f"(total ${self.used:,.2f}, {cap})"
+        )
+
+
+@dataclass(frozen=True)
 class ConfigWarningEvent(AutoSwitchEvent):
     """A configuration value is syntactically fine but provably inert (e.g.
     an ``autoswitch.model`` name no account reports). Not an error: the
@@ -620,16 +660,32 @@ _earliest_future_reset_ts = poll_policy.earliest_future_reset_ts
 _parse_reset_ts = poll_policy.parse_reset_ts
 
 
-def _credits_confirmed_out(value: dict | str | None) -> bool:
+def _credits_confirmed_out(
+    value: dict | str | None, *, allow_unlimited: bool = False
+) -> bool:
     """A reading shows extra usage off or at its monthly limit. An unreadable
     one (an expired token, a failed fetch) shows nothing either way."""
-    return isinstance(value, dict) and not _spend_has_room(value)
+    return isinstance(value, dict) and not _spend_has_room(
+        value, allow_unlimited=allow_unlimited
+    )
 
 
-def _spend_has_room(value: dict | str | None) -> bool:
-    """Extra usage is on and its monthly limit is not reached."""
+def _spend_has_room(
+    value: dict | str | None, *, allow_unlimited: bool = False
+) -> bool:
+    """Extra usage is on and its monthly limit is not reached.
+
+    Uncapped (``unlimited``) spend has no ceiling to bound paid overage, so it
+    only counts as room when the user explicitly opts in.
+    """
     spend = value.get("spend") if isinstance(value, dict) else None
-    pct = spend.get("pct") if isinstance(spend, dict) else None
+    if not isinstance(spend, dict):
+        return False
+    if spend.get("limit_reached") is True:
+        return False
+    if spend.get("unlimited") is True:
+        return allow_unlimited
+    pct = spend.get("pct")
     return not isinstance(pct, bool) and isinstance(pct, (int, float)) and pct < 100
 
 
@@ -1256,6 +1312,158 @@ class AutoSwitchEngine:
             )
             return TickOutcome.ERROR
 
+    @staticmethod
+    def _parse_spend_baseline(raw: object) -> tuple[float, float | None] | None:
+        if isinstance(raw, (int, float)) and not isinstance(raw, bool) and math.isfinite(raw) and raw >= 0:
+            return float(raw), None
+        if isinstance(raw, dict):
+            used = raw.get("used")
+            if isinstance(used, (int, float)) and not isinstance(used, bool) and math.isfinite(used) and used >= 0:
+                fetched = raw.get("fetchedAt")
+                fetched_f = (
+                    float(fetched)
+                    if isinstance(fetched, (int, float)) and not isinstance(fetched, bool) and math.isfinite(fetched)
+                    else None
+                )
+                return float(used), fetched_f
+        return None
+
+    def _check_spend_alerts(
+        self,
+        usage: dict,
+        entries: Mapping[str, UsageEntry] | None = None,
+        state: dict | None = None,
+    ) -> None:
+        """Emit ``spend-active`` when extra usage starts (0 -> >0) and
+        ``spend-increase`` whenever an account's spend rises by at least
+        ``notify.spendStepUsd``.
+
+        Baselines persist in ``autoswitch_state.json`` under the state lock so
+        ``auto --once`` can fire alerts across invocations and two concurrent
+        engines (menu bar + daemon) never both emit the same alert.
+        """
+        try:
+            from ccswap.settings import load_notify_settings
+
+            step = load_notify_settings(self.switcher.backup_dir).spend_step_usd
+            accounts = (self.switcher._get_sequence_data() or {}).get("accounts", {})
+            observations: list[tuple[str, float, float | None, dict, float | None, str, bool]] = []
+            for num, value in usage.items():
+                if not isinstance(value, dict):
+                    continue
+                spend = value.get("spend")
+                if not isinstance(spend, dict):
+                    continue
+                used = spend.get("used")
+                if (
+                    isinstance(used, bool)
+                    or not isinstance(used, (int, float))
+                    or not math.isfinite(used)
+                    or used < 0
+                ):
+                    continue
+                used_f = float(used)
+                entry = entries.get(num) if entries is not None else None
+                fetched = getattr(entry, "fetched_at", None)
+                fetched_f = (
+                    float(fetched)
+                    if isinstance(fetched, (int, float)) and not isinstance(fetched, bool) and math.isfinite(fetched)
+                    else None
+                )
+                acct_meta = accounts.get(num) or {}
+                email = acct_meta.get("email") or self.switcher.account_email(num) or ""
+                org = acct_meta.get("organizationUuid") or ""
+                key = f"{email.lower()}:{org}" if email else str(num)
+                ref = {"number": num, "email": email}
+                limit = spend.get("limit")
+                currency = str(spend.get("currency", "USD"))
+                unlimited = bool(spend.get("unlimited") or limit is None)
+                observations.append((key, used_f, fetched_f, ref, limit, currency, unlimited))
+            if not observations:
+                return
+
+            def apply(book: dict) -> tuple[list[SpendAlertEvent], bool]:
+                events: list[SpendAlertEvent] = []
+                dirty = False
+                for key, used_f, fetched_f, ref, limit, currency, unlimited in observations:
+                    record = {"used": used_f}
+                    if fetched_f is not None:
+                        record["fetchedAt"] = fetched_f
+                    prev_entry = self._parse_spend_baseline(book.get(key))
+                    if prev_entry is None:
+                        book[key] = record
+                        dirty = True
+                        continue
+                    prev, prev_fetched = prev_entry
+                    if used_f < prev:
+                        # Ignore an older cached reading from another engine so it
+                        # never rewinds the baseline and causes a duplicate alert.
+                        if fetched_f is not None and prev_fetched is not None and fetched_f <= prev_fetched:
+                            continue
+                        # Billing cycle reset.
+                        book[key] = record
+                        dirty = True
+                        continue
+                    delta = used_f - prev
+                    if delta <= 0:
+                        continue
+                    if prev == 0.0 and used_f > 0.0:
+                        book[key] = record
+                        dirty = True
+                        events.append(
+                            SpendAlertEvent(
+                                alert_kind="spend-active",
+                                account=ref,
+                                used=used_f,
+                                limit=limit,
+                                currency=currency,
+                                delta=delta,
+                                unlimited=unlimited,
+                            )
+                        )
+                    elif delta >= step:
+                        book[key] = record
+                        dirty = True
+                        events.append(
+                            SpendAlertEvent(
+                                alert_kind="spend-increase",
+                                account=ref,
+                                used=used_f,
+                                limit=limit,
+                                currency=currency,
+                                delta=delta,
+                                unlimited=unlimited,
+                            )
+                        )
+                return events, dirty
+
+            if self.dry_run:
+                if not hasattr(self, "_spend_seen"):
+                    saved = (state if state is not None else self._read_state()).get("spendBaseline")
+                    self._spend_seen: dict = dict(saved) if isinstance(saved, dict) else {}
+                claimed, _ = apply(self._spend_seen)
+            else:
+                saved = (state if state is not None else self._read_state()).get("spendBaseline")
+                probe = dict(saved) if isinstance(saved, dict) else {}
+                _, dirty = apply(probe)
+                if not dirty:
+                    return
+                claimed = []
+
+                def store(s: dict) -> None:
+                    current_book = s.get("spendBaseline")
+                    current_book = dict(current_book) if isinstance(current_book, dict) else {}
+                    events, _ = apply(current_book)
+                    claimed.extend(events)
+                    s["spendBaseline"] = current_book
+
+                self._mutate_state(store)
+
+            for event in claimed:
+                self._emit(event)
+        except Exception:
+            _logger.debug("spend alert check failed", exc_info=True)
+
     def _check_waste(self, usage: dict) -> None:
         """Warn once per account per weekly reset when much of it is unused.
 
@@ -1501,6 +1709,7 @@ class AutoSwitchEngine:
         )
 
         self._check_waste(usage)
+        self._check_spend_alerts(usage, entries=entries, state=state)
 
         if not self._model_check_done:
             self._check_model_names(quarantined, usage)
@@ -1522,7 +1731,10 @@ class AutoSwitchEngine:
             # Switched away and back by hand between ticks: the same slot, a newer switch.
             or parked_switch != self._last_switch_stamp()
             or self._clears_gates(usage.get(current), headroom.get(current), settings.threshold)
-            or _credits_confirmed_out(usage.get(current))
+            or _credits_confirmed_out(
+                usage.get(current),
+                allow_unlimited=settings.credit_fallback_allow_unlimited,
+            )
         ):
             # Left by hand, back under its gates on free quota, or out of
             # credits: the park is over, and a later credit top-up must not revive it.
@@ -1944,7 +2156,10 @@ class AutoSwitchEngine:
             current == fallback
             and parked_on == current
             and trigger in ("at-limit", "proactive")
-            and _spend_has_room(usage.get(current))
+            and _spend_has_room(
+                usage.get(current),
+                allow_unlimited=settings.credit_fallback_allow_unlimited,
+            )
         ):
             # Parked on paid credits: leave only for a peer with real room,
             # not a sliver that sends us straight back.
@@ -1971,7 +2186,10 @@ class AutoSwitchEngine:
                 headroom.get(n) is not None and headroom[n] <= 0
                 for n in oauth_candidates
             )
-            and _spend_has_room(usage.get(fallback))
+            and _spend_has_room(
+                usage.get(fallback),
+                allow_unlimited=settings.credit_fallback_allow_unlimited,
+            )
             # A weeklyCaps cap is not the limit: its real quota comes first.
             and self._uncapped_spent(entries.get(fallback))
         ):

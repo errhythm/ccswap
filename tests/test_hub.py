@@ -74,6 +74,36 @@ def test_claude_usage_round_trips_through_ccswaps_parser():
     assert body["extra_usage"]["monthly_limit"] == 5000
 
 
+def test_claude_body_preserves_unlimited_spend():
+    from ccswap.json_output import usage_from_json, usage_to_json
+
+    raw = {
+        "five_hour": {"utilization": 42.0, "resets_at": "2026-11-12T15:00:00+00:00"},
+        "seven_day": {"utilization": 100.0, "resets_at": "2026-11-18T00:00:00+00:00"},
+        "extra_usage": {
+            "is_enabled": True,
+            "monthly_limit": None,
+            "used_credits": 63172,
+            "utilization": None,
+            "currency": "USD",
+        },
+    }
+    usage = build_usage_result(raw)
+    body = hub.claude_body(usage)
+    assert body["extra_usage"]["monthly_limit"] is None
+    assert body["extra_usage"]["used_credits"] == 63172.0
+    assert body["extra_usage"]["utilization"] is None
+    assert build_usage_result(body) == usage
+    wire = usage_to_json(usage)
+    assert wire["spend"]["unlimited"] is True
+    assert wire["spend"]["limit"] is None
+    assert wire["spend"]["pct"] is None
+    restored = usage_from_json(wire)
+    assert restored["spend"]["unlimited"] is True
+    assert restored["spend"]["used"] == 631.72
+    assert restored["spend"]["limit"] is None
+
+
 def test_codex_usage_round_trips_through_ccswaps_parser():
     status, body = _call("https://chatgpt.com/backend-api/wham/usage", "codex-1")
     assert status == 200

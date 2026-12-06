@@ -1139,3 +1139,26 @@ class TestWeeklyCaps:
 
         with pytest.raises(ConfigError, match=message):
             set_setting(tmp_path, "autoswitch.weeklyCaps", value)
+
+
+class TestSpendSettings:
+    def test_credit_fallback_allow_unlimited_opt_in_is_off_by_default(self, tmp_path: Path):
+        from ccswap.settings import AutoSwitchSettings, load_settings, set_setting, settings_path
+
+        assert AutoSwitchSettings().credit_fallback_allow_unlimited is False
+        assert load_settings(tmp_path).credit_fallback_allow_unlimited is False
+
+        # Non-bool truthy values must not silently opt into uncapped overage.
+        settings_path(tmp_path).write_text(
+            '{"autoswitch": {"creditFallbackAllowUnlimited": 1}}', encoding="utf-8"
+        )
+        assert load_settings(tmp_path).credit_fallback_allow_unlimited is False
+
+        set_setting(tmp_path, "autoswitch.creditFallbackAllowUnlimited", "true")
+        assert load_settings(tmp_path).credit_fallback_allow_unlimited is True
+
+    def test_spend_step_usd_setting_roundtrip(self, tmp_path: Path):
+        from ccswap.settings import load_notify_settings, set_setting
+
+        set_setting(tmp_path, "notify.spendStepUsd", "10")
+        assert load_notify_settings(tmp_path).spend_step_usd == 10.0

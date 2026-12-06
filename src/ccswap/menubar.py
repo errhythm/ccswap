@@ -444,6 +444,8 @@ def usage_summary(
     spend = usage.get("spend")
     if isinstance(spend, dict) and isinstance(spend.get("pct"), (int, float)):
         parts.append(f"$ {spend['pct']:.0f}%" + (" (!)" if spend.get("limit_reached") else ""))
+    elif isinstance(spend, dict) and spend.get("unlimited") and isinstance(spend.get("used"), (int, float)):
+        parts.append(f"$ {spend['used']:.2f} (unlimited)")
     elif isinstance(usage.get("spend_off"), dict):
         off = usage["spend_off"]
         why = ("turned off" if off.get("user_disabled")
