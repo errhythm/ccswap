@@ -68,7 +68,7 @@ File-only quota consumers can read [`<backup>/codex/usage-N.json`](codex.md#usag
 `list --json` gives each provider section (`claude`, `codex`, `agy`, merged or alone with `--provider`) a `schemaVersion` of `1`, and every account row the same usage fields as the Claude rows above: `usageStatus`, `usage`, and, as they apply, `usageFetchedAt`/`usageAgeSeconds`, `lastGoodUsage`/`lastGoodFetchedAt`/`lastGoodAgeSeconds` and `usageError`. The trust rule is the same too: `usage` is set only while the measurement is recent enough to act on, and older readings move to `lastGoodUsage`.
 
 - **Codex** windows are `fiveHour` and `weekly`, plus `credits`, `creditAllowance` and `resetCredits` when the account has them. `list` never fetches or touches credentials for Codex: it reads the snapshots that `ccswap codex usage`, `ccswap codex auto` and the dashboard save after each fetch. With none of those running, Codex rows go to `lastGoodUsage` and then `unavailable`. `usageError` carries only the error class (e.g. `CodexUsageError`). API-key logins read `api_key`.
-- **Antigravity** reports every quota bucket under `usage.scoped`, each with `name`, `pct`, `resetsAt` and `window` (`5h` or `weekly`). Weekly buckets carry the pace fields; 5h buckets don't. `list` refreshes Antigravity usage at most once a minute. The older `error` field stays on its rows. The `usage` object changed shape: it used to be the internal form (`resets_at`, `bucket_id`, `group`), and `ccswap agy usage --json` still prints that form.
+- **Antigravity** reports every quota bucket under `usage.scoped`, each with `name`, `pct`, `resetsAt` and `window` (`5h`, `weekly`, or a newer name Antigravity adds). Only weekly buckets carry the pace fields. `list` refreshes Antigravity usage at most once a minute. The older `error` field stays on its rows. The `usage` object changed shape: it used to be the internal form (`resets_at`, `bucket_id`, `group`), and `ccswap agy usage --json` still prints that form.
 
 ## Windows on every row
 
@@ -79,8 +79,8 @@ Every account row, on every provider, also carries `windows`: one uniform list o
  "durationS": 18000, "scope": null}
 ```
 
-- `scope` is `null` (account-wide), `{"model": "Fable"}` (Claude per-model weekly) or `{"group": "...", "bucket": "..."}` (an Antigravity bucket). `pct` can be `null`.
-- Ids: `5h`, `7d` (Claude), `weekly` (Codex), `model:<name>`, and `<group>/<bucketId>/5h` or `<group>/<bucketId>/weekly` for Antigravity (groups can share a bucket).
+- `scope` is `null` (account-wide), `{"model": "Fable"}` (Claude per-model weekly) or `{"group": "...", "bucket": "..."}` (an Antigravity bucket). `pct` can be `null`. `durationS` is `null` for an Antigravity window other than `5h` or `weekly`, since its length isn't known.
+- Ids: `5h`, `7d` (Claude), `weekly` (Codex), `model:<name>`, and `<group>/<bucketId>/<window>` for Antigravity (groups can share a bucket).
 - Weekly windows add the pace fields (`expectedPct`, `aheadOfPace`, ...) when computable; `countdown`/`clock` follow `resetsAt`.
 - `spend`, `credits` and `creditAllowance` have no fixed period and stay only in `usage`.
 

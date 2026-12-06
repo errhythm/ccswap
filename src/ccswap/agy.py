@@ -32,6 +32,7 @@ _RELATIVE_AUTH = Path(".gemini/antigravity-cli/antigravity-oauth-token")
 _SSH_KEYS = ("SSH_TTY", "SSH_CLIENT", "SSH_CONNECTION")
 _USAGE_TIMEOUT = 45
 _USAGE_PROMPT = "/usage"
+_NO_USAGE_SUBCOMMAND = 'unexpected argument "usage"'
 _POLL_SECONDS = 60
 _ORPHAN_TEMPDIR_GRACE_S = 120.0
 _CLI_MISSING = (
@@ -172,7 +173,8 @@ def parse_usage(document: dict) -> dict:
                     or not isinstance(fraction, (int, float))
                     or not math.isfinite(fraction)
                     or not 0 <= fraction <= 1
-                    or window not in ("weekly", "5h")
+                    # Unknown windows are kept; only weekly and 5h drive switching.
+                    or not isinstance(window, str) or not window
                     or not isinstance(bucket_id, str)
                     or not isinstance(bucket_name, str)
                     or not isinstance(reset, str)
@@ -643,11 +645,22 @@ class AgyAccountSwitcher:
             result = None
             failure = None
             try:
-                # A warm-up turn needs no slash commands; /usage is one.
-                extra = [] if prompt == _USAGE_PROMPT else ["--sandbox", "--disable-slash-commands"]
-                result = spawn.run([binary, "-p", prompt, "--output-format", "json", *extra],
-                                   cwd=home, env=env, capture_output=True, text=True,
-                                   stdin=subprocess.DEVNULL, timeout=timeout)
+                def run(argv: list[str], limit: float):
+                    return spawn.run([binary, *argv], cwd=home, env=env, capture_output=True,
+                                     text=True, stdin=subprocess.DEVNULL, timeout=limit)
+
+                if prompt == _USAGE_PROMPT:
+                    result = run(["usage", "--json"], timeout)
+                    # agy before 1.5.22 has no usage subcommand; its print mode runs /usage.
+                    if result.returncode != 0 and _NO_USAGE_SUBCOMMAND in (result.stderr or ""):
+                        remaining = deadline - time.monotonic()
+                        if remaining <= 0:
+                            raise subprocess.TimeoutExpired(binary, timeout)
+                        result = run(["-p", prompt, "--output-format", "json"], remaining)
+                else:
+                    # A warm-up turn needs no slash commands.
+                    result = run(["-p", prompt, "--output-format", "json",
+                                  "--sandbox", "--disable-slash-commands"], timeout)
             except (OSError, subprocess.SubprocessError):
                 failure = "Antigravity usage command failed or timed out"
             finally:
@@ -878,7 +891,7 @@ class AgyAccountSwitcher:
                 pct = window["pct"]
                 if type(pct) not in (int, float) or not math.isfinite(pct) or not 0 <= pct <= 100:
                     raise ValueError
-                if window["window"] not in ("weekly", "5h"):
+                if not isinstance(window["window"], str) or not window["window"]:
                     raise ValueError
                 if any(not isinstance(window[key], str) for key in ("name", "group", "bucket_id", "bucket_name", "resets_at")):
                     raise ValueError
