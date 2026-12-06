@@ -44,7 +44,10 @@ ccswap config set usage.resetGrants true   # opt-in: show Claude banked resets, 
 ccswap config set history.enabled off      # stop recording usage history (on by default; see commands.md)
 ccswap config set history.retentionDays 400  # delete monthly history files older than this (1 to 3650)
 ccswap config set notify.command 'notify-send "$CCSWAP_TITLE" "$CCSWAP_MESSAGE"'  # run on auto-switch events (see auto-switching.md)
-ccswap config set notify.events switch,error  # which events run it; default switch,account-quarantined,all-exhausted,error
+ccswap config set notify.events switch,error  # which events run it; default switch,account-quarantined,all-exhausted,error,spend-active,spend-increase
+ccswap config set notify.spendStepUsd 10   # spend-increase fires every 10 (account currency) of extra usage
+ccswap config set autoswitch.creditFallbackAllowUnlimited true  # let creditFallback park on an account with no monthly cap
+ccswap config set guard.blockThreshold 95  # extra-usage guard trips at 95% while overage is allowed (see guard.md)
 ccswap config unset autoswitch.threshold   # back to the default
 ccswap config path                         # the file `set` writes
 ```
