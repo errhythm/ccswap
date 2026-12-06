@@ -910,7 +910,8 @@ def make_handler(
 
             raw_token = extract_request_token(self.headers)
             account_id = resolver_fn(raw_token) if raw_token else None
-            if not account_id and _is_messages_post(self.command, self.path):
+            # With blocking off there's nothing to decide, so an unknown token passes too.
+            if not account_id and state.block_extra_usage and _is_messages_post(self.command, self.path):
                 self._send_json(
                     403,
                     {

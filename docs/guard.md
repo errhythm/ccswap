@@ -50,7 +50,7 @@ The guard reacts after the fact. The first paid request is already billed by the
 
 ## Accounts it doesn't know
 
-The guard matches each request's token to a saved ccswap account: the account's backup, the previous backup, its `ccswap run` session profile and the active login. A message request whose token matches none of them gets a 403, because the guard can't tell which account would be billed. Other endpoints pass through.
+The guard matches each request's token to a saved ccswap account: the account's backup, the previous backup, its `ccswap run` session profile and the active login. A message request whose token matches none of them gets a 403, because the guard can't tell which account would be billed. Other endpoints pass through, and so does everything when `guard.blockExtraUsage` is off.
 
 You'll see the 403 right after `claude /login` to an account you haven't added. Run `ccswap add` and retry. If the account is already added, check the guard can read its credentials (on macOS, that the Keychain is unlocked). The guard rescans credentials at once when it sees a new token, and at most every 10 seconds for a token it has already failed to match.
 
@@ -69,7 +69,7 @@ You'll see the 403 right after `claude /login` to an account you haven't added. 
 
 ```bash
 ccswap config set guard.port 8318              # loopback port (1024 to 65535)
-ccswap config set guard.blockExtraUsage false  # forward everything, block nothing
+ccswap config set guard.blockExtraUsage false  # pass everything through: no blocks, no account check
 ccswap config set guard.blockThreshold 95      # trip earlier (50 to 100) while overage is allowed
 ```
 

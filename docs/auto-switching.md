@@ -177,7 +177,7 @@ The command runs through `/bin/sh -c` (`cmd.exe` on Windows) with:
 
 Two events watch each Claude account's extra-usage spend. `spend-active` fires when an account starts spending (from 0 to more than 0). `spend-increase` fires each time its spend has risen by at least `notify.spendStepUsd` since the last alert (default 5, in the account's own currency despite the name). The payload carries `used`, `limit` (null when the account has no monthly cap), `currency`, `delta` and `unlimited`.
 
-The last amount seen is saved in `autoswitch_state.json`, so `ccswap auto --once` from cron still alerts, and when `ccswap auto` and the menu bar both run only one of them sends each alert. The first reading of an account only sets the starting point, so turning this on never alerts for spend that already happened. A new billing month starts over from the lower amount. The menu bar shows both as native notifications even without `notify.command`. To stop them, set `notify.events` without the two kinds.
+The last amount seen is saved in `autoswitch_state.json`, so `ccswap auto --once` from cron still alerts, and when `ccswap auto` and the menu bar both run only one of them sends each alert. The first reading of an account only sets the starting point, so turning this on never alerts for spend that already happened. A new billing month starts over from the lower amount. `notify.events` only picks what runs `notify.command`; leave the two kinds out to stop the command getting them. The menu bar shows both as native notifications either way, like its other auto-switch notifications, so silence those in System Settings → Notifications.
 
 For a hard stop rather than an alert, see the [extra-usage guard](guard.md).
 
