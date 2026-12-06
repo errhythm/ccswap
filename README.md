@@ -83,6 +83,8 @@ Optional [five-hour window warming](docs/auto-switching.md#optional-five-hour-wi
 
 **Quota in T3 Code.** `ccswap hub install` runs a small read-only server at login that speaks CLIProxyAPI's management API. In T3 Code, add a CLIProxyAPI hub with the URL `http://127.0.0.1:8317` and the key from `ccswap hub key`, and every ccswap account shows its quota there. No token leaves ccswap. [T3 Code hub](docs/hub.md)
 
+**Stop paid extra usage.** `ccswap guard install` runs a local proxy. Point Claude Code at it with `ANTHROPIC_BASE_URL=http://127.0.0.1:8318`, and once an account runs out of plan quota it answers with a 429 instead of letting the request bill as extra usage. [Extra-usage guard](docs/guard.md)
+
 **Inside Claude Code.** An optional statusline and a `/ccswap` pane, both off until you turn them on. [Statusline and mod](https://github.com/errhythm/ccswap/blob/main/docs/statusline-and-mod.md)
 
 ## Documentation
@@ -94,6 +96,7 @@ Optional [five-hour window warming](docs/auto-switching.md#optional-five-hour-wi
 - [Antigravity accounts](docs/antigravity.md)
 - [Dashboard and menu bar](https://github.com/errhythm/ccswap/blob/main/docs/dashboard.md)
 - [T3 Code hub](docs/hub.md): show ccswap quota in T3 Code as a CLIProxyAPI hub
+- [Extra-usage guard](docs/guard.md): a local proxy that stops Claude Code before it bills paid extra usage
 - [Statusline and mod](https://github.com/errhythm/ccswap/blob/main/docs/statusline-and-mod.md)
 - [Configuration, backup and sharing](https://github.com/errhythm/ccswap/blob/main/docs/configuration.md)
 - [JSON output for scripting](https://github.com/errhythm/ccswap/blob/main/docs/json.md)

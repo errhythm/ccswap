@@ -31,6 +31,7 @@ import math
 import os
 import re
 import ssl
+import sys
 import threading
 import time
 import urllib.request
@@ -110,6 +111,15 @@ def _is_guard_url(url: str, host: str, port: int) -> bool:
     return False
 
 
+def _managed_settings_path() -> Path:
+    """Claude Code's file-based managed settings for this OS."""
+    if os.name == "nt":
+        return Path(r"C:\Program Files\ClaudeCode\managed-settings.json")
+    if sys.platform == "darwin":
+        return Path("/Library/Application Support/ClaudeCode/managed-settings.json")
+    return Path("/etc/claude-code/managed-settings.json")
+
+
 def detect_conflicting_base_url(
     host: str = DEFAULT_HOST,
     port: int = DEFAULT_PORT,
@@ -119,9 +129,9 @@ def detect_conflicting_base_url(
 ) -> tuple[str, str] | None:
     """Return ``(source, url)`` if a non-guard ``ANTHROPIC_BASE_URL`` is configured.
 
-    Checks the process environment and Claude Code's ``settings.json`` /
-    ``settings.local.json`` ``env`` block so enabling the guard never silently
-    bypasses a user's existing gateway.
+    Checks the process environment and the ``env`` block of Claude Code's
+    user, project (current directory) and managed settings, so enabling the
+    guard never silently bypasses a user's existing gateway.
     """
     env_map = os.environ if env is None else env
     env_url = (env_map.get("ANTHROPIC_BASE_URL") or "").strip()
@@ -129,8 +139,14 @@ def detect_conflicting_base_url(
         return ("environment variable ANTHROPIC_BASE_URL", env_url)
 
     config_home = claude_config_home or paths.get_claude_config_home()
-    for name in ("settings.json", "settings.local.json"):
-        cfg_path = config_home / name
+    project = Path.cwd() / ".claude"
+    # shortcut: only the current directory's project settings, since the guard can't
+    # know every project Claude Code runs in; and managed-settings.d/ isn't read.
+    candidates = [config_home / "settings.json", config_home / "settings.local.json"]
+    if project.resolve() != config_home.resolve():
+        candidates += [project / "settings.json", project / "settings.local.json"]
+    candidates.append(_managed_settings_path())
+    for cfg_path in candidates:
         try:
             raw = cfg_path.read_text(encoding="utf-8")
         except OSError:
@@ -894,7 +910,8 @@ def make_handler(
 
             raw_token = extract_request_token(self.headers)
             account_id = resolver_fn(raw_token) if raw_token else None
-            if not account_id and _is_messages_post(self.command, self.path):
+            # With blocking off there's nothing to decide, so an unknown token passes too.
+            if not account_id and state.block_extra_usage and _is_messages_post(self.command, self.path):
                 self._send_json(
                     403,
                     {
