@@ -1124,7 +1124,10 @@ def _agy_run_command(argv: list[str]) -> None:
     parser.add_argument(
         "--auto-pick",
         action="store_true",
-        help="Pick the least-busy Antigravity account with headroom under the autoswitch threshold.",
+        help=(
+            "Pick the Antigravity account with the lowest usage under the autoswitch "
+            "threshold, spreading launches made within 15s of each other."
+        ),
     )
     parser.add_argument(
         "--fail-closed",
@@ -1187,7 +1190,7 @@ def _agy_run_launch(args: argparse.Namespace, tail: list[str]) -> None:
                     print(
                         dimmed(
                             f"ccswap agy run: picked account {num} ({pick_email}), "
-                            f"{count} active lease{'' if count == 1 else 's'}, {quota}"
+                            f"{count} other launch{'' if count == 1 else 'es'} in the last 15s, {quota}"
                         )
                     )
             else:

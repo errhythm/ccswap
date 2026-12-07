@@ -1089,8 +1089,11 @@ class AgyAccountSwitcher:
     ) -> tuple[str, str, int, float | None] | None:
         """Pick the healthiest saved Antigravity account below ``threshold`` from cache.
 
-        Uses a short file-locked launch lease so simultaneous ``ccswap agy run``
-        calls spread cleanly across accounts without blocking on 45s usage polls.
+        Ranks by cached usage. A short file-locked launch lease (15s) spreads
+        simultaneous ``ccswap agy run`` calls across accounts without blocking on
+        45s usage polls. Running agy sessions are not counted, so after 15s the
+        pick is lowest usage only. The returned count is the number of unexpired
+        leases on the picked account, not live sessions.
         """
         from ccswap.agy_autoswitch import MAX_USAGE_AGE_S, gemini_windows
 
