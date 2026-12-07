@@ -43,7 +43,8 @@ from typing import Any
 from urllib.parse import unquote, urlsplit
 
 from ccswap import hub, oauth, paths, poll_policy, session
-from ccswap.credentials import CredentialStore, looks_like_api_key
+from ccswap.credentials import KEYCHAIN_RECHECK_COOLDOWN_S, CredentialStore, looks_like_api_key
+from ccswap.exceptions import CredentialReadError
 from ccswap.fsutil import atomic_write_text
 from ccswap.models import Platform
 from ccswap.settings import GuardSettings, load_credential_settings, load_guard_settings
@@ -302,6 +303,22 @@ class AccountTokenResolver:
         if hasattr(self._store, "_keychain_op_failed"):
             self._store._keychain_op_failed = False
 
+    def _arm_keychain_backoff(self) -> None:
+        """Record a session-profile Keychain failure in the store's cooldown.
+
+        Mirrors what ``CredentialStore`` does after its own Keychain timeout, so
+        one stalled read costs the scan one retry budget instead of one per
+        profile. ``resolve_detailed`` clears it before its single re-scan.
+        """
+        if hasattr(self._store, "_keychain_op_failed"):
+            self._store._keychain_op_failed = True
+        if hasattr(self._store, "_keychain_usable_cache"):
+            self._store._keychain_usable_cache = False
+        if hasattr(self._store, "_keychain_disabled_until"):
+            self._store._keychain_disabled_until = (
+                time.monotonic() + KEYCHAIN_RECHECK_COOLDOWN_S
+            )
+
     def _sequence_stat(self) -> tuple[int, int, int] | None:
         try:
             st = (self.backup_root / "sequence.json").stat()
@@ -403,6 +420,11 @@ class AccountTokenResolver:
                         stok = _extract_credential_token(screds)
                         if stok:
                             new_map[_token_hash(stok)] = acct
+            except CredentialReadError:
+                degraded = True
+                # The strict read already retried; arm the store's cooldown so the
+                # remaining profiles skip Keychain instead of each stalling again.
+                self._arm_keychain_backoff()
             except Exception:
                 degraded = True
 

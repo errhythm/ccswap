@@ -1162,3 +1162,53 @@ def test_reset_transient_keychain_backoff_respects_file_mode_pin(tmp_path: Path)
     store._keychain_usable_cache = False
     resolver._reset_transient_keychain_backoff()
     assert store._keychain_usable_cache is False
+
+
+def test_session_keychain_failure_arms_shared_backoff_for_the_scan(tmp_path: Path, monkeypatch):
+    from types import SimpleNamespace
+
+    from ccswap import session
+    from ccswap.exceptions import CredentialReadError
+
+    (tmp_path / "sequence.json").write_text(
+        json.dumps({
+            "activeAccountNumber": 1,
+            "accounts": {
+                str(i): {"email": f"u{i}@example.com", "organizationUuid": f"org-{i}"}
+                for i in range(1, 5)
+            },
+        }),
+        encoding="utf-8",
+    )
+    resolver = guard.AccountTokenResolver(tmp_path)
+    resolver._retry_delay_s = 0.0
+    store = resolver._store
+    sdir = tmp_path / "profile"
+    sdir.mkdir()
+
+    monkeypatch.setattr(
+        store, "_read_account_credentials", lambda slot, email, failed=None, *, cached=False: ""
+    )
+    monkeypatch.setattr(store, "_read_previous_backup", lambda slot, email, failed=None: "")
+    monkeypatch.setattr(
+        store,
+        "_read_active_credentials",
+        lambda: SimpleNamespace(value=None, degraded=False, keychain_unavailable=False),
+    )
+    monkeypatch.setattr(store, "_keychain_platform", lambda: True)
+    monkeypatch.setattr(guard, "_read_active_claude_identity", lambda: None)
+    monkeypatch.setattr(session, "session_dir_for", lambda root, slot, email: sdir)
+    monkeypatch.setattr(session, "session_identity_drifted", lambda *a: False)
+    reads = {"n": 0}
+
+    def stalled(*a, **kw):
+        reads["n"] += 1
+        raise CredentialReadError("keychain timed out")
+
+    monkeypatch.setattr(session, "read_config_dir_credentials", stalled)
+
+    acct, unavailable = resolver.resolve_detailed("tok-unknown")
+    assert acct is None
+    assert unavailable is True
+    # One stalled session read per scan (initial + one retry), not one per profile.
+    assert reads["n"] == 2
