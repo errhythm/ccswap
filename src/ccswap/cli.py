@@ -1154,6 +1154,7 @@ def _agy_run_launch(args: argparse.Namespace, tail: list[str]) -> None:
     """Resolve an Antigravity account, stage its isolated directory, and exec agy."""
     try:
         from ccswap.agy import AgyAccountSwitcher, AgyError
+        from ccswap.codex_autoswitch import _codex_gates
         from ccswap.settings import load_guard_settings, load_run_settings, load_settings
 
         if tail in (["--version"], ["-v"], ["--help"], ["-h"]):
@@ -1181,6 +1182,7 @@ def _agy_run_launch(args: argparse.Namespace, tail: list[str]) -> None:
                 reserve_7d=run_cfg.reserve_percent_7d,
                 record_lease=True,
                 hard_ceiling=hard_ceiling,
+                gates=_codex_gates(settings, "agy"),
             )
             if picked is not None:
                 num, pick_email, count, used = picked

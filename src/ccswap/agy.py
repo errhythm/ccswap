@@ -1086,8 +1086,14 @@ class AgyAccountSwitcher:
         reserve_7d: float = 0.0,
         record_lease: bool = True,
         hard_ceiling: float | None = None,
+        gates: dict[str, float] | None = None,
     ) -> tuple[str, str, int, float | None] | None:
         """Pick the healthiest saved Antigravity account below ``threshold`` from cache.
+
+        ``gates`` maps a lowercased window label (``"5h"``, ``"weekly"``) to its
+        own threshold, the same per-window gates AgyAutoSwitchEngine applies;
+        a window without an entry uses ``threshold``. The ``hard_ceiling`` tier
+        ignores them.
 
         Ranks by cached usage. A short file-locked launch lease (15s) spreads
         simultaneous ``ccswap agy run`` calls across accounts without blocking on
@@ -1127,7 +1133,14 @@ class AgyAccountSwitcher:
             for e in pruned:
                 lease_counts[e["slot"]] = lease_counts.get(e["slot"], 0) + 1
 
-            def _rank(limit: float, r5: float, r7: float, *, require_known: bool = False):
+            def _rank(
+                limit: float,
+                r5: float,
+                r7: float,
+                *,
+                require_known: bool = False,
+                window_gates: dict[str, float] | None = None,
+            ):
                 ranked = []
                 regular_found = False
                 for order, (num, meta) in enumerate(sorted(accounts.items(), key=lambda kv: int(kv[0]))):
@@ -1150,7 +1163,8 @@ class AgyAccountSwitcher:
                     over = False
                     for label, pct, _ in windows:
                         reserve = r5 if label == "5h" else r7
-                        if pct + count * reserve >= limit:
+                        gate = (window_gates or {}).get(label.lower(), limit)
+                        if pct + count * reserve >= gate:
                             over = True
                             break
                     if over:
@@ -1174,7 +1188,7 @@ class AgyAccountSwitcher:
                     ranked = [r for r in ranked if not r[0]]
                 return ranked
 
-            ranked = _rank(threshold, reserve_5h, reserve_7d)
+            ranked = _rank(threshold, reserve_5h, reserve_7d, window_gates=gates)
             if not ranked and hard_ceiling is not None and hard_ceiling > threshold:
                 ranked = _rank(hard_ceiling, 0.0, 0.0, require_known=True)
             if not ranked:

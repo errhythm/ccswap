@@ -2356,6 +2356,64 @@ def test_agy_cli_run_fail_closed_uses_guard_block_threshold_as_ceiling(
     assert exec_calls == []
 
 
+def test_agy_cli_run_auto_pick_honours_per_window_gates(provider, monkeypatch, capsys):
+    from ccswap import cli
+    from ccswap.settings import set_setting
+
+    two_accounts(provider)
+    backup_root = provider.backup_dir.parent
+
+    def set_usage(num: str, weekly: float, five_hour: float) -> None:
+        payload = quota()
+        for group in payload["command"]["data"]["groups"]:
+            for bucket in group["buckets"]:
+                bucket["remaining_fraction"] = weekly if bucket["window"] == "weekly" else five_hour
+        provider._write(
+            provider.backup_dir / f"usage-{num}.json",
+            {
+                "lastGood": agy.parse_usage(payload),
+                "fetchedAt": time.time(),
+                "attemptedAt": time.time(),
+                "error": None,
+                "recovery": None,
+            },
+        )
+
+    staged, exec_calls = [], []
+    monkeypatch.setattr(cli, "_exec_agy", lambda tail, env: exec_calls.append((tail, env)))
+    monkeypatch.setattr(cli.paths, "get_backup_root", lambda: backup_root)
+    monkeypatch.setattr(agy, "AgyAccountSwitcher", lambda debug=False: provider)
+    monkeypatch.setattr(
+        provider,
+        "stage_session_dir",
+        lambda num, tail: staged.append(num) or (None, tail, {"STAGED": num}),
+    )
+
+    # Account 1: weekly 80% used, 5h 10%. Account 2: weekly 50%, 5h 85%.
+    # Under the flat 90% threshold both have room and account 1 ranks lower.
+    set_usage("1", 0.20, 0.90)
+    set_usage("2", 0.50, 0.15)
+    capsys.readouterr()
+    cli._agy_run_command(["run", "--auto-pick", "--quiet", "--", "acp"])
+    assert staged == ["1"]
+
+    # autoswitch.threshold7d=75 is the weekly gate AgyAutoSwitchEngine uses:
+    # account 1 is over it, so account 2 is picked.
+    set_setting(backup_root, "autoswitch.threshold7d", "75")
+    staged.clear()
+    exec_calls.clear()
+    cli._agy_run_command(["run", "--auto-pick", "--quiet", "--", "acp"])
+    assert staged == ["2"]
+
+    # Both over the weekly gate, both under the 90% default: nothing is picked.
+    set_usage("2", 0.20, 0.90)
+    staged.clear()
+    exec_calls.clear()
+    cli._agy_run_command(["run", "--auto-pick", "--quiet", "--", "acp"])
+    assert staged == []
+    assert exec_calls == [(["acp"], {})]
+
+
 def test_agy_cli_bare_run_stages_the_account_matching_the_native_login(provider, monkeypatch):
     from ccswap import cli
 
