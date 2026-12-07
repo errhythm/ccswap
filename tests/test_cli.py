@@ -2494,6 +2494,93 @@ class TestRunAutoResolve:
         assert ("run", "2", [], True, None) in calls
         pick.assert_not_called()
 
+    def test_explicit_auto_pick_flag_bypasses_mapping_and_quiet_silences_stderr(
+        self, tmp_path, monkeypatch, capsys
+    ):
+        calls, pick = self._auto_pick_run(
+            tmp_path, monkeypatch, setting=False, mapped=True,
+            picked=("3", "x@y.com", 0, 31.0),
+            extra=["--auto-pick", "--quiet"],
+        )
+        assert ("run", "3", [], True, None) in calls
+        pick.assert_called_once()
+        captured = capsys.readouterr()
+        assert captured.out == ""
+        assert captured.err == ""
+
+    def test_fail_closed_exits_3_when_no_account_has_room(
+        self, tmp_path, monkeypatch, capsys
+    ):
+        with pytest.raises(SystemExit) as exc:
+            self._auto_pick_run(
+                tmp_path, monkeypatch, setting=False, mapped=False,
+                picked=None, extra=["--auto-pick", "--fail-closed", "--quiet"],
+            )
+        assert exc.value.code == 3
+        captured = capsys.readouterr()
+        assert captured.out == ""
+        assert "--fail-closed" in captured.err
+
+    def test_fail_closed_busy_lease_lock_still_launches_picked_account(
+        self, tmp_path, monkeypatch, capsys
+    ):
+        from ccswap import session as session_mod
+        from ccswap.exceptions import LockError
+
+        repo = tmp_path / "repo"
+        repo.mkdir()
+        backup = tmp_path / "backup"
+        backup.mkdir()
+        sw = self._fake_switcher(backup, {"accounts": {}, "sequence": []})
+        sw.switchable_account_numbers.return_value = ["1", "2"]
+        sw.account_kind_for.return_value = "oauth"
+        sw.account_identity.side_effect = lambda n: {"email": f"{n}@x.com"}
+        sw.live_session_starts_for.return_value = []
+        sw._get_sequence_data_migrated.return_value = {}
+        sw._find_account_slot.return_value = None
+        sw.usage_entries_by_account.return_value = {
+            "1": MagicMock(decision_value=lambda: {"five_hour": {"pct": 95.0}}, last_good=None),
+            "2": MagicMock(decision_value=lambda: {"five_hour": {"pct": 30.0}}, last_good=None),
+        }
+
+        class BusyLock:
+            def __init__(self, path, timeout=10.0):
+                pass
+
+            def __enter__(self):
+                raise LockError("Failed to acquire lock - another instance may be running")
+
+            def __exit__(self, *args):
+                return False
+
+        calls = []
+        fake_mgr = self._fake_manager(calls)
+        fake_mgr._default_login_identity = staticmethod(lambda: None)
+        monkeypatch.chdir(repo)
+        monkeypatch.setattr(session_mod, "FileLock", BusyLock)
+        monkeypatch.setattr(session_mod, "list_sessions", lambda d=None: [])
+        with patch("ccswap.session.SessionManager", fake_mgr), \
+             patch("ccswap.cli.ClaudeAccountSwitcher", return_value=sw), \
+             patch("os.geteuid", return_value=1000, create=True), \
+             patch.object(
+                 sys, "argv", ["claude-swap", "run", "--auto-pick", "--fail-closed", "--quiet"]
+             ):
+            cli.main()
+        assert ("run", "2", [], True, None) in calls
+        captured = capsys.readouterr()
+        assert captured.out == ""
+        assert captured.err == ""
+
+    def test_fail_closed_passes_through_version_probe_without_picking(
+        self, tmp_path, monkeypatch, capsys
+    ):
+        calls, pick = self._auto_pick_run(
+            tmp_path, monkeypatch, setting=True, mapped=False,
+            picked=None, extra=["--auto-pick", "--fail-closed", "--quiet", "--", "--version"],
+        )
+        assert ("exec_default", ["--version"]) in calls
+        pick.assert_not_called()
+
     def test_removed_account_falls_back_with_warning(self, tmp_path, monkeypatch, capsys):
         from ccswap.mappings import MappingStore
 

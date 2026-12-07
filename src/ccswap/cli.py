@@ -187,6 +187,27 @@ Examples:
         ),
     )
     parser.add_argument(
+        "--auto-pick",
+        action="store_true",
+        help=(
+            "Pick the least-busy account with headroom under the autoswitch "
+            "threshold, ignoring directory mappings (overrides run.autoPick)"
+        ),
+    )
+    parser.add_argument(
+        "--fail-closed",
+        action="store_true",
+        help=(
+            "Exit with status 3 instead of falling back to the default login "
+            "when no account has room (overrides run.failClosed)"
+        ),
+    )
+    parser.add_argument(
+        "--quiet",
+        action="store_true",
+        help="Suppress informational notices on stderr before exec'ing claude",
+    )
+    parser.add_argument(
         "--debug",
         action="store_true",
         help="Enable debug logging",
@@ -221,6 +242,15 @@ def _run_launch(args: argparse.Namespace, tail: list[str]) -> None:
         from ccswap.settings import load_run_settings
 
         manager = SessionManager(switcher)
+        run_cfg = load_run_settings(switcher.backup_dir)
+        fail_closed = args.fail_closed or run_cfg.fail_closed
+        want_auto_pick = args.auto_pick or run_cfg.auto_pick
+
+        # Pure metadata invocations (`--version`, `--help`) never consume quota
+        # and must keep working even when all accounts are exhausted.
+        if tail in (["--version"], ["-v"], ["--help"], ["-h"]):
+            manager.exec_default(tail)
+            return  # only reachable in tests
 
         if args.account is not None:
             _refuse_session_in_file_backend(switcher)
@@ -233,8 +263,9 @@ def _run_launch(args: argparse.Namespace, tail: list[str]) -> None:
             )
             return  # only reachable in tests where exec/exit is mocked
 
-        # No account given: resolve from the current directory's mapping.
-        slot, email = switcher.slot_for_directory(os.getcwd())
+        # No account given: resolve from the current directory's mapping unless
+        # --auto-pick was explicitly requested on the command line.
+        slot, email = (None, None) if args.auto_pick else switcher.slot_for_directory(os.getcwd())
         if slot is not None:
             _refuse_session_in_file_backend(switcher)
             manager.run(
@@ -246,13 +277,24 @@ def _run_launch(args: argparse.Namespace, tail: list[str]) -> None:
             )
             return  # only reachable in tests
         if email is not None:
+            if fail_closed:
+                error(
+                    f"ccswap run: mapped account {email} no longer exists; "
+                    "refusing to fall back to the default login (--fail-closed)."
+                )
+                sys.exit(3)
             warning(
                 f"Mapped account {email} no longer exists — "
                 "launching the default account."
             )
-        elif load_run_settings(switcher.backup_dir).auto_pick:
+        elif want_auto_pick:
             try:
-                picked = auto_pick_slot(switcher, args.require_session)
+                picked = auto_pick_slot(
+                    switcher,
+                    args.require_session,
+                    record_lease=True,
+                    fail_closed=fail_closed,
+                )
             except Exception as exc:  # a launch must not fail on the picker
                 logging.getLogger(__name__).debug("auto-pick failed", exc_info=True)
                 if args.require_session:
@@ -260,19 +302,27 @@ def _run_launch(args: argparse.Namespace, tail: list[str]) -> None:
                         f"--require-session: could not pick an account ({exc}); "
                         "refusing to run plain claude on the default login."
                     ) from exc
-                print(dimmed(f"ccswap run: could not pick an account ({exc}) — launching the default account."))
+                if fail_closed:
+                    error(
+                        f"ccswap run: could not pick an account ({exc}); "
+                        "refusing to fall back to the default login (--fail-closed)."
+                    )
+                    sys.exit(3)
+                if not args.quiet:
+                    print(dimmed(f"ccswap run: could not pick an account ({exc}) — launching the default account."))
                 manager.exec_default(tail)
                 return  # only reachable in tests
             if picked is not None:
                 num, pick_email, count, used = picked
-                mode = load_ui_settings(switcher.backup_dir).effective_quota_display
-                quota = mode.label(used) if used is not None else "usage unknown"
-                print(
-                    dimmed(
-                        f"ccswap run: picked account {num} ({pick_email}), "
-                        f"{count} live session{'' if count == 1 else 's'}, {quota}"
+                if not args.quiet:
+                    mode = load_ui_settings(switcher.backup_dir).effective_quota_display
+                    quota = mode.label(used) if used is not None else "usage unknown"
+                    print(
+                        dimmed(
+                            f"ccswap run: picked account {num} ({pick_email}), "
+                            f"{count} live session{'' if count == 1 else 's'}, {quota}"
+                        )
                     )
-                )
                 _refuse_session_in_file_backend(switcher)
                 manager.run(
                     num,
@@ -288,19 +338,27 @@ def _run_launch(args: argparse.Namespace, tail: list[str]) -> None:
                     "autoswitch threshold; refusing to run plain claude on the "
                     "default login."
                 )
-            print(
-                dimmed(
+            if fail_closed:
+                error(
                     "ccswap run: no account has room under the autoswitch "
-                    "threshold — launching the default account."
+                    "threshold; refusing to launch (--fail-closed)."
                 )
-            )
+                sys.exit(3)
+            if not args.quiet:
+                print(
+                    dimmed(
+                        "ccswap run: no account has room under the autoswitch "
+                        "threshold — launching the default account."
+                    )
+                )
         else:
-            print(
-                dimmed(
-                    f"No account mapped for {os.getcwd()} — "
-                    "launching the default account."
+            if not args.quiet:
+                print(
+                    dimmed(
+                        f"No account mapped for {os.getcwd()} — "
+                        "launching the default account."
+                    )
                 )
-            )
         manager.exec_default(tail)
     except ClaudeSwitchError as e:
         error(f"Error: {e}")
