@@ -2598,7 +2598,9 @@ def test_reap_orphan_tempdirs_leaves_symlinks_and_plain_files(provider, tmp_path
     os.utime(target, (old, old))
     link = provider.backup_dir / "ccswap-agy-link"
     link.symlink_to(target, target_is_directory=True)
-    os.utime(link, (old, old), follow_symlinks=False)
+    # Windows can't set a symlink's own times; the aged target still covers the case.
+    if os.utime in os.supports_follow_symlinks:
+        os.utime(link, (old, old), follow_symlinks=False)
     plain = provider.backup_dir / "ccswap-agy-plainfile"
     plain.write_text("not a dir")
     os.utime(plain, (old, old))
