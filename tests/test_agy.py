@@ -13,6 +13,7 @@ import concurrent.futures
 import hashlib
 import json
 import os
+import shutil
 import subprocess
 import sys
 import time
@@ -22,6 +23,9 @@ from types import SimpleNamespace
 import pytest
 
 from ccswap import agy, cli, macos_keychain, providers
+
+# Looked up before the provider fixture replaces shutil.which with a fake.
+_REAL_AGY = shutil.which("agy")
 
 
 def auth(email="one@example.com", **extra):
@@ -1956,7 +1960,6 @@ def test_agy_stage_session_dir_isolates_token_and_symlinks_t3_state(provider, tm
     assert rewritten == ["acp", "--gemini-dir", str(stage), "--app-data-dir", "antigravity-acp"]
     assert env_updates["GEMINI_HOME"] == str(stage)
     assert env_updates["AGY_CLI_FORCE_FILE_TOKEN_STORAGE"] == "1"
-    assert env_updates["AGY_ACP_FORCE_FILE_STORAGE"] == "1"
 
     staged_token = stage / "antigravity-acp" / "antigravity-oauth-token"
     assert staged_token.is_file() and not staged_token.is_symlink()
@@ -2754,3 +2757,21 @@ def test_exec_agy_reuses_shared_cli_lookup(monkeypatch, tmp_path):
     monkeypatch.setattr(cli.os, "execvpe", lambda binary, argv, env: calls.append((binary, argv)))
     cli._exec_agy(["--version"], {"SSH_TTY": "/dev/ccswap-run"})
     assert calls == [(str(fake.absolute()), [str(fake.absolute()), "--version"])]
+
+
+def test_agy_staged_env_names_exist_in_installed_agy(provider, tmp_path):
+    """Every env name staged for agy must appear in the real binary.
+
+    The other tests mock agy, so a name agy never reads would pass them while
+    token isolation quietly fell back to the Keychain. Skips without agy.
+    """
+    binary = _REAL_AGY
+    if binary is None:
+        pytest.skip("agy is not installed")
+    two_accounts(provider)
+    profile = tmp_path / "profile"
+    _, _, acp_env = provider.stage_session_dir("1", ["acp", "--gemini-dir", str(profile)])
+    names = set(acp_env)
+    data = Path(binary).resolve().read_bytes()
+    missing = sorted(name for name in names if name.encode("ascii") not in data)
+    assert missing == []

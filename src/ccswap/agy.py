@@ -31,6 +31,11 @@ _SERVICE = "gemini"
 _ACCOUNT = "antigravity"
 _AUTH_METHOD = "consumer"
 _RELATIVE_AUTH = Path(".gemini/antigravity-cli/antigravity-oauth-token")
+# Env names agy reads, checked with `strings` against agy 1.5.25: GEMINI_HOME
+# moves its state root, and AGY_CLI_FORCE_FILE_TOKEN_STORAGE keeps the token in
+# a file instead of the Keychain. Only names the binary carries belong here;
+# test_agy_staged_env_names_exist_in_installed_agy checks a local agy.
+_STAGED_AGY_ENV = {"AGY_CLI_FORCE_FILE_TOKEN_STORAGE": "1"}
 _SSH_KEYS = ("SSH_TTY", "SSH_CLIENT", "SSH_CONNECTION")
 _USAGE_TIMEOUT = 45
 _USAGE_PROMPT = "/usage"
@@ -1387,11 +1392,7 @@ class AgyAccountSwitcher:
                         rewritten[gemini_dir_idx] = f"--gemini-dir={stage}"
                     else:
                         rewritten[gemini_dir_idx] = str(stage)
-                env_updates = {
-                    "GEMINI_HOME": str(stage),
-                    "AGY_CLI_FORCE_FILE_TOKEN_STORAGE": "1",
-                    "AGY_ACP_FORCE_FILE_STORAGE": "1",
-                }
+                env_updates = dict(_STAGED_AGY_ENV, GEMINI_HOME=str(stage))
             else:
                 real_home = Path.home()
                 real_gemini_cfg = real_home / ".gemini" / "config"
@@ -1417,9 +1418,8 @@ class AgyAccountSwitcher:
                     # Force agy onto its file token backend so it reads the staged
                     # token instead of the shared macOS Keychain.
                     "SSH_TTY": "/dev/ccswap-run",
+                    **_STAGED_AGY_ENV,
                     "GEMINI_HOME": str(stage),
-                    "AGY_CLI_FORCE_FILE_TOKEN_STORAGE": "1",
-                    "AGY_ACP_FORCE_FILE_STORAGE": "1",
                 }
         return stage, rewritten, env_updates
 
