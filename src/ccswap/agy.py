@@ -1255,25 +1255,33 @@ class AgyAccountSwitcher:
                 seen_digests.add(digest)
                 candidates.append(staged)
         reconciled = credential
-        loop_baseline_digest = baseline_digest
         if candidates:
             with self._lock():
-                for candidate in candidates:
+                try:
+                    # Merge the staged copies with each other first, so each one
+                    # is checked against the original baseline, never against a
+                    # sibling persisted a moment earlier.
+                    candidate = candidates[0]
+                    for other in candidates[1:]:
+                        if _durable_fields(other.document) != _durable_fields(candidate.document):
+                            recovery = self.backup_dir / f"refresh-conflict-{number}-{time.time_ns()}.json"
+                            self._write(recovery, other.document)
+                            raise _RecoveryRequired(
+                                UsageRecovery("refresh-conflict", str(recovery.absolute()))
+                            )
+                        candidate = _newer_access_credential(candidate, other)
+                    reconciled = self._persist_refresh(
+                        number,
+                        credential,
+                        candidate,
+                        baseline_digest=baseline_digest,
+                    )
+                except _RecoveryRequired as exc:
                     try:
-                        reconciled = self._persist_refresh(
-                            number,
-                            credential,
-                            candidate,
-                            baseline_digest=loop_baseline_digest,
-                        )
-                    except _RecoveryRequired as exc:
-                        try:
-                            self._record_recovery(number, self._usage_cache(number), exc.recovery)
-                        except (AgyError, OSError):
-                            pass
-                        raise
-                    credential = reconciled
-                    loop_baseline_digest = _doc_digest(reconciled.document)
+                        self._record_recovery(number, self._usage_cache(number), exc.recovery)
+                    except (AgyError, OSError):
+                        pass
+                    raise
         for path, existing in staged_by_path.items():
             if existing is None or existing.document != reconciled.document:
                 self._write(path, reconciled.document)

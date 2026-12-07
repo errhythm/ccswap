@@ -2377,6 +2377,56 @@ def test_agy_stage_session_dir_merges_access_token_only_divergence_without_confl
     assert provider._usage_cache("1")["recovery"] is None
 
 
+def _stage_both_token_files(provider, tmp_path):
+    two_accounts(provider)
+    profile = tmp_path / "t3-profile"
+    (profile / "config").mkdir(parents=True)
+    tail = ["acp", "--gemini-dir", str(profile), "--app-data-dir", "antigravity-acp"]
+    stage, _, _ = provider.stage_session_dir("1", tail)
+    return tail, stage / "antigravity-acp" / "antigravity-oauth-token", stage / "antigravity-cli" / "antigravity-oauth-token"
+
+
+def test_agy_stage_session_dir_conflicts_when_both_staged_tokens_rotate_differently(provider, tmp_path):
+    tail, acp_token, cli_token = _stage_both_token_files(provider, tmp_path)
+    acp_copy = auth()
+    acp_copy["token"]["refresh_token"] = "synthetic-acp-rotated"
+    cli_copy = auth()
+    cli_copy["token"]["refresh_token"] = "synthetic-cli-rotated"
+    provider._write(acp_token, acp_copy)
+    provider._write(cli_token, cli_copy)
+
+    with pytest.raises(agy.AgyError, match="recovery"):
+        provider.stage_session_dir("1", tail)
+
+    # Neither rotated copy is lost: the backup is untouched and the other one is kept aside.
+    assert json.loads(provider._credential_path("1").read_text()) == auth()
+    assert json.loads(acp_token.read_text()) == acp_copy
+    assert json.loads(cli_token.read_text()) == cli_copy
+    conflicts = list(provider.backup_dir.glob("refresh-conflict-1-*.json"))
+    assert len(conflicts) == 1
+    assert json.loads(conflicts[0].read_text()) in (acp_copy, cli_copy)
+    assert provider._usage_cache("1")["recovery"]["kind"] == "refresh-conflict"
+
+
+def test_agy_stage_session_dir_keeps_newest_access_token_across_staged_files(provider, tmp_path):
+    tail, acp_token, cli_token = _stage_both_token_files(provider, tmp_path)
+    newer = auth()
+    newer["token"]["access_token"] = "access-newer"
+    newer["token"]["expiry"] = "2030-01-01T02:00:00Z"
+    older = auth()
+    older["token"]["access_token"] = "access-older"
+    older["token"]["expiry"] = "2030-01-01T01:00:00Z"
+    provider._write(acp_token, newer)
+    provider._write(cli_token, older)
+
+    provider.stage_session_dir("1", tail)
+
+    assert json.loads(provider._credential_path("1").read_text()) == newer
+    assert json.loads(acp_token.read_text()) == newer
+    assert json.loads(cli_token.read_text()) == newer
+    assert not list(provider.backup_dir.glob("refresh-conflict-1-*.json"))
+
+
 def test_agy_cli_run_fail_closed_exits_3_and_passes_version_through(provider, monkeypatch, capsys):
     from ccswap import cli
 
