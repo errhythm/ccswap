@@ -864,8 +864,11 @@ class CredentialStore:
         # UI distinguishes it from a real empty slot.
         return ActiveCredentials("", keychain_failed, keychain_failed)
 
-    def _read_managed_key(self) -> str:
+    def _read_managed_key(self, failed: list | None = None) -> str:
         """Read the active managed API key, or "" when absent. Non-mutating.
+
+        When ``failed`` is passed, appends ``True`` if the Keychain read failed,
+        so a caller can tell an unreadable key from an absent one.
 
         macOS Keychain "Claude Code" (when usable) first, then ``~/.claude.json``
         ``primaryApiKey`` — mirroring Claude Code's
@@ -896,6 +899,8 @@ class CredentialStore:
                     macos_keychain.keychain_account_name(),
                 )
             except macos_keychain.KEYCHAIN_ERRORS as e:
+                if failed is not None:
+                    failed.append(True)
                 self._host._logger.warning(f"Managed-key Keychain read failed: {e}")
                 val = None
             if val:

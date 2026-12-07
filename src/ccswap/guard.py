@@ -446,10 +446,19 @@ class AccountTokenResolver:
                 and active_info.get("kind") == "api_key"
                 and active_num_str in slot_keys
             ):
+                managed_failed: list[bool] = []
                 try:
-                    managed_key = self._store._read_managed_key()
+                    managed_key = self._store._read_managed_key(managed_failed)
+                except TypeError:
+                    try:
+                        managed_key = self._store._read_managed_key()
+                    except Exception:
+                        managed_key = ""
+                        degraded = True
                 except Exception:
                     managed_key = ""
+                    degraded = True
+                if managed_failed:
                     degraded = True
                 mtok = _extract_credential_token(managed_key)
                 if mtok:

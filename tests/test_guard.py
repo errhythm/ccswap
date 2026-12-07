@@ -1074,6 +1074,74 @@ def test_read_previous_backup_skips_keychain_during_backoff(tmp_path: Path, monk
     assert called["kc"] == 0
 
 
+def test_read_managed_key_reports_keychain_failure(tmp_path: Path, monkeypatch):
+    import subprocess
+    from ccswap import credentials
+    from ccswap.credentials import CredentialStore
+
+    store = CredentialStore(guard._GuardStoreHost(tmp_path))
+    monkeypatch.setattr(credentials, "_active_profile_is_default", lambda: True)
+    monkeypatch.setattr(store, "_use_keychain", lambda: True)
+    monkeypatch.setattr(store, "_read_global_config", lambda: None)
+
+    def timeout(*a, **kw):
+        raise subprocess.TimeoutExpired("security", 5)
+
+    monkeypatch.setattr(store, "_kc_call", timeout)
+
+    failed: list[bool] = []
+    assert store._read_managed_key(failed) == ""
+    assert failed == [True]
+    assert store._read_managed_key() == ""
+
+
+def test_build_map_marks_degraded_when_managed_key_read_fails(tmp_path: Path, monkeypatch):
+    from types import SimpleNamespace
+
+    (tmp_path / "sequence.json").write_text(
+        json.dumps({
+            "activeAccountNumber": 1,
+            "accounts": {
+                "1": {"email": "key@example.com", "organizationUuid": "", "kind": "api_key"},
+            },
+        }),
+        encoding="utf-8",
+    )
+    resolver = guard.AccountTokenResolver(tmp_path)
+    store = resolver._store
+    old_key = "sk-ant-api03-old"
+    monkeypatch.setattr(
+        store, "_read_account_credentials", lambda slot, email, failed=None, *, cached=False: ""
+    )
+    monkeypatch.setattr(
+        store, "_read_previous_backup", lambda slot, email, failed=None: old_key
+    )
+    monkeypatch.setattr(
+        store,
+        "_read_active_credentials",
+        lambda: SimpleNamespace(value=None, degraded=False, keychain_unavailable=False),
+    )
+    monkeypatch.setattr(guard, "_read_active_claude_identity", lambda: None)
+    managed_down = {"down": True}
+
+    def read_managed(failed=None):
+        if managed_down["down"]:
+            if failed is not None:
+                failed.append(True)
+            return ""
+        return "sk-ant-api03-current"
+
+    monkeypatch.setattr(store, "_read_managed_key", read_managed)
+
+    resolver._build_map({})
+    assert resolver._last_build_degraded is True
+
+    managed_down["down"] = False
+    new_map, _ = resolver._build_map({})
+    assert resolver._last_build_degraded is False
+    assert guard._token_hash("sk-ant-api03-current") in new_map
+
+
 def test_reset_transient_keychain_backoff_respects_file_mode_pin(tmp_path: Path):
     import time
 
