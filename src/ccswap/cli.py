@@ -1076,15 +1076,9 @@ def _print_provider_list(switcher, json_output: bool = False, sort: str | None =
 
 def _exec_agy(tail: list[str], env_updates: dict[str, str]) -> None:
     """Replace this process with ``agy`` (or run as a child on Windows)."""
-    import shutil
+    from ccswap.agy import resolve_cli
 
-    binary = shutil.which("agy")
-    if binary is None and Path("/opt/homebrew/bin/agy").is_file():
-        binary = "/opt/homebrew/bin/agy"
-    if binary is None:
-        raise ClaudeSwitchError(
-            "Antigravity CLI ('agy') was not found on PATH."
-        )
+    binary = resolve_cli()
     env = dict(os.environ)
     env.update(env_updates)
     if sys.platform == "win32":

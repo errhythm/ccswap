@@ -58,6 +58,17 @@ class AgyError(ClaudeSwitchError):
     """A fixed, secret-free diagnostic suitable for every interface."""
 
 
+def resolve_cli() -> str:
+    """Return the absolute path of the ``agy`` binary on PATH.
+
+    Raises ``AgyError`` with the install link when it is missing.
+    """
+    binary = shutil.which("agy")
+    if binary is None:
+        raise AgyError(_CLI_MISSING)
+    return str(Path(binary).absolute())
+
+
 class _NativeUnavailable(AgyError):
     """The live Antigravity login can't be read safely; saved accounts still can (#56)."""
 
@@ -670,10 +681,7 @@ class AgyAccountSwitcher:
         cached = self._usage_cache(number)
         if cached["recovery"] is not None:
             raise _RecoveryRequired(UsageRecovery(**cached["recovery"]))
-        binary = shutil.which("agy")
-        if binary is None:
-            raise AgyError(_CLI_MISSING)
-        binary = str(Path(binary).absolute())
+        binary = resolve_cli()
         original = native_login
         if active and original is None:
             pre = self._native()

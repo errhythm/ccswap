@@ -2695,3 +2695,20 @@ def test_agy_auto_pick_falls_back_when_lease_lock_busy_and_uses_15s_timeouts(
     monkeypatch.setattr(agy, "FileLock", RecordingLock)
     provider.stage_session_dir("2", ["--gemini-dir", str(tmp_path / "profile")])
     assert any(name.startswith(".stage-") and timeout == 15.0 for name, timeout in stage_timeouts)
+
+
+def test_exec_agy_reuses_shared_cli_lookup(monkeypatch, tmp_path):
+    """``agy run`` resolves the binary through ``agy.resolve_cli`` with the install link."""
+    monkeypatch.setattr(agy.shutil, "which", lambda name: None)
+    monkeypatch.setattr(cli.os, "execvpe", lambda *args: pytest.fail("missing CLI started"))
+    with pytest.raises(agy.AgyError) as raised:
+        cli._exec_agy(["--version"], {})
+    assert str(raised.value) == agy._CLI_MISSING
+
+    fake = tmp_path / "agy"
+    monkeypatch.setattr(agy.shutil, "which", lambda name: str(fake))
+    calls = []
+    monkeypatch.setattr(cli.sys, "platform", "darwin")
+    monkeypatch.setattr(cli.os, "execvpe", lambda binary, argv, env: calls.append((binary, argv)))
+    cli._exec_agy(["--version"], {"SSH_TTY": "/dev/ccswap-run"})
+    assert calls == [(str(fake.absolute()), [str(fake.absolute()), "--version"])]
