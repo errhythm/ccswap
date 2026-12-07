@@ -1952,6 +1952,23 @@ def test_agy_stage_session_dir_isolates_token_and_symlinks_t3_state(provider, tm
     assert (staged_cfg / "GEMINI.md").read_text() == "# global instructions\n"
 
 
+@pytest.mark.parametrize("form", ["split", "equals"])
+@pytest.mark.parametrize("bad", ["ABS", "../escape", "nested/../../escape", ".", ""])
+def test_agy_stage_session_dir_rejects_app_data_dir_outside_stage(provider, tmp_path, form, bad):
+    two_accounts(provider)
+    profile = tmp_path / "t3-profile"
+    shared_acp = profile / "antigravity-acp"
+    shared_acp.mkdir(parents=True)
+    value = str(shared_acp) if bad == "ABS" else bad
+    app_args = ["--app-data-dir", value] if form == "split" else [f"--app-data-dir={value}"]
+
+    with pytest.raises(agy.AgyError, match="--app-data-dir"):
+        provider.stage_session_dir("2", ["acp", "--gemini-dir", str(profile), *app_args])
+
+    assert not (shared_acp / "antigravity-oauth-token").exists()
+    assert not (tmp_path / "escape").exists()
+
+
 def test_agy_stage_session_dir_links_a_relative_gemini_dir_by_absolute_path(provider, tmp_path, monkeypatch):
     two_accounts(provider)
     profile = tmp_path / "t3-profile"

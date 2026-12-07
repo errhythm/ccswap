@@ -1319,6 +1319,21 @@ class AgyAccountSwitcher:
             else:
                 i += 1
 
+        # The token is written under stage/<app_data_dir>, so the value must be
+        # a plain relative path that stays inside the stage. An absolute path or
+        # a ".." segment would point the write at the shared profile instead.
+        app_data_path = Path(app_data_dir)
+        if (
+            not app_data_dir
+            or app_data_path.is_absolute()
+            or app_data_path.anchor
+            or not app_data_path.parts
+            or ".." in app_data_path.parts
+        ):
+            raise AgyError(
+                f"--app-data-dir must be a relative path inside the session directory, got {app_data_dir!r}"
+            )
+
         if gemini_dir_val is not None:
             # Absolute, so the staged links resolve from the launch directory
             # rather than from the link's own parent.
