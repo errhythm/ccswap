@@ -2351,6 +2351,40 @@ def test_agy_stage_session_dir_records_refresh_conflict_when_backup_also_changed
     }
 
 
+def test_agy_stage_session_dir_refuses_while_recovery_is_pending(provider, tmp_path):
+    two_accounts(provider)
+    profile = tmp_path / "t3-profile"
+    (profile / "config").mkdir(parents=True)
+    tail = ["acp", "--gemini-dir", str(profile), "--app-data-dir", "antigravity-acp"]
+    stage, _, _ = provider.stage_session_dir("1", tail)
+    acp_token = stage / "antigravity-acp" / "antigravity-oauth-token"
+
+    pending = provider.backup_dir / "refresh-conflict-1-pending.json"
+    newer = auth()
+    newer["token"]["refresh_token"] = "synthetic-pending-newer"
+    provider._write(pending, newer)
+    provider._record_recovery("1", provider._usage_cache("1"), agy.UsageRecovery(
+        "refresh-conflict", str(pending.absolute())))
+    marker = dict(provider._usage_cache("1"))
+
+    # A staged token that would otherwise raise a fresh conflict.
+    session_fork = auth()
+    session_fork["token"]["refresh_token"] = "synthetic-session-fork"
+    backup_fork = auth()
+    backup_fork["token"]["refresh_token"] = "synthetic-backup-fork"
+    provider._write(acp_token, session_fork)
+    provider._write(provider._credential_path("1"), backup_fork)
+
+    with pytest.raises(agy.AgyError, match="recovery"):
+        provider.stage_session_dir("1", tail)
+
+    # Nothing is staged, saved, or re-marked while the old recovery is pending.
+    assert json.loads(acp_token.read_text()) == session_fork
+    assert json.loads(provider._credential_path("1").read_text()) == backup_fork
+    assert list(provider.backup_dir.glob("refresh-conflict-1-*.json")) == [pending]
+    assert provider._usage_cache("1") == marker
+
+
 def test_agy_stage_session_dir_merges_access_token_only_divergence_without_conflict(provider, tmp_path):
     two_accounts(provider)
     profile = tmp_path / "t3-profile"

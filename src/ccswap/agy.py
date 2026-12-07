@@ -1235,28 +1235,35 @@ class AgyAccountSwitcher:
     def _stage_tokens(
         self,
         number: str,
-        credential: Credential,
         token_paths: list[Path],
         baseline_path: Path,
     ) -> None:
-        baseline_digest = _read_staged_baseline_digest(baseline_path, credential.email)
-        staged_by_path = {path: _read_staged_credential(path) for path in token_paths}
-        candidates: list[Credential] = []
-        seen_digests: set[str] = set()
-        for staged in staged_by_path.values():
-            if staged is None or staged.email != credential.email:
-                continue
-            digest = _doc_digest(staged.document)
-            if baseline_digest is not None and digest == baseline_digest:
-                continue
-            if staged.document == credential.document:
-                continue
-            if digest not in seen_digests:
-                seen_digests.add(digest)
-                candidates.append(staged)
-        reconciled = credential
-        if candidates:
-            with self._lock():
+        # Hold the account lock for the whole reconcile, and refuse to stage
+        # while a recovery is pending: the saved credential may be older than
+        # the one kept in the recovery file, and a new conflict here would
+        # overwrite the existing recovery marker.
+        with self._lock():
+            pending = self._usage_cache(number)["recovery"]
+            if pending is not None:
+                raise _RecoveryRequired(UsageRecovery(**pending))
+            credential = self._saved(number, self._roster())
+            baseline_digest = _read_staged_baseline_digest(baseline_path, credential.email)
+            staged_by_path = {path: _read_staged_credential(path) for path in token_paths}
+            candidates: list[Credential] = []
+            seen_digests: set[str] = set()
+            for staged in staged_by_path.values():
+                if staged is None or staged.email != credential.email:
+                    continue
+                digest = _doc_digest(staged.document)
+                if baseline_digest is not None and digest == baseline_digest:
+                    continue
+                if staged.document == credential.document:
+                    continue
+                if digest not in seen_digests:
+                    seen_digests.add(digest)
+                    candidates.append(staged)
+            reconciled = credential
+            if candidates:
                 try:
                     # Merge the staged copies with each other first, so each one
                     # is checked against the original baseline, never against a
@@ -1282,12 +1289,12 @@ class AgyAccountSwitcher:
                     except (AgyError, OSError):
                         pass
                     raise
-        for path, existing in staged_by_path.items():
-            if existing is None or existing.document != reconciled.document:
-                self._write(path, reconciled.document)
-        reconciled_digest = _doc_digest(reconciled.document)
-        if baseline_digest != reconciled_digest:
-            self._write(baseline_path, {"email": reconciled.email, "sha256": reconciled_digest})
+            for path, existing in staged_by_path.items():
+                if existing is None or existing.document != reconciled.document:
+                    self._write(path, reconciled.document)
+            reconciled_digest = _doc_digest(reconciled.document)
+            if baseline_digest != reconciled_digest:
+                self._write(baseline_path, {"email": reconciled.email, "sha256": reconciled_digest})
 
     def stage_session_dir(
         self,
@@ -1366,7 +1373,6 @@ class AgyAccountSwitcher:
         baseline_path = sessions_root / f".stage-{stage.name}.baseline.json"
         with FileLock(stage_lock, timeout=_STAGE_LOCK_TIMEOUT_S):
             _private_dir(stage)
-            credential = self._saved(number, data)
             if src_root is not None:
                 src_app = src_root / app_data_dir
                 dst_app = stage / app_data_dir
@@ -1394,7 +1400,7 @@ class AgyAccountSwitcher:
                     dst_app / "antigravity-oauth-token",
                     stage / "antigravity-cli" / "antigravity-oauth-token",
                 )))
-                self._stage_tokens(number, credential, token_paths, baseline_path)
+                self._stage_tokens(number, token_paths, baseline_path)
                 if gemini_dir_idx is not None:
                     if rewritten[gemini_dir_idx].startswith("--gemini-dir="):
                         rewritten[gemini_dir_idx] = f"--gemini-dir={stage}"
@@ -1413,7 +1419,7 @@ class AgyAccountSwitcher:
                     stage / _RELATIVE_AUTH,
                     stage / "antigravity-acp" / "antigravity-oauth-token",
                 ]
-                self._stage_tokens(number, credential, token_paths, baseline_path)
+                self._stage_tokens(number, token_paths, baseline_path)
                 _link_home_entries(
                     stage,
                     real_home,
