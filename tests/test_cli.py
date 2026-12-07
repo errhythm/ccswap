@@ -2412,8 +2412,7 @@ class TestRunAutoResolve:
         repo.mkdir()
         backup = tmp_path / "backup"
         backup.mkdir()
-        if setting:
-            set_setting(backup, "run.autoPick", "true")
+        set_setting(backup, "run.autoPick", "true" if setting else "false")
         seq = {"accounts": {}, "sequence": []}
         if mapped:
             MappingStore(backup).set(repo, "work@co.com", "")
@@ -2539,6 +2538,7 @@ class TestRunAutoResolve:
         assert ("run", "3", [], True, None) in calls
         assert not any(c[0] == "exec_default" for c in calls)
         pick.assert_called_once()
+        assert pick.call_args.kwargs["fail_closed"] is True
         capsys.readouterr()
 
         no_room = tmp_path / "no-room"

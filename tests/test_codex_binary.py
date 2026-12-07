@@ -280,7 +280,8 @@ else:
 ''')
     monkeypatch.setenv('SYNTHETIC_SECRET', 'synthetic')
     monkeypatch.setenv('NODE_OPTIONS', 'synthetic')
-    monkeypatch.setattr(binary, '_TIMEOUT', 0.5)
+    if scenario == 'timeout':
+        monkeypatch.setattr(binary, '_TIMEOUT', 0.5)
     if scenario == 'ok':
         binary.probe_codex([sys.executable, str(script), scenario])
     else:
