@@ -6086,3 +6086,134 @@ def test_auto_pick_fail_closed_uses_remaining_free_quota_up_to_guard_threshold(m
 
     env_full = _PickEnv(monkeypatch, {"1": _u(seven=100.0), "2": _u(seven=98.0)}, active="2", plain=0)
     assert env_full.pick(fail_closed=True) is None
+
+
+def test_auto_pick_uses_fail_closed_arg_only_not_run_setting(monkeypatch, tmp_path):
+    """auto_pick_slot uses its fail_closed argument rather than re-reading run.failClosed."""
+    from ccswap.settings import set_setting
+
+    backup = tmp_path / "backup"
+    backup.mkdir()
+    set_setting(backup, "run.failClosed", "true")
+    env = _PickEnv(monkeypatch, {"1": _u(five=95.0)}, active=None, plain=0)
+    env.sw.backup_dir = backup
+    # With fail_closed=False explicitly, second tier does not run even when run.failClosed is on.
+    assert env.pick(fail_closed=False) is None
+    assert env.pick(fail_closed=True) == ("1", "1@x.com", 0, 95.0)
+
+
+def test_auto_pick_caps_first_pass_gates_at_guard_block_threshold(monkeypatch, tmp_path):
+    """First-pass gates are capped at guard.blockThreshold: with
+    autoswitch.threshold=99 and guard.blockThreshold=98, usage 98.5 is rejected."""
+    from ccswap.settings import set_setting
+
+    backup = tmp_path / "backup"
+    backup.mkdir()
+    set_setting(backup, "autoswitch.threshold", "99")
+    set_setting(backup, "guard.blockThreshold", "98")
+    env = _PickEnv(monkeypatch, {"1": _u(five=98.5)}, active=None, plain=0)
+    env.sw.backup_dir = backup
+    assert env.pick(fail_closed=False) is None
+    assert env.pick(fail_closed=True) is None
+
+
+def test_auto_pick_second_tier_keeps_stricter_per_window_overrides(monkeypatch, tmp_path):
+    """Second tier lifts the default gate to guard.blockThreshold while keeping
+    per-window overrides stricter than autoswitch.threshold (e.g. 7d=70)."""
+    from ccswap.settings import set_setting
+
+    backup = tmp_path / "backup"
+    backup.mkdir()
+    set_setting(backup, "autoswitch.threshold", "90")
+    set_setting(backup, "autoswitch.threshold7d", "70")
+    set_setting(backup, "guard.blockThreshold", "98")
+
+    # Account 1 is at 95% 5h and 80% 7d: must be rejected in second tier because 80 >= 70.
+    rejected_env = _PickEnv(
+        monkeypatch, {"1": _u(five=95.0, seven=80.0)}, active=None, plain=0
+    )
+    rejected_env.sw.backup_dir = backup
+    assert rejected_env.pick(fail_closed=True) is None
+
+    # Account 2 at 95% 5h and 60% 7d passes second tier (5h < 98 and 7d < 70).
+    ok_env = _PickEnv(
+        monkeypatch,
+        {"1": _u(five=95.0, seven=80.0), "2": _u(five=95.0, seven=60.0)},
+        active=None,
+        plain=0,
+    )
+    ok_env.sw.backup_dir = backup
+    picked = ok_env.pick(fail_closed=True)
+    assert picked is not None
+    assert picked[0] == "2"
+
+
+def test_auto_pick_fail_closed_unknown_does_not_hide_known_second_tier_quota(monkeypatch):
+    """In fail-closed mode, both tiers run over known-usage accounts before
+    falling back to unknown-usage accounts."""
+    # Account 1 unknown, Account 2 known at 95% (threshold 90, ceiling 98): pick Account 2.
+    env = _PickEnv(monkeypatch, {"1": None, "2": _u(five=95.0)}, active=None, plain=0)
+    picked = env.pick(fail_closed=True)
+    assert picked == ("2", "2@x.com", 0, 95.0)
+
+    # Once the known account is >= 98% (passes neither tier), fall back to unknown.
+    env_fallback = _PickEnv(monkeypatch, {"1": None, "2": _u(five=98.0)}, active=None, plain=0)
+    picked_fallback = env_fallback.pick(fail_closed=True)
+    assert picked_fallback == ("1", "1@x.com", 0, None)
+
+
+def test_auto_pick_expired_token_applies_unexpired_last_good_floor(monkeypatch):
+    """An expired-token account whose last_good holds an unexpired 100% window
+    must be rejected because refreshing a token does not restore quota."""
+    from unittest.mock import MagicMock
+
+    from ccswap.json_output import USAGE_TOKEN_EXPIRED
+
+    expired_spent = MagicMock(
+        decision_value=lambda: USAGE_TOKEN_EXPIRED,
+        last_good={"seven_day": {"pct": 100.0, "resets_at": "2099-01-01T00:00:00+00:00"}},
+    )
+    env = _PickEnv(monkeypatch, {"1": USAGE_TOKEN_EXPIRED}, active=None, plain=0)
+    env.sw.usage_entries_by_account.return_value = {"1": expired_spent}
+    assert env.pick(fail_closed=True) is None
+    assert env.pick(fail_closed=False) is None
+
+
+def test_auto_pick_matches_launch_lease_against_default_profile_live_sessions(
+    monkeypatch, tmp_path
+):
+    """When the picked account is the active default login, plain claude runs
+    on the default profile; its live session start time must match the active
+    account's lease so the launch is not double-counted."""
+    import time
+
+    from ccswap import session as session_mod
+    from ccswap.process_detection import ClaudeSession
+    from ccswap.settings import set_setting
+
+    backup = tmp_path / "backup"
+    (backup / "sessions").mkdir(parents=True)
+    set_setting(backup, "run.reservePercent5h", "8")
+    set_setting(backup, "run.reservePercent7d", "0")
+    now = time.time()
+    (backup / "sessions" / ".launch-leases.json").write_text(
+        json.dumps([{"slot": "1", "ts": now - 5}]), encoding="utf-8"
+    )
+    # Slot 1 (active) is at 80% 5h with 1 plain session started after the lease.
+    # If matched, effective load = 80 + 1*8 = 88 < 90 (eligible, count=1).
+    # If unmatched (double-counted), effective load = 80 + 2*8 = 96 >= 90 (rejected!).
+    env = _PickEnv(monkeypatch, {"1": _u(five=80.0), "2": _u(five=95.0)}, active="1", plain=0)
+    env.sw.backup_dir = backup
+    default_live = ClaudeSession(
+        pid=os.getpid(),
+        session_id="sess-default",
+        cwd=str(tmp_path),
+        started_at=int((now - 4) * 1000),
+        kind="interactive",
+        entrypoint="cli",
+    )
+    monkeypatch.setattr(session_mod, "list_sessions", lambda d=None: [default_live])
+
+    picked = env.pick(record_lease=True)
+    assert picked is not None
+    assert picked[:3] == ("1", "1@x.com", 1)

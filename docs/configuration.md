@@ -19,6 +19,9 @@ ccswap config set updates.check off         # stop the daily PyPI check for a ne
 ccswap config set telemetry.enabled on      # opt in to anonymous usage stats (off by default; see privacy.md)
 ccswap config set run.shareHistory on       # make --share-history the default for ccswap run
 ccswap config set run.autoPick on           # bare ccswap run in an unmapped directory picks the least busy account
+ccswap config set run.failClosed on         # exit 3 instead of falling back to the default login (implies auto-pick in unmapped dirs)
+ccswap config set run.reservePercent5h 8    # 5h headroom pct reserved per live session during auto-pick (0 to 50, default 0)
+ccswap config set run.reservePercent7d 2    # 7d headroom pct reserved per live session during auto-pick (0 to 50, default 0)
 ccswap config set autoswitch.model Fable   # per-model switching (see "auto"); Fable,Opus for several
 ccswap config set autoswitch.threshold5h 85 # 5h gate; unset inherits autoswitch.threshold
 ccswap config set autoswitch.threshold7d 70 # weekly gate, independent of the 5h one
@@ -53,6 +56,8 @@ ccswap config path                         # the file `set` writes
 ```
 
 `ccswap config --help` lists every key with its valid range and default. Hand-editing the file still works — `ccswap config` is just a safer front door, and it points out any key in the file that nothing reads (a typo, say); `ccswap auto` logs the same keys when it starts. `list` and `get` take `--json` for scripting.
+
+For `ccswap run`, `run.autoPick` picks the least busy account in unmapped directories, while `--auto-pick` forces auto-pick for one launch and bypasses directory mappings. Setting `run.failClosed` (or passing `--fail-closed`) implies auto-pick in unmapped directories and exits with code 3 instead of falling back to the default login when no account has room, a mapped account is missing, or the picker fails (including when `--require-session` is also set). Pass `--quiet` to hide informational notices on stderr; warnings and errors still print. `run.reservePercent5h` and `run.reservePercent7d` reserve headroom per live session on 5h and 7d windows in the first pass. Selection caps first-pass thresholds at `guard.blockThreshold` (default 98); in fail-closed mode, if every known account is at or above the first-pass line, a second tier checks accounts with known usage below `guard.blockThreshold` (so fail-closed can start sessions above `autoswitch.threshold`) while keeping per-window overrides stricter than `autoswitch.threshold`, and unknown-usage accounts are used only when no known account qualifies in either tier. See `session-mode.md` for details.
 
 ## Quota direction and labels
 
