@@ -55,6 +55,8 @@ _DEFAULT_RESET_FALLBACK_S = 300.0
 _STREAM_CHUNK_BYTES = 8192
 _UPSTREAM_TIMEOUT_S = 300.0
 MISS_RESCAN_S = 10.0
+_STORE_RETRY_DELAY_S = 0.3
+_STORE_RETRY_AFTER_S = 2
 _HOP_BY_HOP = frozenset({
     "connection",
     "keep-alive",
@@ -275,6 +277,30 @@ class AccountTokenResolver:
         self._refreshed = False
         self._misses: dict[str, float] = {}  # token hash -> when a rescan last missed it
         self._clock = time.monotonic
+        self._sleep = time.sleep
+        self._retry_delay_s = _STORE_RETRY_DELAY_S
+        self._last_build_degraded = False
+
+    def _reset_transient_keychain_backoff(self) -> None:
+        """Clear a transient Keychain cooldown so guard can re-probe promptly.
+
+        ``CredentialStore`` backs off Keychain reads for 60s after a single
+        ``security`` timeout (tuned for menu-bar polling). Inside the guard
+        proxy, a 60s lockout would turn one brief Keychain stall during token
+        rotation into a minute of refused requests. Only clears transient read
+        backoffs; never overrides an explicit file-mode pin.
+        """
+        if (
+            getattr(self._store, "_file_mode_is_ours", False)
+            or getattr(self._store, "_residual_verdict", None) is False
+        ):
+            return
+        if hasattr(self._store, "_keychain_usable_cache"):
+            self._store._keychain_usable_cache = None
+        if hasattr(self._store, "_keychain_disabled_until"):
+            self._store._keychain_disabled_until = 0.0
+        if hasattr(self._store, "_keychain_op_failed"):
+            self._store._keychain_op_failed = False
 
     def _sequence_stat(self) -> tuple[int, int, int] | None:
         try:
@@ -292,10 +318,12 @@ class AccountTokenResolver:
         return data if isinstance(data, dict) else None
 
     def _build_map(self, previous: dict[str, str]) -> tuple[dict[str, str], tuple[int, int, int] | None]:
+        degraded = False
         seq_stat = self._sequence_stat()
         data = self._read_sequence()
         accounts = data.get("accounts") if isinstance(data, dict) else None
         if not isinstance(accounts, dict) or not accounts:
+            self._last_build_degraded = False
             return {}, seq_stat
 
         slot_keys: dict[str, str] = {}
@@ -315,21 +343,43 @@ class AccountTokenResolver:
             slot_keys[slot_str] = acct
 
             # 1. Per-account backup credentials (Keychain or .enc via CredentialStore).
+            backup_failed: list[bool] = []
             try:
                 backup_creds = self._store._read_account_credentials(
-                    slot_str, email, cached=False
+                    slot_str, email, backup_failed, cached=False
                 )
+            except TypeError:
+                try:
+                    backup_creds = self._store._read_account_credentials(
+                        slot_str, email, cached=False
+                    )
+                except Exception:
+                    backup_creds = ""
+                    degraded = True
             except Exception:
                 backup_creds = ""
+                degraded = True
+            if backup_failed:
+                degraded = True
             tok = _extract_credential_token(backup_creds)
             if tok:
                 new_map[_token_hash(tok)] = acct
 
             # 2. Retained previous backup generation (covers in-flight requests during rotation).
+            prev_failed: list[bool] = []
             try:
-                prev_creds = self._store._read_previous_backup(slot_str, email)
+                prev_creds = self._store._read_previous_backup(slot_str, email, prev_failed)
+            except TypeError:
+                try:
+                    prev_creds = self._store._read_previous_backup(slot_str, email)
+                except Exception:
+                    prev_creds = ""
+                    degraded = True
             except Exception:
                 prev_creds = ""
+                degraded = True
+            if prev_failed:
+                degraded = True
             prev_tok = _extract_credential_token(prev_creds)
             if prev_tok:
                 new_map.setdefault(_token_hash(prev_tok), acct)
@@ -338,12 +388,23 @@ class AccountTokenResolver:
             try:
                 sdir = session.session_dir_for(self.backup_root, slot_str, email)
                 if sdir.is_dir() and not session.session_identity_drifted(sdir, email, org_uuid):
-                    screds = session.read_session_credentials(sdir)
-                    stok = _extract_credential_token(screds)
-                    if stok:
-                        new_map[_token_hash(stok)] = acct
+                    kc_backed_off = (
+                        self._store._keychain_platform()
+                        and getattr(self._store, "_keychain_disabled_until", 0.0) > time.monotonic()
+                    )
+                    if kc_backed_off:
+                        degraded = True
+                    else:
+                        screds = session.read_config_dir_credentials(
+                            str(sdir),
+                            strict_keychain=True,
+                            use_keychain=self._store._keychain_platform(),
+                        )
+                        stok = _extract_credential_token(screds)
+                        if stok:
+                            new_map[_token_hash(stok)] = acct
             except Exception:
-                pass
+                degraded = True
 
         # 4. Active Claude Code credentials (Claude Code refreshes tokens in place here).
         active_identity = _read_active_claude_identity()
@@ -362,9 +423,15 @@ class AccountTokenResolver:
 
         if active_slot is not None and active_slot in slot_keys:
             try:
-                active_creds = self._store._read_active_credentials().value
+                active_res = self._store._read_active_credentials()
+                active_creds = active_res.value
+                if getattr(active_res, "keychain_unavailable", False) or getattr(
+                    active_res, "degraded", False
+                ):
+                    degraded = True
             except Exception:
                 active_creds = None
+                degraded = True
             atok = _extract_credential_token(active_creds)
             if atok and _read_active_claude_identity() == active_identity:
                 new_map.setdefault(_token_hash(atok), slot_keys[active_slot])
@@ -383,6 +450,7 @@ class AccountTokenResolver:
                     managed_key = self._store._read_managed_key()
                 except Exception:
                     managed_key = ""
+                    degraded = True
                 mtok = _extract_credential_token(managed_key)
                 if mtok:
                     new_map[_token_hash(mtok)] = slot_keys[active_num_str]
@@ -393,6 +461,7 @@ class AccountTokenResolver:
             if ak in active_account_keys and th not in new_map:
                 new_map[th] = ak
 
+        self._last_build_degraded = degraded
         return new_map, seq_stat
 
     def _settled(self, th: str) -> tuple[bool, str | None]:
@@ -408,22 +477,39 @@ class AccountTokenResolver:
         missed_at = self._misses.get(th)
         return missed_at is not None and self._clock() - missed_at < MISS_RESCAN_S, None
 
-    def resolve(self, raw_token: str | None) -> str | None:
-        """Return the account key for ``raw_token``, or ``None`` if unmapped."""
+    def resolve_detailed(self, raw_token: str | None) -> tuple[str | None, bool]:
+        """Return ``(account_key, store_unavailable)`` for ``raw_token``.
+
+        When a credential-store read fails (e.g. macOS Keychain timeout or lock)
+        and ``raw_token`` is unmapped, retries once after clearing the store's
+        transient Keychain cooldown. If the store is still unreadable, avoids
+        caching the negative miss and sets ``store_unavailable=True`` so callers
+        can return a retryable HTTP 503 instead of a fatal HTTP 403.
+        """
         if not raw_token:
-            return None
+            return None, False
         th = _token_hash(raw_token)
         with self._lock:
             known, hit = self._settled(th)
             if known:
-                return hit
+                return hit, False
         with self._refresh_lock:
             with self._lock:  # another thread may have just rescanned
                 known, hit = self._settled(th)
                 if known:
-                    return hit
+                    return hit, False
                 previous = dict(self._token_to_account)
+            self._reset_transient_keychain_backoff()
+            self._last_build_degraded = False
             new_map, seq_stat = self._build_map(previous)
+            degraded = self._last_build_degraded
+            if th not in new_map and degraded:
+                if self._retry_delay_s > 0:
+                    self._sleep(self._retry_delay_s)
+                self._reset_transient_keychain_backoff()
+                self._last_build_degraded = False
+                new_map, seq_stat = self._build_map(new_map)
+                degraded = self._last_build_degraded
             with self._lock:
                 self._token_to_account = new_map
                 self._seq_stat = seq_stat
@@ -432,8 +518,15 @@ class AccountTokenResolver:
                 self._misses = {h: t for h, t in self._misses.items() if now - t < MISS_RESCAN_S}
                 hit = new_map.get(th)
                 if hit is None:
-                    self._misses[th] = now
-                return hit
+                    if not degraded:
+                        self._misses[th] = now
+                    return None, degraded
+                return hit, False
+
+    def resolve(self, raw_token: str | None) -> str | None:
+        """Return the account key for ``raw_token``, or ``None`` if unmapped."""
+        account_id, _unavailable = self.resolve_detailed(raw_token)
+        return account_id
 
 
 def _parse_epoch_header(value: str | None) -> float | None:
@@ -879,9 +972,15 @@ def make_handler(
 
     if resolve_account is None:
         default_root = state.state_path.parent if state.state_path is not None else paths.get_backup_root()
-        resolver_fn: Callable[[str | None], str | None] = AccountTokenResolver(default_root).resolve
+        resolver_detailed_fn: Callable[[str | None], tuple[str | None, bool]] = (
+            AccountTokenResolver(default_root).resolve_detailed
+        )
     else:
-        resolver_fn = resolve_account
+        owner = getattr(resolve_account, "__self__", None)
+        if owner is not None and hasattr(owner, "resolve_detailed") and getattr(resolve_account, "__name__", None) == "resolve":
+            resolver_detailed_fn = owner.resolve_detailed
+        else:
+            resolver_detailed_fn = lambda tok: (resolve_account(tok), False)
 
     class GuardHandler(BaseHTTPRequestHandler):
         server_version = "ccswap-guard"
@@ -909,9 +1008,39 @@ def make_handler(
                 return
 
             raw_token = extract_request_token(self.headers)
-            account_id = resolver_fn(raw_token) if raw_token else None
+            if raw_token:
+                account_id, store_unavailable = resolver_detailed_fn(raw_token)
+            else:
+                account_id, store_unavailable = None, False
             # With blocking off there's nothing to decide, so an unknown token passes too.
             if not account_id and state.block_extra_usage and _is_messages_post(self.command, self.path):
+                if store_unavailable:
+                    _logger.warning(
+                        "guard temporarily refused POST /v1/messages: credential store unreadable (returning 503)"
+                    )
+                    self._send_json(
+                        503,
+                        {
+                            "type": "error",
+                            "error": {
+                                "type": "api_error",
+                                "message": (
+                                    "ccswap guard temporarily refused this request: could not "
+                                    "read managed account credentials (Keychain timed out or "
+                                    "locked). Retrying shortly."
+                                ),
+                            },
+                        },
+                        extra_headers={
+                            "Retry-After": str(_STORE_RETRY_AFTER_S),
+                            "x-ccswap-guard-refused": "true",
+                            "x-ccswap-guard-reason": "credential-store-unavailable",
+                        },
+                    )
+                    return
+                _logger.warning(
+                    "guard refused POST /v1/messages: auth token did not match any managed account (returning 403)"
+                )
                 self._send_json(
                     403,
                     {
@@ -1087,8 +1216,10 @@ def serve(
     cfg = settings or load_guard_settings(root)
     listen_port = cfg.port if port is None else port
     check_no_conflicting_base_url(host, listen_port)
-    if debug:
-        logging.basicConfig(level=logging.DEBUG)
+    logging.basicConfig(
+        level=logging.DEBUG if debug else logging.WARNING,
+        format="%(asctime)s %(levelname)s %(message)s",
+    )
     state = GuardState(
         block_extra_usage=cfg.block_extra_usage,
         block_threshold=cfg.block_threshold,
