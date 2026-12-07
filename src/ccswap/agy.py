@@ -1365,8 +1365,10 @@ class AgyAccountSwitcher:
                     "AGY_ACP_FORCE_FILE_STORAGE": "1",
                 }
             else:
-                real_gemini_cfg = Path.home() / ".gemini" / "config"
-                if real_gemini_cfg.is_dir():
+                real_home = Path.home()
+                real_gemini_cfg = real_home / ".gemini" / "config"
+                has_real_gemini_cfg = real_gemini_cfg.is_dir()
+                if has_real_gemini_cfg:
                     _private_dir(stage / ".gemini")
                     _ensure_config_symlink(stage / ".gemini" / "config", real_gemini_cfg)
                     _ensure_config_symlink(stage / "config", real_gemini_cfg)
@@ -1375,9 +1377,17 @@ class AgyAccountSwitcher:
                     stage / "antigravity-acp" / "antigravity-oauth-token",
                 ]
                 self._stage_tokens(number, credential, token_paths, baseline_path)
+                _link_home_entries(
+                    stage,
+                    real_home,
+                    self.backup_dir,
+                    skip_names={".gemini", "config"} if has_real_gemini_cfg else {".gemini"},
+                )
                 env_updates = {
                     "HOME": str(stage),
                     "USERPROFILE": str(stage),
+                    # Force agy onto its file token backend so it reads the staged
+                    # token instead of the shared macOS Keychain.
                     "SSH_TTY": "/dev/ccswap-run",
                     "GEMINI_HOME": str(stage),
                     "AGY_CLI_FORCE_FILE_TOKEN_STORAGE": "1",
@@ -1487,3 +1497,41 @@ def _ensure_symlink(link_path: Path, target: Path) -> None:
         return
     link_path.parent.mkdir(parents=True, exist_ok=True)
     os.symlink(str(target), str(link_path))
+
+
+def _link_home_entries(
+    stage: Path,
+    real_home: Path,
+    backup_dir: Path,
+    *,
+    skip_names: frozenset[str] | set[str] = frozenset({".gemini"}),
+) -> None:
+    """Symlink top-level entries of ``real_home`` into ``stage`` for standalone runs.
+
+    Keeps dotfiles like ``~/.gitconfig``, ``~/.ssh``, ``~/.npmrc``, and ``~/.config``
+    working when ``HOME`` points at ``stage``. Skips ``skip_names`` (at least
+    ``.gemini``), existing non-symlink entries in ``stage``, and any entry whose
+    resolved path contains ``stage`` or ``backup_dir`` to avoid a self-referential link.
+    """
+    try:
+        stage_resolved = stage.resolve()
+        backup_resolved = backup_dir.resolve()
+        entries = list(real_home.iterdir())
+    except OSError:
+        return
+    for entry in entries:
+        if entry.name in skip_names:
+            continue
+        dst = stage / entry.name
+        try:
+            if dst.exists() and not dst.is_symlink():
+                continue
+            entry_resolved = entry.resolve()
+            if (
+                stage_resolved.is_relative_to(entry_resolved)
+                or backup_resolved.is_relative_to(entry_resolved)
+            ):
+                continue
+            _ensure_symlink(dst, entry)
+        except OSError:
+            continue

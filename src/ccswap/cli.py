@@ -1112,7 +1112,11 @@ def _agy_run_command(argv: list[str]) -> None:
         prog=f"{_prog_name()} agy run",
         description=(
             "Launch Antigravity CLI ('agy') with an isolated per-account token "
-            "profile while preserving shared conversation state."
+            "profile while preserving shared conversation state. Without "
+            "--gemini-dir, agy runs with HOME pointed at a per-account stage "
+            "under ~/.claude-swap-backup/agy/sessions whose top-level entries "
+            "link back to the real home (except .gemini), and SSH_TTY is set "
+            "for the session."
         ),
     )
     parser.add_argument(

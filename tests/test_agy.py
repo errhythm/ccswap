@@ -2081,6 +2081,91 @@ def test_agy_stage_session_dir_standalone_links_home_gemini_config(provider, tmp
         assert (cli_token.stat().st_mode & 0o777) == 0o600
 
 
+def test_agy_stage_session_dir_standalone_links_home_dotfiles_and_skips_gemini_and_backup(
+    provider,
+):
+    two_accounts(provider)
+    real_home = Path.home()
+    gitconfig = real_home / ".gitconfig"
+    gitconfig.write_text("[user]\n\tname = Test\n", encoding="utf-8")
+    ssh_dir = real_home / ".ssh"
+    ssh_dir.mkdir(exist_ok=True)
+    (ssh_dir / "config").write_text("Host *\n", encoding="utf-8")
+    real_gemini = real_home / ".gemini"
+    (real_gemini / "config").mkdir(parents=True, exist_ok=True)
+    # Pre-create a non-symlink entry in the stage to verify it is not clobbered.
+    existing_stage = provider.backup_dir / "sessions" / "1-one_example.com"
+    existing_stage.mkdir(parents=True, exist_ok=True)
+    (real_home / ".stage-owned").write_text("from-home", encoding="utf-8")
+    (existing_stage / ".stage-owned").write_text("from-stage", encoding="utf-8")
+
+    stage, _, env_updates = provider.stage_session_dir("1", ["chat"])
+    assert env_updates["HOME"] == str(stage)
+    assert env_updates["SSH_TTY"] == "/dev/ccswap-run"
+
+    staged_gitconfig = stage / ".gitconfig"
+    assert staged_gitconfig.is_symlink()
+    assert staged_gitconfig.resolve() == gitconfig.resolve()
+    assert staged_gitconfig.read_text(encoding="utf-8") == "[user]\n\tname = Test\n"
+
+    staged_ssh = stage / ".ssh"
+    assert staged_ssh.is_symlink()
+    assert staged_ssh.resolve() == ssh_dir.resolve()
+    assert (staged_ssh / "config").read_text(encoding="utf-8") == "Host *\n"
+
+    staged_gemini = stage / ".gemini"
+    assert staged_gemini.is_dir() and not staged_gemini.is_symlink()
+    assert staged_gemini.resolve() != real_gemini.resolve()
+
+    # The top-level entry containing the backup dir (and stage) must not self-link.
+    backup_top = provider.backup_dir.resolve().relative_to(real_home.resolve()).parts[0]
+    assert not (stage / backup_top).exists() and not (stage / backup_top).is_symlink()
+
+    # Existing non-symlink entry in the stage is preserved.
+    staged_owned = stage / ".stage-owned"
+    assert staged_owned.is_file() and not staged_owned.is_symlink()
+    assert staged_owned.read_text(encoding="utf-8") == "from-stage"
+
+
+def test_agy_stage_session_dir_standalone_ignores_per_entry_link_oserror(provider, monkeypatch):
+    two_accounts(provider)
+    real_home = Path.home()
+    gitconfig = real_home / ".gitconfig"
+    gitconfig.write_text("[user]\n", encoding="utf-8")
+    (real_home / ".unreadable").write_text("x", encoding="utf-8")
+
+    real_ensure_symlink = agy._ensure_symlink
+
+    def flaky_ensure_symlink(link_path: Path, target: Path) -> None:
+        if link_path.name == ".unreadable":
+            raise OSError("simulated permission failure")
+        real_ensure_symlink(link_path, target)
+
+    monkeypatch.setattr(agy, "_ensure_symlink", flaky_ensure_symlink)
+
+    stage, _, _ = provider.stage_session_dir("1", ["chat"])
+    assert (stage / ".gitconfig").is_symlink()
+    assert (stage / ".gitconfig").resolve() == gitconfig.resolve()
+    assert not (stage / ".unreadable").exists() and not (stage / ".unreadable").is_symlink()
+
+
+def test_agy_stage_session_dir_gemini_dir_does_not_link_home_entries(provider, tmp_path):
+    two_accounts(provider)
+    real_home = Path.home()
+    (real_home / ".gitconfig").write_text("[user]\n", encoding="utf-8")
+    (real_home / ".ssh").mkdir(exist_ok=True)
+    profile = tmp_path / "t3-profile"
+    (profile / "config").mkdir(parents=True)
+
+    stage, _, env_updates = provider.stage_session_dir(
+        "1", ["acp", "--gemini-dir", str(profile), "--app-data-dir", "antigravity-acp"]
+    )
+    assert "HOME" not in env_updates
+    assert "SSH_TTY" not in env_updates
+    assert not (stage / ".gitconfig").exists() and not (stage / ".gitconfig").is_symlink()
+    assert not (stage / ".ssh").exists() and not (stage / ".ssh").is_symlink()
+
+
 def test_agy_stage_session_dir_concurrent_calls_safe(provider, tmp_path):
     two_accounts(provider)
     profile = tmp_path / "t3-profile"
