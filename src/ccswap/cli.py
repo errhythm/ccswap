@@ -1151,7 +1151,7 @@ def _agy_run_launch(args: argparse.Namespace, tail: list[str]) -> None:
     """Resolve an Antigravity account, stage its isolated directory, and exec agy."""
     try:
         from ccswap.agy import AgyAccountSwitcher, AgyError
-        from ccswap.settings import load_run_settings, load_settings
+        from ccswap.settings import load_guard_settings, load_run_settings, load_settings
 
         if tail in (["--version"], ["-v"], ["--help"], ["-h"]):
             _exec_agy(tail, {})
@@ -1161,7 +1161,7 @@ def _agy_run_launch(args: argparse.Namespace, tail: list[str]) -> None:
         backup_root = paths.get_backup_root()
         run_cfg = load_run_settings(backup_root)
         settings = load_settings(backup_root)
-        fail_closed = args.fail_closed or getattr(run_cfg, "fail_closed", False)
+        fail_closed = args.fail_closed or run_cfg.fail_closed
         want_auto_pick = args.auto_pick or run_cfg.auto_pick
 
         num: str | None = None
@@ -1169,12 +1169,15 @@ def _agy_run_launch(args: argparse.Namespace, tail: list[str]) -> None:
             data = provider._roster()
             num = provider._resolve(args.account, data)
         elif want_auto_pick:
+            hard_ceiling = (
+                load_guard_settings(backup_root).block_threshold if fail_closed else None
+            )
             picked = provider.auto_pick_account(
                 threshold=settings.threshold,
-                reserve_5h=getattr(run_cfg, "reserve_percent_5h", 0.0),
-                reserve_7d=getattr(run_cfg, "reserve_percent_7d", 0.0),
+                reserve_5h=run_cfg.reserve_percent_5h,
+                reserve_7d=run_cfg.reserve_percent_7d,
                 record_lease=True,
-                hard_ceiling=100.0 if fail_closed else None,
+                hard_ceiling=hard_ceiling,
             )
             if picked is not None:
                 num, pick_email, count, used = picked

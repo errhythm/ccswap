@@ -2282,6 +2282,80 @@ def test_agy_cli_run_fail_closed_exits_3_and_passes_version_through(provider, mo
     assert exec_calls == [(["--version"], {})]
 
 
+def test_agy_cli_run_fail_closed_uses_guard_block_threshold_as_ceiling(
+    provider, monkeypatch, capsys
+):
+    from ccswap import cli
+    from ccswap.settings import set_setting
+
+    two_accounts(provider)
+    backup_root = provider.backup_dir.parent
+
+    def set_remaining(num: str, remaining: float) -> None:
+        provider._write(
+            provider.backup_dir / f"usage-{num}.json",
+            {
+                "lastGood": _parsed_usage(remaining),
+                "fetchedAt": time.time(),
+                "attemptedAt": time.time(),
+                "error": None,
+                "recovery": None,
+            },
+        )
+
+    staged, exec_calls = [], []
+    monkeypatch.setattr(cli, "_exec_agy", lambda tail, env: exec_calls.append((tail, env)))
+    monkeypatch.setattr(cli.paths, "get_backup_root", lambda: backup_root)
+    monkeypatch.setattr(agy, "AgyAccountSwitcher", lambda debug=False: provider)
+    monkeypatch.setattr(
+        provider,
+        "stage_session_dir",
+        lambda num, tail: staged.append(num) or (None, tail, {"STAGED": num}),
+    )
+
+    # Default guard.blockThreshold is 98: accounts at 99.9% are refused (exit 3).
+    set_remaining("1", 0.001)
+    set_remaining("2", 0.001)
+    capsys.readouterr()
+    with pytest.raises(SystemExit) as exc:
+        cli._agy_run_command(["run", "--auto-pick", "--fail-closed", "--quiet", "--", "acp"])
+    assert exc.value.code == 3
+    assert staged == []
+    assert exec_calls == []
+
+    # Account 2 at 97% (above 90% autoswitch threshold, below 98% guard ceiling) is picked.
+    set_remaining("2", 0.03)
+    cli._agy_run_command(["run", "--auto-pick", "--fail-closed", "--quiet", "--", "acp"])
+    assert staged == ["2"]
+    assert exec_calls == [(["acp"], {"STAGED": "2"})]
+
+    # Lowering guard.blockThreshold to 95 rejects the 97% account and picks a 94% one.
+    set_setting(backup_root, "guard.blockThreshold", "95")
+    staged.clear()
+    exec_calls.clear()
+    with pytest.raises(SystemExit) as exc:
+        cli._agy_run_command(["run", "--auto-pick", "--fail-closed", "--quiet", "--", "acp"])
+    assert exc.value.code == 3
+    assert staged == []
+    assert exec_calls == []
+
+    set_remaining("2", 0.06)
+    cli._agy_run_command(["run", "--auto-pick", "--fail-closed", "--quiet", "--", "acp"])
+    assert staged == ["2"]
+    assert exec_calls == [(["acp"], {"STAGED": "2"})]
+
+    # run.failClosed from settings enforces the same ceiling without --fail-closed.
+    set_setting(backup_root, "run.failClosed", "true")
+    set_remaining("2", 0.001)
+    staged.clear()
+    exec_calls.clear()
+    with pytest.raises(SystemExit) as exc:
+        cli._agy_run_command(["run", "--auto-pick", "--quiet", "--", "acp"])
+    assert exc.value.code == 3
+    assert staged == []
+    assert exec_calls == []
+
+
 def test_agy_cli_bare_run_stages_the_account_matching_the_native_login(provider, monkeypatch):
     from ccswap import cli
 
@@ -2452,8 +2526,8 @@ def test_agy_auto_pick_falls_back_when_lease_lock_busy_and_uses_15s_timeouts(
     run_cfg = load_run_settings(provider.backup_dir.parent)
     picked = provider.auto_pick_account(
         threshold=90.0,
-        reserve_5h=getattr(run_cfg, "reserve_percent_5h", 0.0),
-        reserve_7d=getattr(run_cfg, "reserve_percent_7d", 0.0),
+        reserve_5h=run_cfg.reserve_percent_5h,
+        reserve_7d=run_cfg.reserve_percent_7d,
         record_lease=True,
     )
     assert picked is not None
