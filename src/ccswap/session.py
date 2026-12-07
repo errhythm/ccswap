@@ -812,6 +812,16 @@ def auto_pick_slot(
 
     session_starts, base_sessions = _scan_sessions()
 
+    first_gates = gate_thresholds(settings)
+    hard_ceiling = None
+    if prefer_known:
+        from ccswap.settings import capped_gate_thresholds, load_guard_settings
+
+        # guard.blockThreshold is the fail-closed ceiling, so no pick, first
+        # or fallback, may land on an account above it.
+        hard_ceiling = load_guard_settings(switcher.backup_dir).block_threshold
+        first_gates = capped_gate_thresholds(first_gates, hard_ceiling)
+
     def _select(*, write_lease: bool) -> tuple[str, str, int, float | None] | None:
         now = time.time()
         sessions = dict(base_sessions)
@@ -823,7 +833,7 @@ def auto_pick_slot(
                         leases[n], session_starts[n]
                     )
         picked = pick_least_busy(
-            candidates, usage, sessions, gate_thresholds(settings),
+            candidates, usage, sessions, first_gates,
             effective_model_names(settings), parse_window_selection(settings.windows),
             reserve_5h=reserve_5h, reserve_7d=reserve_7d, prefer_known=prefer_known,
             floors=floors,
@@ -833,10 +843,7 @@ def auto_pick_slot(
             # when a peer has room. When every account is at/above that line,
             # fail-closed still uses remaining free quota up to guard.blockThreshold
             # (default 98%) so subscription headroom isn't stranded before reset.
-            from ccswap.settings import load_guard_settings
-
-            hard_ceiling = load_guard_settings(switcher.backup_dir).block_threshold
-            if hard_ceiling > settings.threshold:
+            if hard_ceiling is not None and hard_ceiling > settings.threshold:
                 fallback = pick_least_busy(
                     candidates, usage, sessions, GateThresholds(hard_ceiling, {}),
                     effective_model_names(settings), parse_window_selection(settings.windows),

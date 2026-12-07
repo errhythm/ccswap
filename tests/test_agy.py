@@ -1875,6 +1875,29 @@ def test_agy_auto_pick_respects_threshold_standby_and_leases(provider):
     assert provider.auto_pick_account(threshold=90.0, reserve_5h=0.0, reserve_7d=0.0) is None
 
 
+def test_agy_auto_pick_first_pick_stays_under_hard_ceiling(provider):
+    two_accounts(provider)
+    for n in ("1", "2"):
+        provider._write(
+            provider.backup_dir / f"usage-{n}.json",
+            {
+                "lastGood": _parsed_usage(0.15),
+                "fetchedAt": time.time(),
+                "attemptedAt": time.time(),
+                "error": None,
+                "recovery": None,
+            },
+        )
+    # Both at 85%: under the 90% threshold, but over an 80% guard ceiling.
+    assert provider.auto_pick_account(threshold=90.0, reserve_5h=0.0, reserve_7d=0.0) is not None
+    assert provider.auto_pick_account(
+        threshold=90.0, reserve_5h=0.0, reserve_7d=0.0, hard_ceiling=80.0
+    ) is None
+    assert provider.auto_pick_account(
+        threshold=90.0, reserve_5h=0.0, reserve_7d=0.0, hard_ceiling=80.0, gates={"weekly": 95.0}
+    ) is None
+
+
 def test_agy_auto_pick_does_not_rank_an_old_reading(provider):
     two_accounts(provider)
     old = time.time() - 3600

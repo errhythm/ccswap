@@ -1196,7 +1196,12 @@ class AgyAccountSwitcher:
                     ranked = [r for r in ranked if not r[0]]
                 return ranked
 
-            ranked = _rank(threshold, reserve_5h, reserve_7d, window_gates=gates)
+            first_limit, first_gates = threshold, gates
+            if hard_ceiling is not None:
+                # The ceiling bounds the first pick too, not only the fallback.
+                first_limit = min(threshold, hard_ceiling)
+                first_gates = {k: min(v, hard_ceiling) for k, v in (gates or {}).items()}
+            ranked = _rank(first_limit, reserve_5h, reserve_7d, window_gates=first_gates)
             if not ranked and hard_ceiling is not None and hard_ceiling > threshold:
                 ranked = _rank(hard_ceiling, 0.0, 0.0, require_known=True)
             if not ranked:

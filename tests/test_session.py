@@ -6086,3 +6086,18 @@ def test_auto_pick_fail_closed_uses_remaining_free_quota_up_to_guard_threshold(m
 
     env_full = _PickEnv(monkeypatch, {"1": _u(seven=100.0), "2": _u(seven=98.0)}, active="2", plain=0)
     assert env_full.pick(fail_closed=True) is None
+
+
+def test_auto_pick_fail_closed_first_pick_stays_under_guard_ceiling(monkeypatch):
+    """guard.blockThreshold below autoswitch.threshold bounds the first pick:
+    at 85% with threshold 90 and blockThreshold 80, fail-closed picks nothing."""
+    from ccswap import settings as settings_mod
+
+    monkeypatch.setattr(
+        settings_mod, "load_guard_settings",
+        lambda _root: settings_mod.GuardSettings(block_threshold=80.0),
+    )
+    env = _PickEnv(monkeypatch, {"1": _u(seven=85.0), "2": _u(seven=85.0)}, plain=0)
+    assert env.pick(fail_closed=True) is None
+    picked = env.pick()
+    assert picked is not None and picked[3] == 85.0
