@@ -858,11 +858,14 @@ def acquire_single_instance(backup_dir: Path):
 
     Two menu bars would run two auto-switch engines over the same accounts.
     Taken after the app-bundle hop: file descriptors do not survive exec.
+    A relaunch waits a little, since the process it replaces is still exiting.
     """
     from ccswap.locking import FileLock
+    from ccswap.menubar_controller import RELAUNCH_ENV
 
-    lock = FileLock(backup_dir / "menubar.lock", timeout=0)
-    if not lock.acquire(timeout=0):
+    wait = 10.0 if os.environ.pop(RELAUNCH_ENV, None) else 0
+    lock = FileLock(backup_dir / "menubar.lock", timeout=wait)
+    if not lock.acquire(timeout=wait):
         raise ClaudeSwitchError(
             "Another ccswap menu bar is already running. Quit it first, or "
             "restart the service: launchctl kickstart -k gui/$(id -u)/com.ccswap.menubar"

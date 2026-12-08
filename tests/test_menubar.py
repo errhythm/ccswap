@@ -11,6 +11,7 @@ from __future__ import annotations
 import datetime as _dt
 import json
 import os
+import threading
 import plistlib
 import sys
 from pathlib import Path
@@ -214,6 +215,17 @@ def test_single_instance_lock_refuses_a_second_menu_bar(tmp_path: Path):
             menubar.acquire_single_instance(tmp_path)
     finally:
         first.release()
+
+
+def test_single_instance_lock_waits_for_the_menu_bar_it_replaces(tmp_path: Path, monkeypatch):
+    from ccswap.menubar_controller import RELAUNCH_ENV
+
+    first = menubar.acquire_single_instance(tmp_path)
+    threading.Timer(0.3, first.release).start()
+    monkeypatch.setenv(RELAUNCH_ENV, "1")
+    second = menubar.acquire_single_instance(tmp_path)
+    second.release()
+    assert RELAUNCH_ENV not in os.environ  # consumed: a later start doesn't wait
 
 
 _USAGE = {
