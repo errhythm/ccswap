@@ -1090,6 +1090,7 @@ class SessionManager:
         # sharing was asked for: the flag on the command line counts as
         # asking, ``run.shareHistory`` in the settings file too.
         self._unlinkable_reported = False
+        self._quiet = False
         self._share_history_asked = False
 
     # -- launch ----------------------------------------------------------
@@ -1101,6 +1102,8 @@ class SessionManager:
         share: bool = True,
         share_history: bool | None = None,
         require_session: bool = False,
+        *,
+        quiet: bool = False,
     ) -> NoReturn:
         """Launch Claude Code as the given account in the current terminal.
 
@@ -1155,7 +1158,7 @@ class SessionManager:
             and current == (email, org_uuid)
             and self._default_login_signed_out()
         )
-        if signed_out:
+        if signed_out and not quiet:
             print(
                 dimmed(
                     f"Account-{account_num} ({email}) is the default login, "
@@ -1174,16 +1177,18 @@ class SessionManager:
                     "Switch the default login to another account first, "
                     "or run `claude` directly."
                 )
-            print(
-                dimmed(
-                    f"Account-{account_num} ({email}) is already the active "
-                    "default login — launching claude directly."
-                ),
-                file=sys.stderr,
-            )
+            if not quiet:
+                print(
+                    dimmed(
+                        f"Account-{account_num} ({email}) is already the active "
+                        "default login — launching claude directly."
+                    ),
+                    file=sys.stderr,
+                )
             self._history_on_the_fast_path(
                 session_dir_for(self.switcher.backup_dir, account_num, email),
                 share_history,
+                quiet=quiet,
             )
             env = dict(os.environ)
             # Run on the default login, not on the preset profile.
@@ -1205,14 +1210,15 @@ class SessionManager:
             )
 
         session_dir, account_num, email = self.setup_session(
-            identifier, share, requested_history
+            identifier, share, requested_history, quiet=quiet
         )
 
-        print(
-            f"{accent('Launching')} Account-{account_num} ({email}) "
-            f"{muted('[session mode]')}",
-            file=sys.stderr,
-        )
+        if not quiet:
+            print(
+                f"{accent('Launching')} Account-{account_num} ({email}) "
+                f"{muted('[session mode]')}",
+                file=sys.stderr,
+            )
         env = {
             k: v for k, v in os.environ.items() if k not in AUTH_OVERRIDE_ENV_VARS
         }
@@ -1220,7 +1226,7 @@ class SessionManager:
         self._exec(claude_bin, claude_args, env=env)
 
     def _history_on_the_fast_path(
-        self, session_dir: Path, share_history: bool
+        self, session_dir: Path, share_history: bool, *, quiet: bool = False
     ) -> None:
         """Deal with history the profile holds, on the launch that skips it.
 
@@ -1236,6 +1242,7 @@ class SessionManager:
         credential is what the fast path exists to avoid. A profile with no
         history of its own (never used, or already linked) is left alone.
         """
+        self._quiet = quiet
         if not any(
             (session_dir / name).exists() and not is_link(session_dir / name)
             for name in HISTORY_ITEMS
@@ -1243,7 +1250,7 @@ class SessionManager:
             return
         if share_history:
             self._sync_items(session_dir, HISTORY_ITEMS, scope=HISTORY_ITEMS)
-        else:
+        elif not quiet:
             print(
                 dimmed(
                     "   This launch uses the default login's chat history "
@@ -1391,13 +1398,15 @@ class SessionManager:
     # -- bootstrap -------------------------------------------------------
 
     def setup_session(
-        self, identifier: str, share: bool, share_history: bool | None = None
+        self, identifier: str, share: bool, share_history: bool | None = None,
+        *, quiet: bool = False,
     ) -> tuple[Path, str, str]:
         """Ensure a valid session profile exists; returns (dir, num, email).
 
         ``share_history`` is read like ``run``'s: ``None`` means
         ``run.shareHistory`` decides.
         """
+        self._quiet = quiet
         share_history = self._resolve_share_history(share_history)
         account_num, email, org_uuid = self.switcher.resolve_account(identifier)
         # Defense-in-depth: also guard here (run() guards before its fast path).
@@ -1915,12 +1924,13 @@ class SessionManager:
                     # A link cswap never made, leading somewhere else: the
                     # user's own redirect, left alone like a directory of
                     # their own — and what it leads to is never touched.
-                    print(
-                        dimmed(
-                            f"Not sharing {name}: the session profile already "
-                            "has its own link."
+                    if not self._quiet:
+                        print(
+                            dimmed(
+                                f"Not sharing {name}: the session profile already "
+                                "has its own link."
+                            )
                         )
-                    )
                     continue
                 if in_place:
                     # Ours, or made by hand to the same place: adopted. Kept
@@ -1938,12 +1948,13 @@ class SessionManager:
                     continue
             elif dest.exists() and name not in managed:
                 # Pre-existing user data in the profile — never touch it.
-                print(
-                    dimmed(
-                        f"Not sharing {name}: the session profile already has "
-                        "its own copy."
+                if not self._quiet:
+                    print(
+                        dimmed(
+                            f"Not sharing {name}: the session profile already has "
+                            "its own copy."
+                        )
                     )
-                )
                 continue
 
             try:
@@ -2077,6 +2088,8 @@ class SessionManager:
         line = f"share-history: {name} stays per-account on this Windows machine."
         if asked:
             warning(line)
+        elif self._quiet:
+            return
         else:
             print(dimmed(line))
         if name in _DIR_ITEMS:
@@ -2271,12 +2284,13 @@ class SessionManager:
                 "leaving them in place."
             )
             return False
-        print(
-            dimmed(
-                "Session MCP servers now mirror your default profile; the "
-                f"profile's previous definitions were saved to {stash.name}."
+        if not self._quiet:
+            print(
+                dimmed(
+                    "Session MCP servers now mirror your default profile; the "
+                    f"profile's previous definitions were saved to {stash.name}."
+                )
             )
-        )
         return True
 
     @staticmethod
@@ -2476,12 +2490,13 @@ class SessionManager:
                 )
                 return False
             self._discard_staged_link(staged)
-        print(
-            dimmed(
-                f"Merged the profile's existing {dest.name} into "
-                f"{src} — conversation history is now shared."
+        if not self._quiet:
+            print(
+                dimmed(
+                    f"Merged the profile's existing {dest.name} into "
+                    f"{src} — conversation history is now shared."
+                )
             )
-        )
         return True
 
     def _discard_staged_link(self, staged: Path) -> None:
@@ -2592,12 +2607,13 @@ class SessionManager:
         # ccswap keeps per-account history as the default.
         if not RunSettings().share_history:
             return
-        print(
-            dimmed(
-                "Chat history is shared between accounts by default now "
-                "(turn off: ccswap config set run.shareHistory false)."
+        if not self._quiet:
+            print(
+                dimmed(
+                    "Chat history is shared between accounts by default now "
+                    "(turn off: ccswap config set run.shareHistory false)."
+                )
             )
-        )
 
     def _note_merge_progress(
         self, moved: int, quarantined: int, run_dir: Path | None

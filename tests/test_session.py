@@ -1822,6 +1822,7 @@ class TestRun:
         assert "CLAUDE_CONFIG_DIR" not in exc.value.env
         assert "already the active default login" in capsys.readouterr().err
 
+    @pytest.mark.parametrize("quiet", [False, True])
     def test_auth_override_vars_scrubbed_from_session_env(
         self,
         manager,
@@ -1830,16 +1831,18 @@ class TestRun:
         auth_status_tracks_seed,
         refresh_rotates,
         capsys,
+        quiet,
     ):
         monkeypatch.setenv("ANTHROPIC_API_KEY", "sk-ant-key")
         monkeypatch.setenv("ANTHROPIC_AUTH_TOKEN", "tok")
         monkeypatch.setenv("UNRELATED_VAR", "kept")
         with pytest.raises(_ExecCalled) as exc:
-            manager.run("2", [])
+            manager.run("2", [], quiet=quiet)
 
         # Warned, and the overrides are scrubbed from the launched env —
         # `cswap run 2` means account 2, not whatever the API key resolves to.
         out = capsys.readouterr().err
+        assert ("[session mode]" in out) is (not quiet)
         assert "Ignoring ANTHROPIC_API_KEY, ANTHROPIC_AUTH_TOKEN" in out
         assert "ANTHROPIC_API_KEY" not in exc.value.env
         assert "ANTHROPIC_AUTH_TOKEN" not in exc.value.env
@@ -4181,7 +4184,7 @@ class TestShareHistoryDecision:
         manager.switcher.platform = Platform.WINDOWS
         handed_over = []
 
-        def setup_session(identifier, share, share_history=None):
+        def setup_session(identifier, share, share_history=None, *, quiet=False):
             handed_over.append(share_history)
             raise SessionError("stop here")
 
@@ -4246,8 +4249,9 @@ class TestShareHistoryDecision:
         assert "chat history" not in out
 
     @pytest.mark.parametrize("how", ["flag", "setting"])
+    @pytest.mark.parametrize("quiet", [False, True])
     def test_fast_path_says_whose_history_it_uses_when_the_account_has_its_own(
-        self, manager, capture_exec, monkeypatch, capsys, how
+        self, manager, capture_exec, monkeypatch, capsys, how, quiet
     ):
         """The one launch of the account whose conversations ``--resume``
         will not find among the others, and the reverse."""
@@ -4256,10 +4260,12 @@ class TestShareHistoryDecision:
         requested = self._not_sharing(manager, how)
 
         with pytest.raises(_ExecCalled) as exc:
-            manager.run("2", [], share_history=requested)
+            manager.run("2", [], share_history=requested, quiet=quiet)
 
         assert "CLAUDE_CONFIG_DIR" not in exc.value.env
-        assert "default login's chat history" in capsys.readouterr().err
+        err = capsys.readouterr().err
+        assert ("launching claude directly" in err) is (not quiet)
+        assert ("default login's chat history" in err) is (not quiet)
         # Said, not acted on: the history stays where the user keeps it.
         assert (
             session_dir / "projects" / "-home-user-app" / "bbb.jsonl"

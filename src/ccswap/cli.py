@@ -260,6 +260,7 @@ def _run_launch(args: argparse.Namespace, tail: list[str]) -> None:
                 share=not args.no_share,
                 share_history=args.share_history,
                 require_session=args.require_session,
+                quiet=args.quiet,
             )
             return  # only reachable in tests where exec/exit is mocked
 
@@ -274,6 +275,7 @@ def _run_launch(args: argparse.Namespace, tail: list[str]) -> None:
                 share=not args.no_share,
                 share_history=args.share_history,
                 require_session=args.require_session,
+                quiet=args.quiet,
             )
             return  # only reachable in tests
         if email is not None:
@@ -330,6 +332,7 @@ def _run_launch(args: argparse.Namespace, tail: list[str]) -> None:
                     share=not args.no_share,
                     share_history=args.share_history,
                     require_session=args.require_session,
+                    quiet=args.quiet,
                 )
                 return  # only reachable in tests
             if args.require_session:
