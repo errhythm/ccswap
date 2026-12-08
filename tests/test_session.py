@@ -5742,7 +5742,7 @@ class _PickEnv:
         sw.account_kind_for.side_effect = lambda n: (kinds or {}).get(n, "oauth")
         sw.account_identity.side_effect = lambda n: {"email": f"{n}@x.com"}
         sw.live_session_pids_for.return_value = []
-        sw.live_session_starts_for.return_value = []
+        sw.live_session_starts_for.side_effect = lambda n, e: []
         sw._get_sequence_data_migrated.return_value = {}
         sw._find_account_slot.return_value = active
         sw.usage_entries_by_account.return_value = {
@@ -5756,7 +5756,7 @@ class _PickEnv:
 
         def fake_list(d=None):
             self.plain_dirs.append(d)
-            return [object()] * plain
+            return [SimpleNamespace(started_at=0) for _ in range(plain)]
 
         monkeypatch.setattr(session_mod, "list_sessions", fake_list)
 
@@ -5865,6 +5865,22 @@ def test_auto_pick_does_not_count_a_lease_whose_session_is_live(monkeypatch, tmp
     picked = env.pick(record_lease=True)
     assert picked is not None
     assert picked[:3] == ("2", "2@x.com", 1)
+
+
+def test_auto_pick_matches_default_session_to_active_slot_lease(monkeypatch, tmp_path):
+    import time
+
+    now = time.time()
+    env = _PickEnv(monkeypatch, {"1": _u(five=10)})
+    env.sw.backup_dir = tmp_path
+    (tmp_path / "sessions").mkdir()
+    (tmp_path / "sessions" / ".launch-leases.json").write_text(
+        json.dumps([{"slot": "1", "ts": now - 5}]), encoding="utf-8"
+    )
+    session = SimpleNamespace(started_at=int((now - 4) * 1000))
+    monkeypatch.setattr(env.mod, "list_sessions", lambda d: [session])
+
+    assert env.pick(record_lease=True)[:3] == ("1", "1@x.com", 1)
 
 
 def test_unmatched_leases_counts_only_launches_without_a_live_session():

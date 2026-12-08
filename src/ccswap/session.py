@@ -805,9 +805,10 @@ def auto_pick_slot(
         starts_map = {
             n: switcher.live_session_starts_for(n, emails[n]) for n in candidates
         }
+        if active in starts_map:
+            default_sessions = list_sessions(get_default_claude_config_home())
+            starts_map[active].extend(s.started_at / 1000 for s in default_sessions)
         counts = {n: len(starts) for n, starts in starts_map.items()}
-        if active in counts:
-            counts[active] += len(list_sessions(get_default_claude_config_home()))
         return starts_map, counts
 
     session_starts, base_sessions = _scan_sessions()
