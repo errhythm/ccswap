@@ -42,7 +42,10 @@ _USAGE_PROMPT = "/usage"
 _POLL_SECONDS = 60
 _ORPHAN_TEMPDIR_GRACE_S = 120.0
 _LAUNCH_LEASE_LOCK_TIMEOUT_S = 15.0
-_STAGE_LOCK_TIMEOUT_S = 15.0
+# Staging waits for the account lock while holding the stage lock, and a usage
+# poll can hold the account lock for _USAGE_TIMEOUT + 10 seconds. A parallel
+# launch of the same stage must outwait that, plus a margin for staging itself.
+_STAGE_LOCK_TIMEOUT_S = float(_USAGE_TIMEOUT + 10 + 15)
 _CLI_MISSING = (
     "Antigravity CLI is not installed. Install it from "
     "https://antigravity.google/docs/getting-started/"

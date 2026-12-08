@@ -2823,7 +2823,10 @@ def test_agy_auto_pick_falls_back_when_lease_lock_busy_and_uses_15s_timeouts(
 
     monkeypatch.setattr(agy, "FileLock", RecordingLock)
     provider.stage_session_dir("2", ["--gemini-dir", str(tmp_path / "profile")])
-    assert any(name.startswith(".stage-") and timeout == 15.0 for name, timeout in stage_timeouts)
+    assert any(
+        name.startswith(".stage-") and timeout == agy._STAGE_LOCK_TIMEOUT_S
+        for name, timeout in stage_timeouts
+    )
 
 
 def test_exec_agy_reuses_shared_cli_lookup(monkeypatch, tmp_path):
@@ -2859,3 +2862,27 @@ def test_agy_staged_env_names_exist_in_installed_agy(provider, tmp_path):
     data = Path(binary).resolve().read_bytes()
     missing = sorted(name for name in names if name.encode("ascii") not in data)
     assert missing == []
+
+
+def test_agy_stage_lock_outwaits_account_lock_held_by_usage_poll(provider, tmp_path, monkeypatch):
+    # Staging waits for the account lock while holding the stage lock, so a
+    # second launch of the same stage must wait at least as long as a usage
+    # poll can hold the account lock, or it fails during a slow poll.
+    two_accounts(provider)
+    profile = tmp_path / "t3-profile"
+    (profile / "antigravity-acp").mkdir(parents=True)
+    timeouts = {}
+    real_lock = agy.FileLock
+
+    def recording_lock(path, *args, **kwargs):
+        timeouts[Path(path).name] = kwargs.get("timeout", args[0] if args else None)
+        return real_lock(path, *args, **kwargs)
+
+    monkeypatch.setattr(agy, "FileLock", recording_lock)
+    provider.stage_session_dir(
+        "2",
+        ["acp", "--gemini-dir", str(profile), "--app-data-dir", "antigravity-acp"],
+    )
+    stage_timeout = next(v for k, v in timeouts.items() if k.startswith(".stage-"))
+    account_timeout = timeouts[provider.lock_file.name]
+    assert stage_timeout > account_timeout
