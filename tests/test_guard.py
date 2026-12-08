@@ -921,3 +921,294 @@ def test_blocking_off_passes_unknown_tokens_through(proxy_env):
     assert status == 200
     assert "x-ccswap-guard-refused" not in hdrs
     assert len(ustate.calls) == 1
+
+
+def test_resolver_retries_transient_keychain_timeout_and_recovers(tmp_path: Path, monkeypatch):
+    import time
+    from types import SimpleNamespace
+
+    resolver = _resolver_with_accounts(tmp_path)
+    resolver._retry_delay_s = 0.0
+    creds = lambda tok: json.dumps({"claudeAiOauth": {"accessToken": tok, "refreshToken": "r"}})
+    store = resolver._store
+    calls = {"backup": 0, "prev": 0}
+
+    def read_backup(slot, email, failed=None, *, cached=False):
+        calls["backup"] += 1
+        if calls["backup"] <= 2:
+            # Simulate Keychain timeout on the first scan pass setting the 60s cooldown.
+            store._keychain_usable_cache = False
+            store._keychain_disabled_until = time.monotonic() + 60.0
+            store._keychain_op_failed = True
+            if failed is not None:
+                failed.append(True)
+            return ""
+        return creds("tok-alice") if slot == "1" else creds("tok-bob")
+
+    def read_prev(slot, email, failed=None):
+        calls["prev"] += 1
+        if store._keychain_disabled_until > time.monotonic():
+            if failed is not None:
+                failed.append(True)
+            return ""
+        return ""
+
+    monkeypatch.setattr(store, "_read_account_credentials", read_backup)
+    monkeypatch.setattr(store, "_read_previous_backup", read_prev)
+    monkeypatch.setattr(
+        store,
+        "_read_active_credentials",
+        lambda: SimpleNamespace(value=None, degraded=False, keychain_unavailable=False),
+    )
+    monkeypatch.setattr(guard, "_read_active_claude_identity", lambda: None)
+
+    acct, unavailable = resolver.resolve_detailed("tok-bob")
+    assert acct == guard.account_key("bob@example.com", "org-2")
+    assert unavailable is False
+    # Retry cleared the 60s backoff and ran a second scan immediately.
+    assert calls["backup"] == 4
+
+
+def test_guard_returns_retryable_503_on_unreadable_store_and_recovers_next_request(
+    tmp_path: Path, monkeypatch
+):
+    from types import SimpleNamespace
+
+    ustate = _UpstreamState()
+    upstream = ThreadingHTTPServer(("127.0.0.1", 0), _make_upstream(ustate))
+    up_port = upstream.server_address[1]
+    threading.Thread(target=upstream.serve_forever, daemon=True).start()
+
+    resolver = _resolver_with_accounts(tmp_path)
+    resolver._retry_delay_s = 0.0
+    creds = lambda tok: json.dumps({"claudeAiOauth": {"accessToken": tok, "refreshToken": "r"}})
+    store = resolver._store
+    keychain_down = {"down": True}
+
+    def read_backup(slot, email, failed=None, *, cached=False):
+        if keychain_down["down"]:
+            if failed is not None:
+                failed.append(True)
+            return ""
+        return creds("tok-alice") if slot == "1" else creds("tok-bob")
+
+    monkeypatch.setattr(store, "_read_account_credentials", read_backup)
+    monkeypatch.setattr(store, "_read_previous_backup", lambda slot, email, failed=None: "")
+    monkeypatch.setattr(
+        store,
+        "_read_active_credentials",
+        lambda: SimpleNamespace(
+            value=None,
+            degraded=keychain_down["down"],
+            keychain_unavailable=keychain_down["down"],
+        ),
+    )
+    monkeypatch.setattr(guard, "_read_active_claude_identity", lambda: None)
+
+    gstate = guard.GuardState(block_extra_usage=True, block_threshold=98.0)
+    proxy = ThreadingHTTPServer(
+        ("127.0.0.1", 0),
+        guard.make_handler(
+            gstate,
+            upstream_url=f"http://127.0.0.1:{up_port}",
+            resolve_account=resolver.resolve,
+        ),
+    )
+    px_port = proxy.server_address[1]
+    threading.Thread(target=proxy.serve_forever, daemon=True).start()
+
+    try:
+        # While Keychain is unreadable -> fail-closed with retryable HTTP 503 (NOT fatal 403).
+        s1, h1, b1 = _req(px_port, "POST", "/v1/messages", token="tok-bob", body=b"{}")
+        assert s1 == 503
+        assert h1["x-ccswap-guard-refused"] == "true"
+        assert h1["x-ccswap-guard-reason"] == "credential-store-unavailable"
+        assert int(h1["retry-after"]) >= 1
+        err1 = json.loads(b1)
+        assert err1["error"]["type"] == "api_error"
+        assert len(ustate.calls) == 0
+
+        # Once Keychain recovers, immediate retry succeeds (negative miss was NOT cached).
+        keychain_down["down"] = False
+        s2, _, _ = _req(px_port, "POST", "/v1/messages", token="tok-bob", body=b"{}")
+        assert s2 == 200
+        assert len(ustate.calls) == 1
+
+        # A genuinely unmanaged token while store is healthy still gets HTTP 403.
+        s3, h3, b3 = _req(px_port, "POST", "/v1/messages", token="tok-stranger", body=b"{}")
+        assert s3 == 403
+        assert h3["x-ccswap-guard-refused"] == "true"
+        assert "x-ccswap-guard-reason" not in h3
+        err3 = json.loads(b3)
+        assert err3["error"]["type"] == "permission_error"
+        assert len(ustate.calls) == 1
+    finally:
+        proxy.shutdown()
+        proxy.server_close()
+        upstream.shutdown()
+        upstream.server_close()
+
+
+def test_read_previous_backup_skips_keychain_during_backoff(tmp_path: Path, monkeypatch):
+    import time
+    from ccswap import macos_keychain
+    from ccswap.credentials import CredentialStore
+    from ccswap.models import Platform
+
+    host = guard._GuardStoreHost(tmp_path)
+    host.platform = Platform.MACOS
+    host.credential_backend = "auto"
+    store = CredentialStore(host)
+    store._keychain_disabled_until = time.monotonic() + 60.0
+
+    called = {"kc": 0}
+    monkeypatch.setattr(
+        macos_keychain,
+        "get_password",
+        lambda *a, **kw: called.__setitem__("kc", called["kc"] + 1),
+    )
+
+    failed: list[bool] = []
+    assert store._read_previous_backup("1", "a@example.com", failed) == ""
+    assert failed == [True]
+    assert called["kc"] == 0
+
+
+def test_read_managed_key_reports_keychain_failure(tmp_path: Path, monkeypatch):
+    import subprocess
+    from ccswap import credentials
+    from ccswap.credentials import CredentialStore
+
+    store = CredentialStore(guard._GuardStoreHost(tmp_path))
+    monkeypatch.setattr(credentials, "_active_profile_is_default", lambda: True)
+    monkeypatch.setattr(store, "_use_keychain", lambda: True)
+    monkeypatch.setattr(store, "_read_global_config", lambda: None)
+
+    def timeout(*a, **kw):
+        raise subprocess.TimeoutExpired("security", 5)
+
+    monkeypatch.setattr(store, "_kc_call", timeout)
+
+    failed: list[bool] = []
+    assert store._read_managed_key(failed) == ""
+    assert failed == [True]
+    assert store._read_managed_key() == ""
+
+
+def test_build_map_marks_degraded_when_managed_key_read_fails(tmp_path: Path, monkeypatch):
+    from types import SimpleNamespace
+
+    (tmp_path / "sequence.json").write_text(
+        json.dumps({
+            "activeAccountNumber": 1,
+            "accounts": {
+                "1": {"email": "key@example.com", "organizationUuid": "", "kind": "api_key"},
+            },
+        }),
+        encoding="utf-8",
+    )
+    resolver = guard.AccountTokenResolver(tmp_path)
+    store = resolver._store
+    old_key = "sk-ant-api03-old"
+    monkeypatch.setattr(
+        store, "_read_account_credentials", lambda slot, email, failed=None, *, cached=False: ""
+    )
+    monkeypatch.setattr(
+        store, "_read_previous_backup", lambda slot, email, failed=None: old_key
+    )
+    monkeypatch.setattr(
+        store,
+        "_read_active_credentials",
+        lambda: SimpleNamespace(value=None, degraded=False, keychain_unavailable=False),
+    )
+    monkeypatch.setattr(guard, "_read_active_claude_identity", lambda: None)
+    managed_down = {"down": True}
+
+    def read_managed(failed=None):
+        if managed_down["down"]:
+            if failed is not None:
+                failed.append(True)
+            return ""
+        return "sk-ant-api03-current"
+
+    monkeypatch.setattr(store, "_read_managed_key", read_managed)
+
+    resolver._build_map({})
+    assert resolver._last_build_degraded is True
+
+    managed_down["down"] = False
+    new_map, _ = resolver._build_map({})
+    assert resolver._last_build_degraded is False
+    assert guard._token_hash("sk-ant-api03-current") in new_map
+
+
+def test_reset_transient_keychain_backoff_respects_file_mode_pin(tmp_path: Path):
+    import time
+
+    resolver = _resolver_with_accounts(tmp_path)
+    store = resolver._store
+
+    # Transient failure -> cleared.
+    store._keychain_usable_cache = False
+    store._keychain_disabled_until = time.monotonic() + 60.0
+    store._keychain_op_failed = True
+    resolver._reset_transient_keychain_backoff()
+    assert store._keychain_usable_cache is None
+    assert store._keychain_disabled_until == 0.0
+    assert store._keychain_op_failed is False
+
+    # Explicit file-mode pin -> never cleared.
+    store._file_mode_is_ours = True
+    store._keychain_usable_cache = False
+    resolver._reset_transient_keychain_backoff()
+    assert store._keychain_usable_cache is False
+
+
+def test_session_keychain_failure_arms_shared_backoff_for_the_scan(tmp_path: Path, monkeypatch):
+    from types import SimpleNamespace
+
+    from ccswap import session
+    from ccswap.exceptions import CredentialReadError
+
+    (tmp_path / "sequence.json").write_text(
+        json.dumps({
+            "activeAccountNumber": 1,
+            "accounts": {
+                str(i): {"email": f"u{i}@example.com", "organizationUuid": f"org-{i}"}
+                for i in range(1, 5)
+            },
+        }),
+        encoding="utf-8",
+    )
+    resolver = guard.AccountTokenResolver(tmp_path)
+    resolver._retry_delay_s = 0.0
+    store = resolver._store
+    sdir = tmp_path / "profile"
+    sdir.mkdir()
+
+    monkeypatch.setattr(
+        store, "_read_account_credentials", lambda slot, email, failed=None, *, cached=False: ""
+    )
+    monkeypatch.setattr(store, "_read_previous_backup", lambda slot, email, failed=None: "")
+    monkeypatch.setattr(
+        store,
+        "_read_active_credentials",
+        lambda: SimpleNamespace(value=None, degraded=False, keychain_unavailable=False),
+    )
+    monkeypatch.setattr(store, "_keychain_platform", lambda: True)
+    monkeypatch.setattr(guard, "_read_active_claude_identity", lambda: None)
+    monkeypatch.setattr(session, "session_dir_for", lambda root, slot, email: sdir)
+    monkeypatch.setattr(session, "session_identity_drifted", lambda *a: False)
+    reads = {"n": 0}
+
+    def stalled(*a, **kw):
+        reads["n"] += 1
+        raise CredentialReadError("keychain timed out")
+
+    monkeypatch.setattr(session, "read_config_dir_credentials", stalled)
+
+    acct, unavailable = resolver.resolve_detailed("tok-unknown")
+    assert acct is None
+    assert unavailable is True
+    # One stalled session read per scan (initial + one retry), not one per profile.
+    assert reads["n"] == 2

@@ -864,8 +864,11 @@ class CredentialStore:
         # UI distinguishes it from a real empty slot.
         return ActiveCredentials("", keychain_failed, keychain_failed)
 
-    def _read_managed_key(self) -> str:
+    def _read_managed_key(self, failed: list | None = None) -> str:
         """Read the active managed API key, or "" when absent. Non-mutating.
+
+        When ``failed`` is passed, appends ``True`` if the Keychain read failed,
+        so a caller can tell an unreadable key from an absent one.
 
         macOS Keychain "Claude Code" (when usable) first, then ``~/.claude.json``
         ``primaryApiKey`` — mirroring Claude Code's
@@ -896,6 +899,8 @@ class CredentialStore:
                     macos_keychain.keychain_account_name(),
                 )
             except macos_keychain.KEYCHAIN_ERRORS as e:
+                if failed is not None:
+                    failed.append(True)
                 self._host._logger.warning(f"Managed-key Keychain read failed: {e}")
                 val = None
             if val:
@@ -1858,11 +1863,15 @@ class CredentialStore:
                 f"account {account_num}: {e}"
             )
 
-    def _read_previous_backup(self, account_num: str, email: str) -> str:
+    def _read_previous_backup(
+        self, account_num: str, email: str, failed: list | None = None
+    ) -> str:
         """Read the retained previous generation. ``""`` when absent/corrupt.
 
         ``.enc.prev``-wins like the main backup read: a file written while the
-        Keychain was unusable beats a possibly-stale Keychain copy.
+        Keychain was unusable beats a possibly-stale Keychain copy. When
+        ``failed`` is passed, appends ``True`` if a read failed or was skipped
+        because the Keychain is backed off.
         """
         prev_file = self._prev_backup_path(account_num, email)
         if prev_file.exists():
@@ -1872,8 +1881,15 @@ class CredentialStore:
                 if decoded:
                     return decoded
             except Exception as e:
+                if failed is not None:
+                    failed.append(True)
                 self._host._logger.warning(f"Failed to read .prev file: {e}")
         if self._keychain_platform():
+            deadline = self._keychain_disabled_until
+            if deadline and time.monotonic() < deadline:
+                if failed is not None:
+                    failed.append(True)
+                return ""
             try:
                 return self._kc_call(
                     macos_keychain.get_password,
@@ -1881,6 +1897,8 @@ class CredentialStore:
                     self._prev_backup_username(account_num, email),
                 ) or ""
             except macos_keychain.KEYCHAIN_ERRORS as e:
+                if failed is not None:
+                    failed.append(True)
                 self._host._logger.warning(f"Failed to read .prev from Keychain: {e}")
         return ""
 
