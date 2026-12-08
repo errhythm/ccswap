@@ -219,24 +219,34 @@ def test_reexec_into_the_bundle_passes_the_install_on(tmp_path, monkeypatch):
     assert execs and update_check.os.environ[update_check.INSTALL_PREFIX_ENV] == sys.prefix
 
 
+class _Exited(BaseException):
+    pass
+
+
 @pytest.fixture
 def exits(monkeypatch):
     calls = []
     monkeypatch.setattr(mc.logging, "shutdown", lambda: None)
-    monkeypatch.setattr(mc.os, "_exit", lambda code: calls.append(("exit", code)))
+    def _exit(code):  # raise like the real one: nothing after it may run
+        calls.append(("exit", code))
+        raise _Exited
+
+    monkeypatch.setattr(mc.os, "_exit", _exit)
     monkeypatch.setattr(mc.subprocess, "Popen", lambda argv, **kw: calls.append(("spawn", argv, kw)))
     return calls
 
 
 def test_relaunch_under_launchd_exits_for_keepalive_without_spawning(exits, monkeypatch):
     monkeypatch.setenv("XPC_SERVICE_NAME", "com.ccswap.menubar")
-    mc.relaunch("python", ["menubar"])
-    assert exits[0] == ("exit", mc.RELAUNCH_EXIT) and exits[0][1] != 0
+    with pytest.raises(_Exited):
+        mc.relaunch("python", ["menubar"])
+    assert exits == [("exit", mc.RELAUNCH_EXIT)] and mc.RELAUNCH_EXIT != 0  # no spawn
 
 
 def test_relaunch_from_a_terminal_spawns_a_new_process_then_exits(exits, monkeypatch):
     monkeypatch.delenv("XPC_SERVICE_NAME", raising=False)
-    mc.relaunch("python", ["menubar", "--classic"])
+    with pytest.raises(_Exited):
+        mc.relaunch("python", ["menubar", "--classic"])
     (kind, argv, kw), done = exits
     assert (kind, argv) == ("spawn", ["python", "-m", "ccswap", "menubar", "--classic"])
     assert kw["start_new_session"] and kw["env"][mc.RELAUNCH_ENV] == "1"
