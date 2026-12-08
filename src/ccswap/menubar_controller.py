@@ -81,6 +81,8 @@ UPDATE_CHECK_S = 6 * 3600  # update_check caches PyPI for a day; this only rerea
 STYLE_LATER = ("A refresh or switch is still running, so the menu bar didn't restart. "
                "The new style applies the next time it starts.")
 STYLE_CHOICES = ("popover", "classic")
+RELAUNCH_ENV = "CCSWAP_MENUBAR_RELAUNCH"  # tells the new process to wait for the old one's lock
+RELAUNCH_EXIT = 75  # non-zero, so launchd's KeepAlive {SuccessfulExit: false} starts the job again
 REFRESH_MIN_S, REFRESH_MAX_S = 15, 3600  # same bounds as settings menubar.refreshInterval
 # Settings flag that turns a provider's hosted engine on (names kept for back-compat).
 AUTO_FIELDS = {"claude": "auto_switch_enabled", "codex": "codex_auto_switch_enabled"}
@@ -127,6 +129,29 @@ def _spawn(fn, *args) -> threading.Thread:
     thread = threading.Thread(target=fn, args=args, daemon=True)
     thread.start()
     return thread
+
+
+def relaunch(python: str, args: list[str]) -> None:
+    """Replace this menu bar with a new process; never returns.
+
+    Not ``os.execv``: once AppKit is up, MenuBarAgent (macOS 26+) keeps the
+    old image's record for the pid and cancels every connection from the
+    re-exec'd one, so the new menu bar runs with no status item.
+    """
+    from ccswap.launch_agent import LABEL
+
+    logging.shutdown()
+    sys.stdout.flush()
+    sys.stderr.flush()
+    if os.environ.get("XPC_SERVICE_NAME") == LABEL:
+        os._exit(RELAUNCH_EXIT)  # launchd starts the job again, still tracking it
+    subprocess.Popen(
+        [python, "-m", "ccswap", *args],
+        env={**os.environ, RELAUNCH_ENV: "1"},
+        stdin=subprocess.DEVNULL,
+        start_new_session=True,
+    )
+    os._exit(0)
 
 
 @dataclass
@@ -265,9 +290,9 @@ class MenuBarController:
                 self._start_engine(pid)
 
     def stop(self, wait: float = 0) -> bool:
-        """Stop every engine (quit, or before a style re-exec).
+        """Stop every engine (quit, or before a relaunch).
 
-        ``wait`` seconds bounds how long to join the engine threads; a re-exec
+        ``wait`` seconds bounds how long to join the engine threads; a relaunch
         passes one so a switch in progress finishes before the process is replaced.
         """
         threads = [t for t in self._engine_threads.values() if t is not None]
@@ -283,7 +308,7 @@ class MenuBarController:
             self._workers = [t for t in self._workers if t.is_alive()] + [thread]
 
     def quiesce(self, wait: float = 60) -> bool:
-        """Before a re-exec: True once no thread can still be writing
+        """Before a relaunch: True once no thread can still be writing
         credentials. Refresh and integration workers go first, for up to
         ``wait`` seconds (one may be between spending a refresh token and
         saving its replacement). If one is still running, False, with the
@@ -300,8 +325,8 @@ class MenuBarController:
         self.stop()
         for thread in threads:
             thread.join()
-        # The execv that follows keeps the pid, so the restart marker still
-        # names it; ignored, SIGUSR1 can't kill the new image before its handler.
+        # The restart marker still names this pid until relaunch() exits;
+        # ignored, a late SIGUSR1 can't kill it with the engines stopped.
         if hasattr(signal, "SIGUSR1"):  # not on Windows
             signal.signal(signal.SIGUSR1, signal.SIG_IGN)
         return True
@@ -700,10 +725,10 @@ class MenuBarController:
             # The install's interpreter, not the wrapper app's copy: the new
             # start rebuilds the app from the upgraded install and re-execs.
             python = install_python()
-            args = ["-m", "ccswap", "menubar"]
+            args = ["menubar"]
             if "--classic" in sys.argv:
                 args.append("--classic")
-            os.execv(python, [python, *args])
+            relaunch(python, args)
         self.alert(APP, f"Updated to {version}. Quit and reopen the menu bar to use it.")
 
     # ---- actions (main thread, or the popover's action thread) ----------------

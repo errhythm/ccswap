@@ -11,11 +11,10 @@ from __future__ import annotations
 import functools
 import json
 import math
-import os
 import sys
 from pathlib import Path
 
-from ccswap.menubar_controller import STYLE_LATER
+from ccswap.menubar_controller import STYLE_LATER, relaunch
 from ccswap.quota_display import QuotaDirection
 
 # Messages the page may post; anything else is dropped.
@@ -529,7 +528,7 @@ def _make_shell_class():
                 return
             if action == "setStyle" and reply["ok"]:
                 if self.controller.quiesce():  # nothing mid-way through a credential write
-                    os.execv(sys.executable, [sys.executable, "-m", "ccswap", "menubar"])
+                    relaunch(sys.executable, ["menubar"])
                 reply = {**reply, "ok": False, "error": STYLE_LATER}
             if self.web is not None:
                 self.web.evaluateJavaScript_completionHandler_(

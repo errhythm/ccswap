@@ -65,7 +65,7 @@ def execs(env, monkeypatch):  # noqa: F811
     order = []
     env.ctl._spawn = mc._spawn  # real threads, as in the app
     monkeypatch.setattr(update_check, "install_python", lambda: "python")
-    monkeypatch.setattr(mc.os, "execv", lambda *a: order.append("exec"))
+    monkeypatch.setattr(mc, "relaunch", lambda *a: order.append("exec"))
     monkeypatch.setattr(mc.signal, "signal", lambda *a: order.append(a))
     return order
 
@@ -93,8 +93,8 @@ def test_a_restart_request_waits_for_the_classic_menus_install(env, execs, monke
 
 
 @pytest.mark.skipif(sys.platform == "win32", reason="no SIGUSR1 on Windows")
-def test_quiesce_ignores_restart_requests_before_the_execv(env, execs):  # noqa: F811
-    # execv keeps the pid the restart marker names; a handler would not survive it.
+def test_quiesce_ignores_restart_requests_before_the_relaunch(env, execs):  # noqa: F811
+    # The marker still names this pid until relaunch() exits, engines already stopped.
     assert env.ctl.quiesce()
     assert execs == [(signal.SIGUSR1, signal.SIG_IGN)]
 
@@ -161,9 +161,9 @@ def test_update_relaunch_preserves_explicit_classic_mode(env, monkeypatch):  # n
     monkeypatch.setattr(sys, "argv", ["ccswap", "menubar", "--classic"])
     monkeypatch.setattr(update_check, "install_python", lambda: "/tool/bin/python")
     monkeypatch.setattr(env.ctl, "quiesce", lambda: True)
-    monkeypatch.setattr(mc.os, "execv", lambda *args: execs.append(args))
+    monkeypatch.setattr(mc, "relaunch", lambda *args: execs.append(args))
     env.ctl._restart_after_update("1.4.0")
-    assert execs == [("/tool/bin/python", ["/tool/bin/python", "-m", "ccswap", "menubar", "--classic"])]
+    assert execs == [("/tool/bin/python", ["menubar", "--classic"])]
 
 
 @pytest.mark.parametrize("answer, upgraded", [("y", True), ("", False)])
@@ -217,3 +217,37 @@ def test_reexec_into_the_bundle_passes_the_install_on(tmp_path, monkeypatch):
     monkeypatch.setattr(app_bundle.os, "execv", lambda *a: execs.append(a))
     app_bundle.maybe_reexec(tmp_path, ["menubar"])
     assert execs and update_check.os.environ[update_check.INSTALL_PREFIX_ENV] == sys.prefix
+
+
+class _Exited(BaseException):
+    pass
+
+
+@pytest.fixture
+def exits(monkeypatch):
+    calls = []
+    monkeypatch.setattr(mc.logging, "shutdown", lambda: None)
+    def _exit(code):  # raise like the real one: nothing after it may run
+        calls.append(("exit", code))
+        raise _Exited
+
+    monkeypatch.setattr(mc.os, "_exit", _exit)
+    monkeypatch.setattr(mc.subprocess, "Popen", lambda argv, **kw: calls.append(("spawn", argv, kw)))
+    return calls
+
+
+def test_relaunch_under_launchd_exits_for_keepalive_without_spawning(exits, monkeypatch):
+    monkeypatch.setenv("XPC_SERVICE_NAME", "com.ccswap.menubar")
+    with pytest.raises(_Exited):
+        mc.relaunch("python", ["menubar"])
+    assert exits == [("exit", mc.RELAUNCH_EXIT)] and mc.RELAUNCH_EXIT != 0  # no spawn
+
+
+def test_relaunch_from_a_terminal_spawns_a_new_process_then_exits(exits, monkeypatch):
+    monkeypatch.delenv("XPC_SERVICE_NAME", raising=False)
+    with pytest.raises(_Exited):
+        mc.relaunch("python", ["menubar", "--classic"])
+    (kind, argv, kw), done = exits
+    assert (kind, argv) == ("spawn", ["python", "-m", "ccswap", "menubar", "--classic"])
+    assert kw["start_new_session"] and kw["env"][mc.RELAUNCH_ENV] == "1"
+    assert done == ("exit", 0)

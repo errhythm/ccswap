@@ -10,7 +10,6 @@ rumps is imported inside functions so this module imports without it.
 
 from __future__ import annotations
 
-import os
 import sys
 
 from dataclasses import dataclass
@@ -277,10 +276,10 @@ def _activate(controller, row) -> bool:
     elif getattr(controller, row.action)(*row.args) and row.args[:1] == ("style",):
         # The style is saved; start again in it, as the popover's setStyle
         # does, once nothing is mid-way through a credential write.
-        if controller.quiesce():
-            os.execv(sys.executable, [sys.executable, "-m", "ccswap", "menubar"])
-        from ccswap.menubar_controller import APP, STYLE_LATER
+        from ccswap.menubar_controller import APP, STYLE_LATER, relaunch
 
+        if controller.quiesce():
+            relaunch(sys.executable, ["menubar"])
         controller.alert(APP, STYLE_LATER)
     return True
 
