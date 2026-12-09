@@ -1394,16 +1394,26 @@ class AgyAccountSwitcher:
                 dst_app = stage / app_data_dir
                 _private_dir(dst_app)
                 src_app.mkdir(parents=True, exist_ok=True)
+                # Create shared dirs and link shared files even before they exist,
+                # so anything agy creates later lands in the shared profile.
                 for shared_dir in ("conversations", "brain", "builtin", "annotations", "worktrees", "implicit", "mcp", "persistent_terminals"):
                     src_item = src_app / shared_dir
-                    if shared_dir in ("conversations", "brain"):
-                        src_item.mkdir(parents=True, exist_ok=True)
-                    if src_item.exists():
-                        _ensure_symlink(dst_app / shared_dir, src_item)
+                    src_item.mkdir(parents=True, exist_ok=True)
+                    _ensure_symlink(dst_app / shared_dir, src_item)
                 for shared_file in ("settings.json", "installation_id", "conversation_summaries.db", "conversation_summaries.db-shm", "conversation_summaries.db-wal"):
                     src_item = src_app / shared_file
-                    if src_item.exists():
-                        _ensure_symlink(dst_app / shared_file, src_item)
+                    dst_item = dst_app / shared_file
+                    # A stage from before this fix may hold a private copy; adopt it
+                    # as the shared one. SQLite files stay put: moving a db apart
+                    # from its live WAL could lose writes.
+                    if (
+                        shared_file in ("settings.json", "installation_id")
+                        and not src_item.exists()
+                        and dst_item.is_file()
+                        and not dst_item.is_symlink()
+                    ):
+                        os.replace(dst_item, src_item)
+                    _ensure_symlink(dst_item, src_item)
                 src_config = src_root / "config"
                 src_config.mkdir(parents=True, exist_ok=True)
                 _ensure_config_symlink(stage / "config", src_config)

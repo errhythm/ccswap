@@ -398,7 +398,8 @@ def slot_custody(switcher: CodexAccountSwitcher, number: str, *,
     if sys.platform != "win32":
         return Custody("uncertain", "unsupported_platform", invalid_records=invalid, intent=intent)
     pids, issues = set(), invalid
-    deadline = time.monotonic() + 10
+    budget = 10.0
+    deadline = time.monotonic() + budget
     for record in records:
         job = windows_job.query_job(record["runId"])
         if job == "alive":
@@ -413,7 +414,8 @@ def slot_custody(switcher: CodexAccountSwitcher, number: str, *,
             state = windows_job.process_state(identity["pid"], identity["start"])
             if job == "gone" and state != "gone":
                 state = windows_job.wait_identity_gone(
-                    identity["pid"], identity["start"], max(0, deadline - time.monotonic()))
+                    identity["pid"], identity["start"],
+                    min(budget, max(0.0, deadline - time.monotonic())))
                 issues += state != "gone"
             elif state == "alive":
                 if identity != record["supervisor"] or record["phase"] != "finished":

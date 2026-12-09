@@ -2047,6 +2047,32 @@ def test_agy_stage_session_dir_isolates_token_and_symlinks_t3_state(provider, tm
     assert (staged_cfg / "GEMINI.md").read_text() == "# global instructions\n"
 
 
+def test_agy_stage_session_dir_shares_files_created_after_staging(provider, tmp_path):
+    """A fresh profile has no settings yet; whatever agy writes later must land
+    in the shared profile, and a private copy from an older stage is adopted."""
+    two_accounts(provider)
+    profile = tmp_path / "t3-profile"
+    args = ["acp", "--gemini-dir", str(profile), "--app-data-dir", "antigravity-acp"]
+    src_app = profile / "antigravity-acp"
+
+    stage, _, _ = provider.stage_session_dir("2", args)
+    dst_app = stage / "antigravity-acp"
+    (dst_app / "settings.json").write_text('{"theme": "dark"}')
+    assert (src_app / "settings.json").read_text() == '{"theme": "dark"}'
+    (dst_app / "mcp" / "server.json").write_text("{}")
+    assert (src_app / "mcp" / "server.json").is_file()
+
+    other, _, _ = provider.stage_session_dir("1", args)
+    assert (other / "antigravity-acp" / "settings.json").read_text() == '{"theme": "dark"}'
+
+    # Older stage holding a private installation_id: adopted into the profile.
+    (dst_app / "installation_id").unlink()
+    (dst_app / "installation_id").write_text("abc")
+    provider.stage_session_dir("2", args)
+    assert (dst_app / "installation_id").is_symlink()
+    assert (src_app / "installation_id").read_text() == "abc"
+
+
 @pytest.mark.parametrize("form", ["split", "equals"])
 @pytest.mark.parametrize("bad", ["ABS", "../escape", "nested/../../escape", ".", ""])
 def test_agy_stage_session_dir_rejects_app_data_dir_outside_stage(provider, tmp_path, form, bad):
