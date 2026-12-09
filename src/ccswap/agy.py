@@ -1122,7 +1122,7 @@ class AgyAccountSwitcher:
         ``gates`` maps a lowercased window label (``"5h"``, ``"weekly"``) to its
         own threshold, the same per-window gates AgyAutoSwitchEngine applies;
         a window without an entry uses ``threshold``. The ``hard_ceiling`` tier
-        ignores them.
+        keeps only the gates stricter than ``threshold``, as ``ccswap run`` does.
 
         Ranks by cached usage. A short file-locked launch lease (15s) spreads
         simultaneous ``ccswap agy run`` calls across accounts without blocking on
@@ -1224,7 +1224,8 @@ class AgyAccountSwitcher:
                 first_gates = {k: min(v, hard_ceiling) for k, v in (gates or {}).items()}
             ranked = _rank(first_limit, reserve_5h, reserve_7d, window_gates=first_gates)
             if not ranked and hard_ceiling is not None and hard_ceiling > threshold:
-                ranked = _rank(hard_ceiling, 0.0, 0.0, require_known=True)
+                strict = {k: min(v, hard_ceiling) for k, v in (gates or {}).items() if v < threshold}
+                ranked = _rank(hard_ceiling, 0.0, 0.0, require_known=True, window_gates=strict)
             if not ranked:
                 return None
             _, _, count, _, _, num, email, used = min(ranked, key=lambda r: r[:5])

@@ -1133,7 +1133,10 @@ def _agy_run_command(argv: list[str]) -> None:
     parser.add_argument(
         "--fail-closed",
         action="store_true",
-        help="Exit with status 3 instead of launching plain agy when no account has room.",
+        help=(
+            "Implies --auto-pick; exit with status 3 instead of launching plain agy "
+            "when no account has room."
+        ),
     )
     parser.add_argument(
         "--quiet",
@@ -1167,7 +1170,8 @@ def _agy_run_launch(args: argparse.Namespace, tail: list[str]) -> None:
         run_cfg = load_run_settings(backup_root)
         settings = load_settings(backup_root)
         fail_closed = args.fail_closed or run_cfg.fail_closed
-        want_auto_pick = args.auto_pick or run_cfg.auto_pick
+        # Like `ccswap run`: fail-closed must pick or exit 3, never fall back to plain agy.
+        want_auto_pick = args.auto_pick or run_cfg.auto_pick or fail_closed
 
         num: str | None = None
         if args.account is not None:

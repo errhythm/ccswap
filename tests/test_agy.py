@@ -1971,6 +1971,28 @@ def test_agy_auto_pick_first_pick_stays_under_hard_ceiling(provider):
     ) is None
 
 
+def test_agy_auto_pick_ceiling_tier_keeps_stricter_window_gates(provider):
+    two_accounts(provider)
+    for n in ("1", "2"):
+        provider._write(
+            provider.backup_dir / f"usage-{n}.json",
+            {"lastGood": _parsed_usage(0.05), "fetchedAt": time.time(),
+             "attemptedAt": time.time(), "error": None, "recovery": None},
+        )
+    # Both at 95%: over the 90% threshold, under the 98% ceiling.
+    assert provider.auto_pick_account(
+        threshold=90.0, reserve_5h=0.0, reserve_7d=0.0, hard_ceiling=98.0
+    ) is not None
+    # A weekly gate of 70 (stricter than the threshold) still holds in the ceiling tier.
+    assert provider.auto_pick_account(
+        threshold=90.0, reserve_5h=0.0, reserve_7d=0.0, hard_ceiling=98.0, gates={"weekly": 70.0}
+    ) is None
+    # A looser gate is lifted to the ceiling like the default.
+    assert provider.auto_pick_account(
+        threshold=90.0, reserve_5h=0.0, reserve_7d=0.0, hard_ceiling=98.0, gates={"weekly": 95.0}
+    ) is not None
+
+
 def test_agy_auto_pick_does_not_rank_an_old_reading(provider):
     two_accounts(provider)
     old = time.time() - 3600
@@ -2583,6 +2605,12 @@ def test_agy_cli_run_fail_closed_exits_3_and_passes_version_through(provider, mo
     captured = capsys.readouterr()
     assert captured.out == ""
     assert "--fail-closed" in captured.err
+    assert exec_calls == []
+
+    # --fail-closed implies auto-pick: without --auto-pick it still refuses plain agy.
+    with pytest.raises(SystemExit) as exc:
+        cli._agy_run_command(["run", "--fail-closed", "--quiet", "--", "acp"])
+    assert exc.value.code == 3
     assert exec_calls == []
 
     cli._agy_run_command(["run", "--auto-pick", "--fail-closed", "--quiet", "--", "--version"])
