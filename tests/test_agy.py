@@ -491,6 +491,31 @@ def test_unknown_window_is_kept_and_cached(provider):
     provider.accounts_snapshot(fetch=set())  # cache validation accepts it
 
 
+def test_unused_window_without_reset_time_is_kept(provider, monkeypatch, capsys):
+    # agy 1.5.27 omits reset_time for a window still at 100% remaining.
+    document = quota()
+    bucket = document["command"]["data"]["groups"][1]["buckets"][1]
+    bucket.update(remaining_fraction=1)
+    del bucket["reset_time"]
+    monkeypatch.setattr(agy.spawn, "run", lambda argv, **kw: SimpleNamespace(
+        returncode=0, stdout=json.dumps(document), stderr=""))
+    native(auth())
+    provider.add_account()
+    capsys.readouterr()
+    provider.usage_status()  # reads back and validates the cached reading
+    out = capsys.readouterr().out
+    assert "Claude and GPT models · 5h: 0%" in out
+    assert "resets None" not in out and "quota" not in out
+
+
+@pytest.mark.parametrize("bad", ["", 5, "not-a-date", "2030-01-01T00:00:00"])
+def test_malformed_reset_time_is_rejected(bad):
+    document = quota()
+    document["command"]["data"]["groups"][0]["buckets"][0]["reset_time"] = bad
+    with pytest.raises(agy.AgyError, match="quota"):
+        agy.parse_usage(document)
+
+
 @pytest.mark.parametrize("bad", ["", None, 5])
 def test_malformed_window_is_rejected(bad):
     document = quota()
