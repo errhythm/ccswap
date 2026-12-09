@@ -965,13 +965,6 @@ def gate_thresholds(settings: AutoSwitchSettings) -> GateThresholds:
     return GateThresholds(default, overrides)
 
 
-def capped_gate_thresholds(gates: GateThresholds, ceiling: float) -> GateThresholds:
-    """Lower every gate in *gates* to at most *ceiling* (the guard blockThreshold)."""
-    default = min(gates.default, ceiling)
-    overrides = {key: min(pct, ceiling) for key, pct in gates.overrides.items()}
-    return GateThresholds(default, {key: pct for key, pct in overrides.items() if pct != default})
-
-
 def _clamped(settings: AutoSwitchSettings) -> AutoSwitchSettings:
     """Clamp values into the SETTING_SPECS ranges; bad types → the default."""
 

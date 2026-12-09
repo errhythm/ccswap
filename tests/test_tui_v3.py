@@ -1175,7 +1175,7 @@ async def test_esc_on_a_view_edit_restores_the_session_tab(tmp_path):  # 7
 async def test_a_failed_sidebar_update_still_runs_the_queued_one(tmp_path, monkeypatch):  # 8
     from ccswap.tui.sidebar import Sidebar
 
-    app = make_app(FakeSwitcher([make_account(1, active=True)], tmp_path))
+    app = make_app(FakeSwitcher([make_account(1, active=True)], tmp_path), manual_poll=True)
     async with app.run_test(size=(132, 40)) as pilot:
         await settle(pilot)
         sidebar = app.screen.query_one(Sidebar)

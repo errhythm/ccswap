@@ -205,7 +205,7 @@ Examples:
     parser.add_argument(
         "--quiet",
         action="store_true",
-        help="Suppress informational notices on stderr before exec'ing claude",
+        help="Hide informational notices on stderr; warnings and errors still print",
     )
     parser.add_argument(
         "--debug",
@@ -244,7 +244,7 @@ def _run_launch(args: argparse.Namespace, tail: list[str]) -> None:
         manager = SessionManager(switcher)
         run_cfg = load_run_settings(switcher.backup_dir)
         fail_closed = args.fail_closed or run_cfg.fail_closed
-        want_auto_pick = args.auto_pick or run_cfg.auto_pick
+        want_auto_pick = args.auto_pick or run_cfg.auto_pick or fail_closed
 
         # Pure metadata invocations (`--version`, `--help`) never consume quota
         # and must keep working even when all accounts are exhausted.
@@ -299,17 +299,17 @@ def _run_launch(args: argparse.Namespace, tail: list[str]) -> None:
                 )
             except Exception as exc:  # a launch must not fail on the picker
                 logging.getLogger(__name__).debug("auto-pick failed", exc_info=True)
-                if args.require_session:
-                    raise ClaudeSwitchError(
-                        f"--require-session: could not pick an account ({exc}); "
-                        "refusing to run plain claude on the default login."
-                    ) from exc
                 if fail_closed:
                     error(
                         f"ccswap run: could not pick an account ({exc}); "
                         "refusing to fall back to the default login (--fail-closed)."
                     )
                     sys.exit(3)
+                if args.require_session:
+                    raise ClaudeSwitchError(
+                        f"--require-session: could not pick an account ({exc}); "
+                        "refusing to run plain claude on the default login."
+                    ) from exc
                 if not args.quiet:
                     print(dimmed(f"ccswap run: could not pick an account ({exc}) — launching the default account."))
                 manager.exec_default(tail)
@@ -335,18 +335,18 @@ def _run_launch(args: argparse.Namespace, tail: list[str]) -> None:
                     quiet=args.quiet,
                 )
                 return  # only reachable in tests
-            if args.require_session:
-                raise ClaudeSwitchError(
-                    "--require-session: no other account has room under the "
-                    "autoswitch threshold; refusing to run plain claude on the "
-                    "default login."
-                )
             if fail_closed:
                 error(
                     "ccswap run: no account has room under the autoswitch "
                     "threshold; refusing to launch (--fail-closed)."
                 )
                 sys.exit(3)
+            if args.require_session:
+                raise ClaudeSwitchError(
+                    "--require-session: no other account has room under the "
+                    "autoswitch threshold; refusing to run plain claude on the "
+                    "default login."
+                )
             if not args.quiet:
                 print(
                     dimmed(

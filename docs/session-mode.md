@@ -8,6 +8,9 @@ ccswap run user@example.com      # by email
 ccswap run 2 -- --resume         # everything after '--' is forwarded to claude
 ccswap run 2 --share-history     # share your chat history with this account too
 ccswap run 2 --require-session   # refuse rather than run plain claude if 2 is the default login
+ccswap run --auto-pick           # pick the least busy account, bypassing directory mappings
+ccswap run --fail-closed         # auto-pick or exit 3 instead of falling back to the default login
+ccswap run --fail-closed --quiet # hide informational notices on stderr (warnings and errors still print)
 ```
 
 Sessions use your normal `~/.claude` setup (settings, CLAUDE.md, skills, MCP servers, etc.), but each account keeps its own chat history — pass `--share-history` if you want your accounts to continue the same conversations, or `ccswap config set run.shareHistory on` to make that the default (`--no-share-history` overrides it; Windows warns and keeps per-account history).
@@ -53,10 +56,14 @@ Subfolders inherit the nearest mapped ancestor. In an unmapped directory, `ccswa
 
 ## Spread parallel sessions across accounts
 
-Turn on `ccswap config set run.autoPick on` and a bare `ccswap run` in an unmapped directory starts on the least busy account instead of plain `claude`. Mappings still win. The pick runs on cached usage only, so launch stays fast:
+Turn on `ccswap config set run.autoPick on` and a bare `ccswap run` in an unmapped directory starts on the least busy account instead of plain `claude`. Mappings still win unless you pass `--auto-pick`, which forces auto-pick for that launch and ignores directory mappings. The pick runs on cached usage only, so launch stays fast:
 
-1. Accounts at or over the autoswitch threshold in any gated window are skipped, as are disabled and broken ones.
+1. Each gated window (plus any per-live-session reserve from `run.reservePercent5h` or `run.reservePercent7d`) is checked against its autoswitch threshold, capped at `guard.blockThreshold` (default 98%). Accounts at or over that limit in any gated window are skipped, as are disabled and broken ones.
 2. The account with the fewest live sessions goes first. Session-mode sessions count on their own account, and plain `claude` processes on the default login count on the active account.
 3. Ties go to the account with the most headroom, then to the lowest slot. Accounts with unknown usage rank after known ones.
 
-ccswap prints one line first, for example `ccswap run: picked account 2 (x@y), 0 live sessions, 31% used`. If the pick is the active default login it runs plain `claude` there, as `ccswap run <n>` does. If no account has room, you get plain `claude` on the default login and a note saying so.
+ccswap prints one line first, for example `ccswap run: picked account 2 (x@y), 0 live sessions, 31% used`. If the pick is the active default login it runs plain `claude` there, as `ccswap run <n>` does. Pass `--quiet` to hide informational notices on stderr (such as the picked-account line, the direct-launch notice, and the session-mode launch banner); warnings and errors still print.
+
+Without fail-closed, if no account has room you get plain `claude` on the default login and a note saying so. With `--fail-closed` (or `ccswap config set run.failClosed on`), `ccswap run` implies auto-pick in unmapped directories and exits with status 3 instead of falling back to the default login when no account has room, when a mapped account no longer exists, or when the picker fails. Exit code 3 also takes precedence when `--fail-closed` is combined with `--require-session`.
+
+In fail-closed mode, account selection uses two tiers over accounts with known usage first. The first tier picks accounts below `autoswitch.threshold` (capped at `guard.blockThreshold`), with `run.reservePercent5h` and `run.reservePercent7d` applied per live session. Only when every known account is at or above that line does the second tier run, accepting accounts with known usage below `guard.blockThreshold` (default 98%) with concurrency reserve disabled. This means fail-closed can start sessions above `autoswitch.threshold` rather than stranding remaining free quota. Per-window overrides stricter than `autoswitch.threshold` (such as a lower `autoswitch.threshold7d` or model threshold) still apply in the second tier. Accounts with unknown usage are used only when no known account qualifies in either tier.
