@@ -51,6 +51,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import logging
 import os
 import shutil
 import subprocess
@@ -591,6 +592,111 @@ def scan_live_sessions(session_dir: Path) -> tuple[list[ClaudeSession], int]:
     return scan_sessions(claude_dir=session_dir)
 
 
+_LAUNCH_LEASE_TTL_S = 15.0
+_LAUNCH_LEASE_LOCK_TIMEOUT_S = 15.0
+
+
+def _active_launch_lease_times(backup_dir: Path, now: float) -> dict[str, list[float]]:
+    """Unexpired short-lived launch lease times per slot (read-only helper)."""
+    lease_path = backup_dir / "sessions" / ".launch-leases.json"
+    try:
+        raw = json.loads(lease_path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return {}
+    if not isinstance(raw, list):
+        return {}
+    times: dict[str, list[float]] = {}
+    for entry in raw:
+        if (
+            isinstance(entry, dict)
+            and isinstance(entry.get("slot"), str)
+            and isinstance(entry.get("ts"), (int, float))
+            and now - float(entry["ts"]) < _LAUNCH_LEASE_TTL_S
+        ):
+            times.setdefault(entry["slot"], []).append(float(entry["ts"]))
+    return times
+
+
+def _active_launch_leases(backup_dir: Path, now: float) -> dict[str, int]:
+    """Count unexpired short-lived launch leases per slot (read-only helper)."""
+    return {
+        slot: len(times)
+        for slot, times in _active_launch_lease_times(backup_dir, now).items()
+    }
+
+
+def _unmatched_leases(lease_times: list[float], session_starts: list[float]) -> int:
+    """Leases whose launch has no live session yet.
+
+    A launch's session record starts at or after its lease, so each lease is
+    matched to the earliest unused live session that started no earlier. A
+    matched lease is already counted as that live session; counting it again
+    would charge one launch twice until the lease expires.
+    """
+    starts = sorted(session_starts)
+    used = 0
+    unmatched = 0
+    for ts in sorted(lease_times):
+        while used < len(starts) and starts[used] < ts:
+            used += 1
+        if used < len(starts):
+            used += 1
+        else:
+            unmatched += 1
+    return unmatched
+
+
+def _record_launch_lease(backup_dir: Path, slot: str, now: float) -> None:
+    """Append a short-lived launch lease under lock so parallel spawns spread."""
+    sessions_dir = backup_dir / "sessions"
+    _mkdir_private(sessions_dir)
+    lease_path = sessions_dir / ".launch-leases.json"
+    try:
+        raw = json.loads(lease_path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        raw = []
+    if not isinstance(raw, list):
+        raw = []
+    pruned = [
+        entry
+        for entry in raw
+        if (
+            isinstance(entry, dict)
+            and isinstance(entry.get("slot"), str)
+            and isinstance(entry.get("ts"), (int, float))
+            and now - float(entry["ts"]) < _LAUNCH_LEASE_TTL_S
+        )
+    ]
+    pruned.append({"slot": slot, "ts": now})
+    atomic_write_json(lease_path, pruned)
+
+
+def _unexpired_usage_floor(last_good: dict) -> dict | None:
+    """Return unexpired windows from ``last_good`` as a monotone lower bound.
+
+    Quota consumption within an active window only increases until its
+    ``resets_at`` passes. When a spent account's cached reading ages past
+    ``STALE_OK_S`` between scheduled polls, keeping its unexpired windows
+    prevents ``auto_pick_slot`` from treating an exhausted account as
+    "unknown usage with room". The floor only rejects: a low stale value
+    says nothing about headroom now, so it never ranks an account.
+    """
+    out: dict = {}
+    for key in ("five_hour", "seven_day"):
+        win = last_good.get(key)
+        if isinstance(win, dict) and win.get("resets_at") and not oauth.window_reset_passed(win):
+            out[key] = win
+    scoped = last_good.get("scoped")
+    if isinstance(scoped, list):
+        live_scoped = [
+            s for s in scoped
+            if isinstance(s, dict) and s.get("resets_at") and not oauth.window_reset_passed(s)
+        ]
+        if live_scoped:
+            out["scoped"] = live_scoped
+    return out or None
+
+
 def pick_least_busy(
     candidates: list[str],
     usage: dict,
@@ -598,55 +704,85 @@ def pick_least_busy(
     gates: GateThresholds,
     models: tuple[str, ...] = (),
     account_windows: tuple[str, ...] = ("5h", "7d"),
+    *,
+    reserve_5h: float = 0.0,
+    reserve_7d: float = 0.0,
+    prefer_known: bool = False,
+    floors: dict | None = None,
 ) -> tuple[str, int, float | None] | None:
     """The account a new session should start on, or None when none has room.
 
-    Drops an account any of whose gated windows is at or over its own
-    threshold. Then the fewest live sessions wins, known usage ranks before
-    unknown, and ties go to the most headroom, then to the earlier slot.
+    Drops an account any of whose gated windows (plus per-live-session
+    concurrency reserve) is at or over its own threshold. Then the fewest
+    live sessions wins, known usage ranks before unknown (or strictly before
+    live-session count when ``prefer_known`` is True), and ties go to the
+    most headroom, then to the earlier slot.
+    ``floors`` holds stale but unexpired windows per account: they can drop
+    an account like a live reading, but never rank it, so its usage stays
+    unknown.
     Returns ``(slot, live sessions, pct used or None)``.
     """
+    floors = floors or {}
     ranked = []
     for order, num in enumerate(candidates):
+        count = sessions.get(num, 0)
         windows = oauth.relevant_windows(usage.get(num), models, account_windows)
-        if any(pct >= gates.for_label(label) for label, pct, _ in windows):
+        floor_windows = oauth.relevant_windows(floors.get(num), models, account_windows)
+        over = False
+        for label, pct, _ in windows + floor_windows:
+            reserve = reserve_5h if label == "5h" else reserve_7d
+            if pct + count * reserve >= gates.for_label(label):
+                over = True
+                break
+        if over:
             continue
         used = max((pct for _, pct, _ in windows), default=None)
+        primary, secondary = (used is None, count) if prefer_known else (count, used is None)
         ranked.append((
-            sessions.get(num, 0),
-            used is None,
+            primary,
+            secondary,
             used if used is not None else 0.0,
             order,
             num,
+            count,
             used,
         ))
     if not ranked:
         return None
-    count, _, _, _, num, used = min(ranked, key=lambda r: r[:4])
+    _, _, _, _, num, count, used = min(ranked, key=lambda r: r[:4])
     return num, count, used
 
 
 def auto_pick_slot(
-    switcher: ClaudeAccountSwitcher, require_session: bool = False
+    switcher: ClaudeAccountSwitcher,
+    require_session: bool = False,
+    *,
+    record_lease: bool = False,
+    apply_reserve: bool = True,
+    fail_closed: bool = False,
 ) -> tuple[str, str, int, float | None] | None:
     """``pick_least_busy`` over stored accounts, from cached usage only.
 
     Session-mode claudes count per account. Plain claudes on the default login
-    (``~/.claude/sessions``) count against the active account too. The default
-    login is read the way ``SessionManager.run`` reads it, ignoring
-    ``CLAUDE_CONFIG_DIR``. ``require_session`` leaves the active account out so
-    the pick is always a session profile.
+    (``~/.claude/sessions``) count against the active account too. When
+    ``record_lease`` is True, selection and a short-lived launch lease are
+    serialized under a file lock so simultaneous parallel spawns spread across
+    accounts before Claude writes its session PID file.
     """
     settings = load_settings(switcher.backup_dir)
+    run_cfg = load_run_settings(switcher.backup_dir)
     seq = switcher._get_sequence_data_migrated() or {}
     current = SessionManager._default_login_identity()
     active = switcher._find_account_slot(seq, *current) if current else None
-    usage = {
-        n: e.decision_value()
-        for n, e in switcher.usage_entries_by_account(fetch=set()).items()
-    }
-    # A sentinel is a known problem with the login. "token expired" is the
-    # exception: Claude Code refreshes that itself on launch.
+    usage = {}
+    floors = {}
+    for n, e in switcher.usage_entries_by_account(fetch=set()).items():
+        dv = e.decision_value()
+        if dv is None and isinstance(getattr(e, "last_good", None), dict):
+            floor = _unexpired_usage_floor(e.last_good)
+            if floor:
+                floors[n] = floor
+        usage[n] = dv
     candidates = [
         n
         for n in switcher.switchable_account_numbers()
@@ -657,17 +793,88 @@ def auto_pick_slot(
     if not candidates:
         return None
     emails = {n: switcher.account_identity(n)["email"] for n in candidates}
-    sessions = {n: len(switcher.live_session_pids_for(n, emails[n])) for n in candidates}
-    if active in sessions:
-        sessions[active] += len(list_sessions(get_default_claude_config_home()))
-    picked = pick_least_busy(
-        candidates, usage, sessions, gate_thresholds(settings),
-        effective_model_names(settings), parse_window_selection(settings.windows),
-    )
-    if picked is None:
-        return None
-    num, count, used = picked
-    return num, emails[num], count, used
+    lock_path = switcher.backup_dir / "sessions" / ".launch-leases.lock"
+    reserve_5h = run_cfg.reserve_percent_5h if apply_reserve else 0.0
+    reserve_7d = run_cfg.reserve_percent_7d if apply_reserve else 0.0
+    prefer_known = fail_closed or run_cfg.fail_closed
+
+    # Scan live sessions outside the launch-lease lock so process probes never
+    # hold the lock across concurrent launches. One scan per candidate gives
+    # both the live count and start times for lease deduplication.
+    def _scan_sessions() -> tuple[dict[str, list[float]], dict[str, int]]:
+        starts_map = {
+            n: switcher.live_session_starts_for(n, emails[n]) for n in candidates
+        }
+        if active in starts_map:
+            default_sessions = list_sessions(get_default_claude_config_home())
+            starts_map[active].extend(s.started_at / 1000 for s in default_sessions)
+        counts = {n: len(starts) for n, starts in starts_map.items()}
+        return starts_map, counts
+
+    session_starts, base_sessions = _scan_sessions()
+
+    first_gates = gate_thresholds(settings)
+    hard_ceiling = None
+    if prefer_known:
+        from ccswap.settings import capped_gate_thresholds, load_guard_settings
+
+        # guard.blockThreshold is the fail-closed ceiling, so no pick, first
+        # or fallback, may land on an account above it.
+        hard_ceiling = load_guard_settings(switcher.backup_dir).block_threshold
+        first_gates = capped_gate_thresholds(first_gates, hard_ceiling)
+
+    def _select(*, write_lease: bool) -> tuple[str, str, int, float | None] | None:
+        now = time.time()
+        sessions = dict(base_sessions)
+        if record_lease:
+            leases = _active_launch_lease_times(switcher.backup_dir, now)
+            for n in candidates:
+                if leases.get(n):
+                    sessions[n] = sessions.get(n, 0) + _unmatched_leases(
+                        leases[n], session_starts[n]
+                    )
+        picked = pick_least_busy(
+            candidates, usage, sessions, first_gates,
+            effective_model_names(settings), parse_window_selection(settings.windows),
+            reserve_5h=reserve_5h, reserve_7d=reserve_7d, prefer_known=prefer_known,
+            floors=floors,
+        )
+        if picked is None and prefer_known:
+            # Proactive autoswitch threshold (e.g. 90%) is meant to switch away
+            # when a peer has room. When every account is at/above that line,
+            # fail-closed still uses remaining free quota up to guard.blockThreshold
+            # (default 98%) so subscription headroom isn't stranded before reset.
+            if hard_ceiling is not None and hard_ceiling > settings.threshold:
+                fallback = pick_least_busy(
+                    candidates, usage, sessions, GateThresholds(hard_ceiling, {}),
+                    effective_model_names(settings), parse_window_selection(settings.windows),
+                    reserve_5h=0.0, reserve_7d=0.0, prefer_known=True,
+                    floors=floors,
+                )
+                if fallback is not None and fallback[2] is not None:
+                    picked = fallback
+        if picked is None:
+            return None
+        num, count, used = picked
+        if write_lease:
+            _record_launch_lease(switcher.backup_dir, num, now)
+        return num, emails[num], count, used
+
+    if record_lease:
+        _mkdir_private(lock_path.parent)
+        try:
+            with FileLock(lock_path, timeout=_LAUNCH_LEASE_LOCK_TIMEOUT_S):
+                return _select(write_lease=True)
+        except LockError:
+            logging.getLogger(__name__).warning(
+                "Launch lease lock busy at %s; selecting account without recording a lease",
+                lock_path,
+            )
+            # Re-scan after waiting out the lock so sessions started during the
+            # wait are visible even if their leases have already expired.
+            session_starts, base_sessions = _scan_sessions()
+            return _select(write_lease=False)
+    return _select(write_lease=False)
 
 
 def pick_mapped_slot(
@@ -884,6 +1091,7 @@ class SessionManager:
         # sharing was asked for: the flag on the command line counts as
         # asking, ``run.shareHistory`` in the settings file too.
         self._unlinkable_reported = False
+        self._quiet = False
         self._share_history_asked = False
 
     # -- launch ----------------------------------------------------------
@@ -895,6 +1103,8 @@ class SessionManager:
         share: bool = True,
         share_history: bool | None = None,
         require_session: bool = False,
+        *,
+        quiet: bool = False,
     ) -> NoReturn:
         """Launch Claude Code as the given account in the current terminal.
 
@@ -949,7 +1159,7 @@ class SessionManager:
             and current == (email, org_uuid)
             and self._default_login_signed_out()
         )
-        if signed_out:
+        if signed_out and not quiet:
             print(
                 dimmed(
                     f"Account-{account_num} ({email}) is the default login, "
@@ -968,16 +1178,18 @@ class SessionManager:
                     "Switch the default login to another account first, "
                     "or run `claude` directly."
                 )
-            print(
-                dimmed(
-                    f"Account-{account_num} ({email}) is already the active "
-                    "default login — launching claude directly."
-                ),
-                file=sys.stderr,
-            )
+            if not quiet:
+                print(
+                    dimmed(
+                        f"Account-{account_num} ({email}) is already the active "
+                        "default login — launching claude directly."
+                    ),
+                    file=sys.stderr,
+                )
             self._history_on_the_fast_path(
                 session_dir_for(self.switcher.backup_dir, account_num, email),
                 share_history,
+                quiet=quiet,
             )
             env = dict(os.environ)
             # Run on the default login, not on the preset profile.
@@ -999,14 +1211,15 @@ class SessionManager:
             )
 
         session_dir, account_num, email = self.setup_session(
-            identifier, share, requested_history
+            identifier, share, requested_history, quiet=quiet
         )
 
-        print(
-            f"{accent('Launching')} Account-{account_num} ({email}) "
-            f"{muted('[session mode]')}",
-            file=sys.stderr,
-        )
+        if not quiet:
+            print(
+                f"{accent('Launching')} Account-{account_num} ({email}) "
+                f"{muted('[session mode]')}",
+                file=sys.stderr,
+            )
         env = {
             k: v for k, v in os.environ.items() if k not in AUTH_OVERRIDE_ENV_VARS
         }
@@ -1014,7 +1227,7 @@ class SessionManager:
         self._exec(claude_bin, claude_args, env=env)
 
     def _history_on_the_fast_path(
-        self, session_dir: Path, share_history: bool
+        self, session_dir: Path, share_history: bool, *, quiet: bool = False
     ) -> None:
         """Deal with history the profile holds, on the launch that skips it.
 
@@ -1030,6 +1243,7 @@ class SessionManager:
         credential is what the fast path exists to avoid. A profile with no
         history of its own (never used, or already linked) is left alone.
         """
+        self._quiet = quiet
         if not any(
             (session_dir / name).exists() and not is_link(session_dir / name)
             for name in HISTORY_ITEMS
@@ -1037,7 +1251,7 @@ class SessionManager:
             return
         if share_history:
             self._sync_items(session_dir, HISTORY_ITEMS, scope=HISTORY_ITEMS)
-        else:
+        elif not quiet:
             print(
                 dimmed(
                     "   This launch uses the default login's chat history "
@@ -1185,13 +1399,15 @@ class SessionManager:
     # -- bootstrap -------------------------------------------------------
 
     def setup_session(
-        self, identifier: str, share: bool, share_history: bool | None = None
+        self, identifier: str, share: bool, share_history: bool | None = None,
+        *, quiet: bool = False,
     ) -> tuple[Path, str, str]:
         """Ensure a valid session profile exists; returns (dir, num, email).
 
         ``share_history`` is read like ``run``'s: ``None`` means
         ``run.shareHistory`` decides.
         """
+        self._quiet = quiet
         share_history = self._resolve_share_history(share_history)
         account_num, email, org_uuid = self.switcher.resolve_account(identifier)
         # Defense-in-depth: also guard here (run() guards before its fast path).
@@ -1709,12 +1925,13 @@ class SessionManager:
                     # A link cswap never made, leading somewhere else: the
                     # user's own redirect, left alone like a directory of
                     # their own — and what it leads to is never touched.
-                    print(
-                        dimmed(
-                            f"Not sharing {name}: the session profile already "
-                            "has its own link."
+                    if not self._quiet:
+                        print(
+                            dimmed(
+                                f"Not sharing {name}: the session profile already "
+                                "has its own link."
+                            )
                         )
-                    )
                     continue
                 if in_place:
                     # Ours, or made by hand to the same place: adopted. Kept
@@ -1732,12 +1949,13 @@ class SessionManager:
                     continue
             elif dest.exists() and name not in managed:
                 # Pre-existing user data in the profile — never touch it.
-                print(
-                    dimmed(
-                        f"Not sharing {name}: the session profile already has "
-                        "its own copy."
+                if not self._quiet:
+                    print(
+                        dimmed(
+                            f"Not sharing {name}: the session profile already has "
+                            "its own copy."
+                        )
                     )
-                )
                 continue
 
             try:
@@ -1871,6 +2089,8 @@ class SessionManager:
         line = f"share-history: {name} stays per-account on this Windows machine."
         if asked:
             warning(line)
+        elif self._quiet:
+            return
         else:
             print(dimmed(line))
         if name in _DIR_ITEMS:
@@ -2065,12 +2285,13 @@ class SessionManager:
                 "leaving them in place."
             )
             return False
-        print(
-            dimmed(
-                "Session MCP servers now mirror your default profile; the "
-                f"profile's previous definitions were saved to {stash.name}."
+        if not self._quiet:
+            print(
+                dimmed(
+                    "Session MCP servers now mirror your default profile; the "
+                    f"profile's previous definitions were saved to {stash.name}."
+                )
             )
-        )
         return True
 
     @staticmethod
@@ -2270,12 +2491,13 @@ class SessionManager:
                 )
                 return False
             self._discard_staged_link(staged)
-        print(
-            dimmed(
-                f"Merged the profile's existing {dest.name} into "
-                f"{src} — conversation history is now shared."
+        if not self._quiet:
+            print(
+                dimmed(
+                    f"Merged the profile's existing {dest.name} into "
+                    f"{src} — conversation history is now shared."
+                )
             )
-        )
         return True
 
     def _discard_staged_link(self, staged: Path) -> None:
@@ -2386,12 +2608,13 @@ class SessionManager:
         # ccswap keeps per-account history as the default.
         if not RunSettings().share_history:
             return
-        print(
-            dimmed(
-                "Chat history is shared between accounts by default now "
-                "(turn off: ccswap config set run.shareHistory false)."
+        if not self._quiet:
+            print(
+                dimmed(
+                    "Chat history is shared between accounts by default now "
+                    "(turn off: ccswap config set run.shareHistory false)."
+                )
             )
-        )
 
     def _note_merge_progress(
         self, moved: int, quarantined: int, run_dir: Path | None

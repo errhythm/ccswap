@@ -1167,3 +1167,17 @@ class TestSpendSettings:
 
         set_setting(tmp_path, "notify.spendStepUsd", "10")
         assert load_notify_settings(tmp_path).spend_step_usd == 10.0
+
+
+class TestFailClosedRunSettings:
+    def test_run_fail_closed_and_reserve_settings_roundtrip(self, tmp_path: Path):
+        from ccswap.settings import load_run_settings, set_setting
+
+        set_setting(tmp_path, "run.failClosed", "true")
+        set_setting(tmp_path, "run.reservePercent5h", "12.5")
+        set_setting(tmp_path, "run.reservePercent7d", "3.5")
+
+        run_cfg = load_run_settings(tmp_path)
+        assert run_cfg.fail_closed is True
+        assert run_cfg.reserve_percent_5h == 12.5
+        assert run_cfg.reserve_percent_7d == 3.5

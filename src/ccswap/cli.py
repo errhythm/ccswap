@@ -187,6 +187,27 @@ Examples:
         ),
     )
     parser.add_argument(
+        "--auto-pick",
+        action="store_true",
+        help=(
+            "Pick the least-busy account with headroom under the autoswitch "
+            "threshold, ignoring directory mappings (overrides run.autoPick)"
+        ),
+    )
+    parser.add_argument(
+        "--fail-closed",
+        action="store_true",
+        help=(
+            "Exit with status 3 instead of falling back to the default login "
+            "when no account has room (overrides run.failClosed)"
+        ),
+    )
+    parser.add_argument(
+        "--quiet",
+        action="store_true",
+        help="Suppress informational notices on stderr before exec'ing claude",
+    )
+    parser.add_argument(
         "--debug",
         action="store_true",
         help="Enable debug logging",
@@ -221,6 +242,15 @@ def _run_launch(args: argparse.Namespace, tail: list[str]) -> None:
         from ccswap.settings import load_run_settings
 
         manager = SessionManager(switcher)
+        run_cfg = load_run_settings(switcher.backup_dir)
+        fail_closed = args.fail_closed or run_cfg.fail_closed
+        want_auto_pick = args.auto_pick or run_cfg.auto_pick
+
+        # Pure metadata invocations (`--version`, `--help`) never consume quota
+        # and must keep working even when all accounts are exhausted.
+        if tail in (["--version"], ["-v"], ["--help"], ["-h"]):
+            manager.exec_default(tail)
+            return  # only reachable in tests
 
         if args.account is not None:
             _refuse_session_in_file_backend(switcher)
@@ -230,11 +260,13 @@ def _run_launch(args: argparse.Namespace, tail: list[str]) -> None:
                 share=not args.no_share,
                 share_history=args.share_history,
                 require_session=args.require_session,
+                quiet=args.quiet,
             )
             return  # only reachable in tests where exec/exit is mocked
 
-        # No account given: resolve from the current directory's mapping.
-        slot, email = switcher.slot_for_directory(os.getcwd())
+        # No account given: resolve from the current directory's mapping unless
+        # --auto-pick was explicitly requested on the command line.
+        slot, email = (None, None) if args.auto_pick else switcher.slot_for_directory(os.getcwd())
         if slot is not None:
             _refuse_session_in_file_backend(switcher)
             manager.run(
@@ -243,16 +275,28 @@ def _run_launch(args: argparse.Namespace, tail: list[str]) -> None:
                 share=not args.no_share,
                 share_history=args.share_history,
                 require_session=args.require_session,
+                quiet=args.quiet,
             )
             return  # only reachable in tests
         if email is not None:
+            if fail_closed:
+                error(
+                    f"ccswap run: mapped account {email} no longer exists; "
+                    "refusing to fall back to the default login (--fail-closed)."
+                )
+                sys.exit(3)
             warning(
                 f"Mapped account {email} no longer exists — "
                 "launching the default account."
             )
-        elif load_run_settings(switcher.backup_dir).auto_pick:
+        elif want_auto_pick:
             try:
-                picked = auto_pick_slot(switcher, args.require_session)
+                picked = auto_pick_slot(
+                    switcher,
+                    args.require_session,
+                    record_lease=True,
+                    fail_closed=fail_closed,
+                )
             except Exception as exc:  # a launch must not fail on the picker
                 logging.getLogger(__name__).debug("auto-pick failed", exc_info=True)
                 if args.require_session:
@@ -260,19 +304,27 @@ def _run_launch(args: argparse.Namespace, tail: list[str]) -> None:
                         f"--require-session: could not pick an account ({exc}); "
                         "refusing to run plain claude on the default login."
                     ) from exc
-                print(dimmed(f"ccswap run: could not pick an account ({exc}) — launching the default account."))
+                if fail_closed:
+                    error(
+                        f"ccswap run: could not pick an account ({exc}); "
+                        "refusing to fall back to the default login (--fail-closed)."
+                    )
+                    sys.exit(3)
+                if not args.quiet:
+                    print(dimmed(f"ccswap run: could not pick an account ({exc}) — launching the default account."))
                 manager.exec_default(tail)
                 return  # only reachable in tests
             if picked is not None:
                 num, pick_email, count, used = picked
-                mode = load_ui_settings(switcher.backup_dir).effective_quota_display
-                quota = mode.label(used) if used is not None else "usage unknown"
-                print(
-                    dimmed(
-                        f"ccswap run: picked account {num} ({pick_email}), "
-                        f"{count} live session{'' if count == 1 else 's'}, {quota}"
+                if not args.quiet:
+                    mode = load_ui_settings(switcher.backup_dir).effective_quota_display
+                    quota = mode.label(used) if used is not None else "usage unknown"
+                    print(
+                        dimmed(
+                            f"ccswap run: picked account {num} ({pick_email}), "
+                            f"{count} live session{'' if count == 1 else 's'}, {quota}"
+                        )
                     )
-                )
                 _refuse_session_in_file_backend(switcher)
                 manager.run(
                     num,
@@ -280,6 +332,7 @@ def _run_launch(args: argparse.Namespace, tail: list[str]) -> None:
                     share=not args.no_share,
                     share_history=args.share_history,
                     require_session=args.require_session,
+                    quiet=args.quiet,
                 )
                 return  # only reachable in tests
             if args.require_session:
@@ -288,19 +341,27 @@ def _run_launch(args: argparse.Namespace, tail: list[str]) -> None:
                     "autoswitch threshold; refusing to run plain claude on the "
                     "default login."
                 )
-            print(
-                dimmed(
+            if fail_closed:
+                error(
                     "ccswap run: no account has room under the autoswitch "
-                    "threshold — launching the default account."
+                    "threshold; refusing to launch (--fail-closed)."
                 )
-            )
+                sys.exit(3)
+            if not args.quiet:
+                print(
+                    dimmed(
+                        "ccswap run: no account has room under the autoswitch "
+                        "threshold — launching the default account."
+                    )
+                )
         else:
-            print(
-                dimmed(
-                    f"No account mapped for {os.getcwd()} — "
-                    "launching the default account."
+            if not args.quiet:
+                print(
+                    dimmed(
+                        f"No account mapped for {os.getcwd()} — "
+                        "launching the default account."
+                    )
                 )
-            )
         manager.exec_default(tail)
     except ClaudeSwitchError as e:
         error(f"Error: {e}")
@@ -1016,6 +1077,167 @@ def _print_provider_list(switcher, json_output: bool = False, sort: str | None =
         print(json.dumps(switcher.list_payload(sort), indent=2))
 
 
+def _exec_agy(tail: list[str], env_updates: dict[str, str]) -> None:
+    """Replace this process with ``agy`` (or run as a child on Windows)."""
+    from ccswap.agy import resolve_cli
+
+    binary = resolve_cli()
+    env = dict(os.environ)
+    env.update(env_updates)
+    if sys.platform == "win32":
+        from ccswap import spawn
+
+        result = spawn.run([binary, *tail], env=env)
+        sys.exit(result.returncode)
+    os.execvpe(binary, [binary, *tail], env)
+
+
+def _agy_run_command(argv: list[str]) -> None:
+    """Handle ``ccswap agy run [NUM|EMAIL] [flags] [-- <agy args>]``."""
+    if "--" in argv:
+        split = argv.index("--")
+        head, tail = list(argv[:split]), list(argv[split + 1 :])
+    else:
+        head, tail = list(argv), []
+    # Strip the leading 'run' verb token while keeping any options around it.
+    for idx, token in enumerate(head):
+        if token == "run":
+            head.pop(idx)
+            break
+
+    parser = argparse.ArgumentParser(
+        prog=f"{_prog_name()} agy run",
+        description=(
+            "Launch Antigravity CLI ('agy') with an isolated per-account token "
+            "profile while preserving shared conversation state. Without "
+            "--gemini-dir, agy runs with HOME pointed at a per-account stage "
+            "under ~/.claude-swap-backup/agy/sessions whose top-level entries "
+            "link back to the real home (except .gemini), and SSH_TTY is set "
+            "for the session."
+        ),
+    )
+    parser.add_argument(
+        "account",
+        nargs="?",
+        metavar="NUM|EMAIL",
+        help="Saved Antigravity account to run (number or email).",
+    )
+    parser.add_argument(
+        "--auto-pick",
+        action="store_true",
+        help=(
+            "Pick the Antigravity account with the lowest usage under the autoswitch "
+            "threshold, spreading launches made within 15s of each other."
+        ),
+    )
+    parser.add_argument(
+        "--fail-closed",
+        action="store_true",
+        help="Exit with status 3 instead of launching plain agy when no account has room.",
+    )
+    parser.add_argument(
+        "--quiet",
+        action="store_true",
+        help="Suppress informational notices on stderr before exec'ing agy.",
+    )
+    parser.add_argument(
+        "--debug",
+        action="store_true",
+        help="Enable debug logging",
+    )
+    args = parser.parse_args(head)
+
+    with contextlib.redirect_stdout(sys.stderr):
+        _agy_run_launch(args, tail)
+
+
+def _agy_run_launch(args: argparse.Namespace, tail: list[str]) -> None:
+    """Resolve an Antigravity account, stage its isolated directory, and exec agy."""
+    try:
+        from ccswap.agy import AgyAccountSwitcher, AgyError
+        from ccswap.codex_autoswitch import _codex_gates
+        from ccswap.settings import load_guard_settings, load_run_settings, load_settings
+
+        if tail in (["--version"], ["-v"], ["--help"], ["-h"]):
+            _exec_agy(tail, {})
+            return
+
+        provider = AgyAccountSwitcher(debug=args.debug)
+        backup_root = paths.get_backup_root()
+        run_cfg = load_run_settings(backup_root)
+        settings = load_settings(backup_root)
+        fail_closed = args.fail_closed or run_cfg.fail_closed
+        want_auto_pick = args.auto_pick or run_cfg.auto_pick
+
+        num: str | None = None
+        if args.account is not None:
+            data = provider._roster()
+            num = provider._resolve(args.account, data)
+        elif want_auto_pick:
+            hard_ceiling = (
+                load_guard_settings(backup_root).block_threshold if fail_closed else None
+            )
+            picked = provider.auto_pick_account(
+                threshold=settings.threshold,
+                reserve_5h=run_cfg.reserve_percent_5h,
+                reserve_7d=run_cfg.reserve_percent_7d,
+                record_lease=True,
+                hard_ceiling=hard_ceiling,
+                gates=_codex_gates(settings, "agy"),
+            )
+            if picked is not None:
+                num, pick_email, count, used = picked
+                if not args.quiet:
+                    mode = load_ui_settings(backup_root).effective_quota_display
+                    quota = mode.label(used) if used is not None else "usage unknown"
+                    print(
+                        dimmed(
+                            f"ccswap agy run: picked account {num} ({pick_email}), "
+                            f"{count} other launch{'' if count == 1 else 'es'} in the last 15s, {quota}"
+                        )
+                    )
+            else:
+                if fail_closed:
+                    error(
+                        "ccswap agy run: no Antigravity account has room under the "
+                        "autoswitch threshold; refusing to launch (--fail-closed)."
+                    )
+                    sys.exit(3)
+                if not args.quiet:
+                    print(
+                        dimmed(
+                            "ccswap agy run: no Antigravity account has room — "
+                            "launching default agy."
+                        )
+                    )
+                _exec_agy(tail, {})
+                return
+        else:
+            # AGY keeps no activeAccountNumber in its roster: the active
+            # account is the saved one matching the native login.
+            data = provider._roster()
+            active = None
+            if data.get("accounts"):
+                try:
+                    login = provider._native()
+                except AgyError:
+                    login = None
+                active = provider._matching(data, login.credential) if login else None
+            if active is None:
+                _exec_agy(tail, {})
+                return
+            num = active
+
+        _, rewritten_tail, env_updates = provider.stage_session_dir(num, tail)
+        _exec_agy(rewritten_tail, env_updates)
+    except ClaudeSwitchError as exc:
+        error(f"Error: {exc}")
+        sys.exit(1)
+    except KeyboardInterrupt:
+        print(f"\n{dimmed('Operation cancelled')}")
+        sys.exit(130)
+
+
 def _provider_command(spec, argv: list[str]) -> None:
     """Handle ``ccswap <provider> <verb>`` for any registered provider.
 
@@ -1024,6 +1246,9 @@ def _provider_command(spec, argv: list[str]) -> None:
     """
     if spec.cli is not None:
         spec.cli(argv)
+        return
+    if spec.id == "agy" and next((arg for arg in argv if not arg.startswith("-")), None) == "run":
+        _agy_run_command(argv)
         return
     caps = spec.capabilities
     parser = argparse.ArgumentParser(prog=f"{_prog_name()} {spec.id}")

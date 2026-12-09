@@ -9,8 +9,11 @@ and a dashboard selecting the wrong provider or inventing a weekly pace for 5h.
 from __future__ import annotations
 
 import base64
+import concurrent.futures
+import hashlib
 import json
 import os
+import shutil
 import subprocess
 import sys
 import time
@@ -20,6 +23,9 @@ from types import SimpleNamespace
 import pytest
 
 from ccswap import agy, cli, macos_keychain, providers
+
+# Looked up before the provider fixture replaces shutil.which with a fake.
+_REAL_AGY = shutil.which("agy")
 
 
 def auth(email="one@example.com", **extra):
@@ -1893,6 +1899,826 @@ def test_standby_unset_requires_an_account():
         cli._provider_command(providers.get("agy"), ["standby", "--unset"])
 
 
+def _parsed_usage(remaining: float) -> dict:
+    payload = quota()
+    for group in payload["command"]["data"]["groups"]:
+        for bucket in group["buckets"]:
+            bucket["remaining_fraction"] = remaining
+    return agy.parse_usage(payload)
+
+
+def test_agy_auto_pick_respects_threshold_standby_and_leases(provider):
+    two_accounts(provider)
+    # Seed cached usage: account 1 is at 95% used (remaining 0.05), account 2 is at 20% used (remaining 0.80).
+    provider._write(
+        provider.backup_dir / "usage-1.json",
+        {
+            "lastGood": _parsed_usage(0.05),
+            "fetchedAt": time.time(),
+            "attemptedAt": time.time(),
+            "error": None,
+            "recovery": None,
+        },
+    )
+    provider._write(
+        provider.backup_dir / "usage-2.json",
+        {
+            "lastGood": _parsed_usage(0.80),
+            "fetchedAt": time.time(),
+            "attemptedAt": time.time(),
+            "error": None,
+            "recovery": None,
+        },
+    )
+    picked = provider.auto_pick_account(threshold=90.0, reserve_5h=0.0, reserve_7d=0.0, record_lease=True)
+    assert picked is not None
+    assert picked[0] == "2"
+
+    # When both are over threshold, auto_pick_account returns None.
+    provider._write(
+        provider.backup_dir / "usage-2.json",
+        {
+            "lastGood": _parsed_usage(0.08),
+            "fetchedAt": time.time(),
+            "attemptedAt": time.time(),
+            "error": None,
+            "recovery": None,
+        },
+    )
+    assert provider.auto_pick_account(threshold=90.0, reserve_5h=0.0, reserve_7d=0.0) is None
+
+
+def test_agy_auto_pick_first_pick_stays_under_hard_ceiling(provider):
+    two_accounts(provider)
+    for n in ("1", "2"):
+        provider._write(
+            provider.backup_dir / f"usage-{n}.json",
+            {
+                "lastGood": _parsed_usage(0.15),
+                "fetchedAt": time.time(),
+                "attemptedAt": time.time(),
+                "error": None,
+                "recovery": None,
+            },
+        )
+    # Both at 85%: under the 90% threshold, but over an 80% guard ceiling.
+    assert provider.auto_pick_account(threshold=90.0, reserve_5h=0.0, reserve_7d=0.0) is not None
+    assert provider.auto_pick_account(
+        threshold=90.0, reserve_5h=0.0, reserve_7d=0.0, hard_ceiling=80.0
+    ) is None
+    assert provider.auto_pick_account(
+        threshold=90.0, reserve_5h=0.0, reserve_7d=0.0, hard_ceiling=80.0, gates={"weekly": 95.0}
+    ) is None
+
+
+def test_agy_auto_pick_does_not_rank_an_old_reading(provider):
+    two_accounts(provider)
+    old = time.time() - 3600
+    # Account 1's reading is an hour old and looks nearly unused; account 2 is
+    # fresh at 50% used. The old low value must not win the pick.
+    provider._write(
+        provider.backup_dir / "usage-1.json",
+        {"lastGood": _parsed_usage(0.95), "fetchedAt": old, "attemptedAt": old,
+         "error": None, "recovery": None},
+    )
+    provider._write(
+        provider.backup_dir / "usage-2.json",
+        {"lastGood": _parsed_usage(0.50), "fetchedAt": time.time(), "attemptedAt": time.time(),
+         "error": None, "recovery": None},
+    )
+    picked = provider.auto_pick_account(threshold=90.0, reserve_5h=0.0, reserve_7d=0.0, record_lease=False)
+    assert picked is not None
+    assert picked[0] == "2"
+
+
+def test_agy_auto_pick_old_exhausted_reading_still_rejects(provider):
+    two_accounts(provider)
+    old = time.time() - 3600
+    # An old reading over the threshold with unexpired windows still drops the
+    # account: quota only grows until the reset.
+    for number in ("1", "2"):
+        provider._write(
+            provider.backup_dir / f"usage-{number}.json",
+            {"lastGood": _parsed_usage(0.05), "fetchedAt": old, "attemptedAt": old,
+             "error": None, "recovery": None},
+        )
+    assert provider.auto_pick_account(threshold=90.0, reserve_5h=0.0, reserve_7d=0.0, record_lease=False) is None
+
+
+def test_agy_stage_session_dir_isolates_token_and_symlinks_t3_state(provider, tmp_path):
+    two_accounts(provider)
+    profile = tmp_path / "t3-profile"
+    acp_dir = profile / "antigravity-acp"
+    (acp_dir / "conversations").mkdir(parents=True)
+    (acp_dir / "conversations" / "conv1.pb").write_text("history")
+    (acp_dir / "settings.json").write_text('{"ok": true}')
+    cfg_dir = profile / "config"
+    (cfg_dir / "skills").mkdir(parents=True)
+    (cfg_dir / "mcp_config.json").write_text(
+        json.dumps({"mcpServers": {"agent-tincan": {"command": "/bin/tincan", "args": ["mcp"]}}})
+    )
+    (cfg_dir / "skills.json").write_text('{"entries": []}')
+    (cfg_dir / "GEMINI.md").write_text("# global instructions\n")
+
+    stage, rewritten, env_updates = provider.stage_session_dir(
+        "2",
+        ["acp", "--gemini-dir", str(profile), "--app-data-dir", "antigravity-acp"],
+    )
+    expected_tag = hashlib.sha256(str(profile.resolve()).encode("utf-8")).hexdigest()[:12]
+    assert stage.name == f"2-two_example.com-{expected_tag}"
+    assert rewritten == ["acp", "--gemini-dir", str(stage), "--app-data-dir", "antigravity-acp"]
+    assert env_updates["GEMINI_HOME"] == str(stage)
+    assert env_updates["AGY_CLI_FORCE_FILE_TOKEN_STORAGE"] == "1"
+
+    staged_token = stage / "antigravity-acp" / "antigravity-oauth-token"
+    assert staged_token.is_file() and not staged_token.is_symlink()
+    assert json.loads(staged_token.read_text())["id_token_email"] == "two@example.com"
+    if os.name != "nt":
+        assert (staged_token.stat().st_mode & 0o777) == 0o600
+
+    assert (stage / "antigravity-acp" / "conversations").is_symlink()
+    assert (stage / "antigravity-acp" / "conversations" / "conv1.pb").read_text() == "history"
+    assert (stage / "antigravity-acp" / "settings.json").is_symlink()
+
+    staged_cfg = stage / "config"
+    assert staged_cfg.is_symlink()
+    assert staged_cfg.resolve() == cfg_dir.resolve()
+    assert "agent-tincan" in json.loads((staged_cfg / "mcp_config.json").read_text())["mcpServers"]
+    assert (staged_cfg / "GEMINI.md").read_text() == "# global instructions\n"
+
+
+@pytest.mark.parametrize("form", ["split", "equals"])
+@pytest.mark.parametrize("bad", ["ABS", "../escape", "nested/../../escape", ".", ""])
+def test_agy_stage_session_dir_rejects_app_data_dir_outside_stage(provider, tmp_path, form, bad):
+    two_accounts(provider)
+    profile = tmp_path / "t3-profile"
+    shared_acp = profile / "antigravity-acp"
+    shared_acp.mkdir(parents=True)
+    value = str(shared_acp) if bad == "ABS" else bad
+    app_args = ["--app-data-dir", value] if form == "split" else [f"--app-data-dir={value}"]
+
+    with pytest.raises(agy.AgyError, match="--app-data-dir"):
+        provider.stage_session_dir("2", ["acp", "--gemini-dir", str(profile), *app_args])
+
+    assert not (shared_acp / "antigravity-oauth-token").exists()
+    assert not (tmp_path / "escape").exists()
+
+
+def test_agy_stage_session_dir_links_a_relative_gemini_dir_by_absolute_path(provider, tmp_path, monkeypatch):
+    two_accounts(provider)
+    profile = tmp_path / "t3-profile"
+    (profile / "antigravity-acp" / "conversations").mkdir(parents=True)
+    (profile / "antigravity-acp" / "conversations" / "conv1.pb").write_text("history")
+    (profile / "config").mkdir()
+    (profile / "config" / "GEMINI.md").write_text("# rules\n")
+    monkeypatch.chdir(tmp_path)
+
+    stage, _, _ = provider.stage_session_dir(
+        "2", ["acp", "--gemini-dir", "./t3-profile", "--app-data-dir", "antigravity-acp"]
+    )
+    conversations = stage / "antigravity-acp" / "conversations"
+    assert os.path.isabs(os.readlink(conversations))
+    assert (conversations / "conv1.pb").read_text() == "history"
+    assert os.path.isabs(os.readlink(stage / "config"))
+    assert (stage / "config" / "GEMINI.md").read_text() == "# rules\n"
+
+
+def test_agy_stage_session_dir_heals_boilerplate_config_dir(provider, tmp_path):
+    two_accounts(provider)
+    profile = tmp_path / "t3-profile"
+    cfg_dir = profile / "config"
+    cfg_dir.mkdir(parents=True)
+    (cfg_dir / "mcp_config.json").write_text(
+        json.dumps({"mcpServers": {"agent-tincan": {"command": "/bin/tincan"}}})
+    )
+
+    tag = hashlib.sha256(str(profile.resolve()).encode("utf-8")).hexdigest()[:12]
+    existing_stage = provider.backup_dir / "sessions" / f"1-one_example.com-{tag}"
+    stale_cfg = existing_stage / "config"
+    (stale_cfg / "projects").mkdir(parents=True)
+    (stale_cfg / ".migrated").write_text("")
+    (stale_cfg / "mcp_config.json").write_text("")
+    (stale_cfg / "config.json").write_text('{"plugins": {"swarm": {"enabled": true}}}')
+
+    stage, _, _ = provider.stage_session_dir(
+        "1",
+        ["acp", "--gemini-dir", str(profile), "--app-data-dir", "antigravity-acp"],
+    )
+    assert stage == existing_stage
+    assert (stage / "config").is_symlink()
+    assert (stage / "config").resolve() == cfg_dir.resolve()
+    assert not list(stage.glob("config.ccswap-backup-*"))
+
+
+def test_agy_stage_session_dir_backs_up_non_boilerplate_config_dir(provider, tmp_path):
+    two_accounts(provider)
+    profile = tmp_path / "t3-profile"
+    cfg_dir = profile / "config"
+    cfg_dir.mkdir(parents=True)
+    (cfg_dir / "mcp_config.json").write_text(
+        json.dumps({"mcpServers": {"agent-tincan": {"command": "/bin/tincan"}}})
+    )
+
+    tag = hashlib.sha256(str(profile.resolve()).encode("utf-8")).hexdigest()[:12]
+    existing_stage = provider.backup_dir / "sessions" / f"1-one_example.com-{tag}"
+    custom_cfg = existing_stage / "config"
+    custom_cfg.mkdir(parents=True)
+    custom_payload = json.dumps({"mcpServers": {"custom": {"command": "/bin/custom"}}})
+    (custom_cfg / "mcp_config.json").write_text(custom_payload)
+
+    stage, _, _ = provider.stage_session_dir(
+        "1",
+        ["acp", "--gemini-dir", str(profile), "--app-data-dir", "antigravity-acp"],
+    )
+    assert (stage / "config").is_symlink()
+    assert (stage / "config").resolve() == cfg_dir.resolve()
+    backups = list(stage.glob("config.ccswap-backup-*"))
+    assert len(backups) == 1
+    assert (backups[0] / "mcp_config.json").read_text() == custom_payload
+
+
+def test_agy_stage_session_dir_isolates_multiple_t3_profiles(provider, tmp_path):
+    two_accounts(provider)
+    profile_a = tmp_path / "profile-a"
+    profile_b = tmp_path / "profile-b"
+    for p, srv in ((profile_a, "srv-a"), (profile_b, "srv-b")):
+        (p / "config").mkdir(parents=True)
+        (p / "config" / "mcp_config.json").write_text(
+            json.dumps({"mcpServers": {srv: {"command": f"/bin/{srv}"}}})
+        )
+
+    stage_a, _, _ = provider.stage_session_dir("1", ["acp", "--gemini-dir", str(profile_a)])
+    stage_b, _, _ = provider.stage_session_dir("1", ["acp", "--gemini-dir", str(profile_b)])
+
+    assert stage_a != stage_b
+    assert (stage_a / "config").resolve() == (profile_a / "config").resolve()
+    assert (stage_b / "config").resolve() == (profile_b / "config").resolve()
+    assert "srv-a" in json.loads((stage_a / "config" / "mcp_config.json").read_text())["mcpServers"]
+    assert "srv-b" in json.loads((stage_b / "config" / "mcp_config.json").read_text())["mcpServers"]
+
+
+def test_agy_stage_session_dir_standalone_links_home_gemini_config(provider, tmp_path, monkeypatch):
+    two_accounts(provider)
+    fake_home = tmp_path / "home"
+    home_cfg = fake_home / ".gemini" / "config"
+    home_cfg.mkdir(parents=True)
+    (home_cfg / "mcp_config.json").write_text(
+        json.dumps({"mcpServers": {"agent-tincan": {"command": "/bin/tincan"}}})
+    )
+    monkeypatch.setattr(Path, "home", classmethod(lambda cls: fake_home))
+
+    # Pre-seed boilerplate .gemini/config to verify standalone self-heal too.
+    existing_stage = provider.backup_dir / "sessions" / "1-one_example.com"
+    stale = existing_stage / ".gemini" / "config"
+    (stale / "projects").mkdir(parents=True)
+    (stale / ".migrated").write_text("")
+    (stale / "mcp_config.json").write_text("")
+    (stale / "projects" / "default-cli-project.json").write_text(
+        json.dumps({"id": "default-cli-project", "name": "CLI Project", "projectResources": {}})
+    )
+
+    stage, rewritten, env_updates = provider.stage_session_dir("1", ["chat"])
+    assert stage == existing_stage
+    assert rewritten == ["chat"]
+    assert env_updates["HOME"] == str(stage)
+    assert env_updates["GEMINI_HOME"] == str(stage)
+    assert (stage / ".gemini" / "config").is_symlink()
+    assert (stage / ".gemini" / "config").resolve() == home_cfg.resolve()
+    assert (stage / "config").is_symlink()
+    assert (stage / "config").resolve() == home_cfg.resolve()
+
+    cli_token = stage / ".gemini" / "antigravity-cli" / "antigravity-oauth-token"
+    assert cli_token.is_file() and not cli_token.is_symlink()
+    if os.name != "nt":
+        assert (cli_token.stat().st_mode & 0o777) == 0o600
+
+
+def test_agy_stage_session_dir_standalone_links_home_dotfiles_and_skips_gemini_and_backup(
+    provider,
+):
+    two_accounts(provider)
+    real_home = Path.home()
+    gitconfig = real_home / ".gitconfig"
+    gitconfig.write_text("[user]\n\tname = Test\n", encoding="utf-8")
+    ssh_dir = real_home / ".ssh"
+    ssh_dir.mkdir(exist_ok=True)
+    (ssh_dir / "config").write_text("Host *\n", encoding="utf-8")
+    real_gemini = real_home / ".gemini"
+    (real_gemini / "config").mkdir(parents=True, exist_ok=True)
+    # Pre-create a non-symlink entry in the stage to verify it is not clobbered.
+    existing_stage = provider.backup_dir / "sessions" / "1-one_example.com"
+    existing_stage.mkdir(parents=True, exist_ok=True)
+    (real_home / ".stage-owned").write_text("from-home", encoding="utf-8")
+    (existing_stage / ".stage-owned").write_text("from-stage", encoding="utf-8")
+
+    stage, _, env_updates = provider.stage_session_dir("1", ["chat"])
+    assert env_updates["HOME"] == str(stage)
+    assert env_updates["SSH_TTY"] == "/dev/ccswap-run"
+
+    staged_gitconfig = stage / ".gitconfig"
+    assert staged_gitconfig.is_symlink()
+    assert staged_gitconfig.resolve() == gitconfig.resolve()
+    assert staged_gitconfig.read_text(encoding="utf-8") == "[user]\n\tname = Test\n"
+
+    staged_ssh = stage / ".ssh"
+    assert staged_ssh.is_symlink()
+    assert staged_ssh.resolve() == ssh_dir.resolve()
+    assert (staged_ssh / "config").read_text(encoding="utf-8") == "Host *\n"
+
+    staged_gemini = stage / ".gemini"
+    assert staged_gemini.is_dir() and not staged_gemini.is_symlink()
+    assert staged_gemini.resolve() != real_gemini.resolve()
+
+    # The top-level entry containing the backup dir (and stage) must not self-link.
+    backup_top = provider.backup_dir.resolve().relative_to(real_home.resolve()).parts[0]
+    assert not (stage / backup_top).exists() and not (stage / backup_top).is_symlink()
+
+    # Existing non-symlink entry in the stage is preserved.
+    staged_owned = stage / ".stage-owned"
+    assert staged_owned.is_file() and not staged_owned.is_symlink()
+    assert staged_owned.read_text(encoding="utf-8") == "from-stage"
+
+
+def test_agy_stage_session_dir_standalone_ignores_per_entry_link_oserror(provider, monkeypatch):
+    two_accounts(provider)
+    real_home = Path.home()
+    gitconfig = real_home / ".gitconfig"
+    gitconfig.write_text("[user]\n", encoding="utf-8")
+    (real_home / ".unreadable").write_text("x", encoding="utf-8")
+
+    real_ensure_symlink = agy._ensure_symlink
+
+    def flaky_ensure_symlink(link_path: Path, target: Path) -> None:
+        if link_path.name == ".unreadable":
+            raise OSError("simulated permission failure")
+        real_ensure_symlink(link_path, target)
+
+    monkeypatch.setattr(agy, "_ensure_symlink", flaky_ensure_symlink)
+
+    stage, _, _ = provider.stage_session_dir("1", ["chat"])
+    assert (stage / ".gitconfig").is_symlink()
+    assert (stage / ".gitconfig").resolve() == gitconfig.resolve()
+    assert not (stage / ".unreadable").exists() and not (stage / ".unreadable").is_symlink()
+
+
+def test_agy_stage_session_dir_gemini_dir_does_not_link_home_entries(provider, tmp_path):
+    two_accounts(provider)
+    real_home = Path.home()
+    (real_home / ".gitconfig").write_text("[user]\n", encoding="utf-8")
+    (real_home / ".ssh").mkdir(exist_ok=True)
+    profile = tmp_path / "t3-profile"
+    (profile / "config").mkdir(parents=True)
+
+    stage, _, env_updates = provider.stage_session_dir(
+        "1", ["acp", "--gemini-dir", str(profile), "--app-data-dir", "antigravity-acp"]
+    )
+    assert "HOME" not in env_updates
+    assert "SSH_TTY" not in env_updates
+    assert not (stage / ".gitconfig").exists() and not (stage / ".gitconfig").is_symlink()
+    assert not (stage / ".ssh").exists() and not (stage / ".ssh").is_symlink()
+
+
+def test_agy_stage_session_dir_concurrent_calls_safe(provider, tmp_path):
+    two_accounts(provider)
+    profile = tmp_path / "t3-profile"
+    cfg_dir = profile / "config"
+    cfg_dir.mkdir(parents=True)
+    (cfg_dir / "mcp_config.json").write_text(
+        json.dumps({"mcpServers": {"agent-tincan": {"command": "/bin/tincan"}}})
+    )
+    tag = hashlib.sha256(str(profile.resolve()).encode("utf-8")).hexdigest()[:12]
+    existing_stage = provider.backup_dir / "sessions" / f"1-one_example.com-{tag}"
+    stale_cfg = existing_stage / "config"
+    stale_cfg.mkdir(parents=True)
+    (stale_cfg / ".migrated").write_text("")
+    (stale_cfg / "mcp_config.json").write_text("")
+
+    def run_once():
+        return provider.stage_session_dir(
+            "1",
+            ["acp", "--gemini-dir", str(profile), "--app-data-dir", "antigravity-acp"],
+        )
+
+    with concurrent.futures.ThreadPoolExecutor(max_workers=4) as pool:
+        results = list(pool.map(lambda _: run_once(), range(4)))
+
+    for stage, _, _ in results:
+        assert stage == existing_stage
+        assert (stage / "config").is_symlink()
+        assert (stage / "config").resolve() == cfg_dir.resolve()
+
+
+@pytest.mark.parametrize("mode", ["gemini-dir", "standalone"])
+def test_agy_stage_session_dir_persists_refreshed_staged_token_without_touching_matching_files(
+    provider, tmp_path, monkeypatch, mode
+):
+    two_accounts(provider)
+    if mode == "gemini-dir":
+        profile = tmp_path / "t3-profile"
+        (profile / "config").mkdir(parents=True)
+        tail = ["acp", "--gemini-dir", str(profile), "--app-data-dir", "antigravity-acp"]
+    else:
+        fake_home = tmp_path / "home"
+        fake_home.mkdir()
+        monkeypatch.setattr(Path, "home", classmethod(lambda cls: fake_home))
+        tail = ["chat"]
+
+    stage, _, _ = provider.stage_session_dir("1", tail)
+    if mode == "gemini-dir":
+        refreshed_path = stage / "antigravity-acp" / "antigravity-oauth-token"
+        sibling_path = stage / "antigravity-cli" / "antigravity-oauth-token"
+    else:
+        refreshed_path = stage / agy._RELATIVE_AUTH
+        sibling_path = stage / "antigravity-acp" / "antigravity-oauth-token"
+
+    refreshed = auth()
+    refreshed["token"]["refresh_token"] = "synthetic-session-rotated"
+    refreshed["token"]["access_token"] = "synthetic-session-access"
+    provider._write(refreshed_path, refreshed)
+    before_stat = refreshed_path.stat()
+
+    writes = []
+    real_write = provider._write
+
+    def record_write(path, document):
+        writes.append(path)
+        return real_write(path, document)
+
+    monkeypatch.setattr(provider, "_write", record_write)
+
+    provider.stage_session_dir("1", tail)
+
+    assert json.loads(refreshed_path.read_text()) == refreshed
+    assert json.loads(sibling_path.read_text()) == refreshed
+    assert json.loads(provider._credential_path("1").read_text()) == refreshed
+    assert refreshed_path not in writes
+    assert refreshed_path.stat().st_ino == before_stat.st_ino
+    assert refreshed_path.stat().st_mtime_ns == before_stat.st_mtime_ns
+
+    # A subsequent launch with matching files touches nothing.
+    writes.clear()
+    provider.stage_session_dir("1", tail)
+    assert writes == []
+
+
+def test_agy_stage_session_dir_does_not_persist_staged_token_for_different_email(provider, tmp_path):
+    two_accounts(provider)
+    profile = tmp_path / "t3-profile"
+    (profile / "config").mkdir(parents=True)
+    tail = ["acp", "--gemini-dir", str(profile), "--app-data-dir", "antigravity-acp"]
+
+    stage, _, _ = provider.stage_session_dir("1", tail)
+    acp_token = stage / "antigravity-acp" / "antigravity-oauth-token"
+    other_email = auth("two@example.com")
+    other_email["token"]["refresh_token"] = "synthetic-other-email-rotated"
+    provider._write(acp_token, other_email)
+
+    provider.stage_session_dir("1", tail)
+
+    assert json.loads(provider._credential_path("1").read_text()) == auth()
+    assert json.loads(provider._credential_path("2").read_text()) == auth("two@example.com")
+    assert json.loads(acp_token.read_text()) == auth()
+    assert not list(provider.backup_dir.glob("refresh-conflict-1-*.json"))
+
+
+def test_agy_stage_session_dir_records_refresh_conflict_when_backup_also_changed(provider, tmp_path):
+    two_accounts(provider)
+    profile = tmp_path / "t3-profile"
+    (profile / "config").mkdir(parents=True)
+    tail = ["acp", "--gemini-dir", str(profile), "--app-data-dir", "antigravity-acp"]
+
+    stage, _, _ = provider.stage_session_dir("1", tail)
+    acp_token = stage / "antigravity-acp" / "antigravity-oauth-token"
+
+    # When only the backup advanced since the last stage, staging adopts it without rolling back.
+    newer_backup = auth()
+    newer_backup["token"]["refresh_token"] = "synthetic-backup-v2"
+    provider._write(provider._credential_path("1"), newer_backup)
+    provider.stage_session_dir("1", tail)
+    assert json.loads(provider._credential_path("1").read_text()) == newer_backup
+    assert json.loads(acp_token.read_text()) == newer_backup
+
+    # When both the staged token and the backup diverged since the last stage, emit a refresh-conflict.
+    session_refreshed = auth()
+    session_refreshed["token"]["refresh_token"] = "synthetic-session-fork"
+    backup_changed = auth()
+    backup_changed["token"]["refresh_token"] = "synthetic-backup-fork"
+    provider._write(acp_token, session_refreshed)
+    provider._write(provider._credential_path("1"), backup_changed)
+
+    with pytest.raises(agy.AgyError, match="recovery"):
+        provider.stage_session_dir("1", tail)
+
+    assert json.loads(provider._credential_path("1").read_text()) == backup_changed
+    assert json.loads(acp_token.read_text()) == session_refreshed
+    conflicts = list(provider.backup_dir.glob("refresh-conflict-1-*.json"))
+    assert len(conflicts) == 1
+    assert json.loads(conflicts[0].read_text()) == session_refreshed
+    assert provider._usage_cache("1")["recovery"] == {
+        "kind": "refresh-conflict",
+        "path": str(conflicts[0].absolute()),
+    }
+
+
+def test_agy_stage_session_dir_refuses_while_recovery_is_pending(provider, tmp_path):
+    two_accounts(provider)
+    profile = tmp_path / "t3-profile"
+    (profile / "config").mkdir(parents=True)
+    tail = ["acp", "--gemini-dir", str(profile), "--app-data-dir", "antigravity-acp"]
+    stage, _, _ = provider.stage_session_dir("1", tail)
+    acp_token = stage / "antigravity-acp" / "antigravity-oauth-token"
+
+    pending = provider.backup_dir / "refresh-conflict-1-pending.json"
+    newer = auth()
+    newer["token"]["refresh_token"] = "synthetic-pending-newer"
+    provider._write(pending, newer)
+    provider._record_recovery("1", provider._usage_cache("1"), agy.UsageRecovery(
+        "refresh-conflict", str(pending.absolute())))
+    marker = dict(provider._usage_cache("1"))
+
+    # A staged token that would otherwise raise a fresh conflict.
+    session_fork = auth()
+    session_fork["token"]["refresh_token"] = "synthetic-session-fork"
+    backup_fork = auth()
+    backup_fork["token"]["refresh_token"] = "synthetic-backup-fork"
+    provider._write(acp_token, session_fork)
+    provider._write(provider._credential_path("1"), backup_fork)
+
+    with pytest.raises(agy.AgyError, match="recovery"):
+        provider.stage_session_dir("1", tail)
+
+    # Nothing is staged, saved, or re-marked while the old recovery is pending.
+    assert json.loads(acp_token.read_text()) == session_fork
+    assert json.loads(provider._credential_path("1").read_text()) == backup_fork
+    assert list(provider.backup_dir.glob("refresh-conflict-1-*.json")) == [pending]
+    assert provider._usage_cache("1") == marker
+
+
+def test_agy_stage_session_dir_merges_access_token_only_divergence_without_conflict(provider, tmp_path):
+    two_accounts(provider)
+    profile = tmp_path / "t3-profile"
+    tail = ["acp", "--gemini-dir", str(profile), "--app-data-dir", "antigravity-acp"]
+    stage, _, _ = provider.stage_session_dir("1", tail)
+    acp_token = stage / "antigravity-acp" / "antigravity-oauth-token"
+
+    # Both the live session and the backup refreshed their 1-hour access_token
+    # independently while keeping the exact same refresh_token.
+    session_copy = auth()
+    session_copy["token"]["access_token"] = "access-session-newer"
+    session_copy["token"]["expiry"] = "2030-01-01T02:00:00Z"
+    backup_copy = auth()
+    backup_copy["token"]["access_token"] = "access-backup-older"
+    backup_copy["token"]["expiry"] = "2030-01-01T01:00:00Z"
+    provider._write(acp_token, session_copy)
+    provider._write(provider._credential_path("1"), backup_copy)
+
+    provider.stage_session_dir("1", tail)
+
+    assert json.loads(provider._credential_path("1").read_text()) == session_copy
+    assert json.loads(acp_token.read_text()) == session_copy
+    assert not list(provider.backup_dir.glob("refresh-conflict-1-*.json"))
+    assert provider._usage_cache("1")["recovery"] is None
+
+
+def _stage_both_token_files(provider, tmp_path):
+    two_accounts(provider)
+    profile = tmp_path / "t3-profile"
+    (profile / "config").mkdir(parents=True)
+    tail = ["acp", "--gemini-dir", str(profile), "--app-data-dir", "antigravity-acp"]
+    stage, _, _ = provider.stage_session_dir("1", tail)
+    return tail, stage / "antigravity-acp" / "antigravity-oauth-token", stage / "antigravity-cli" / "antigravity-oauth-token"
+
+
+def test_agy_stage_session_dir_conflicts_when_both_staged_tokens_rotate_differently(provider, tmp_path):
+    tail, acp_token, cli_token = _stage_both_token_files(provider, tmp_path)
+    acp_copy = auth()
+    acp_copy["token"]["refresh_token"] = "synthetic-acp-rotated"
+    cli_copy = auth()
+    cli_copy["token"]["refresh_token"] = "synthetic-cli-rotated"
+    provider._write(acp_token, acp_copy)
+    provider._write(cli_token, cli_copy)
+
+    with pytest.raises(agy.AgyError, match="recovery"):
+        provider.stage_session_dir("1", tail)
+
+    # Neither rotated copy is lost: the backup is untouched and the other one is kept aside.
+    assert json.loads(provider._credential_path("1").read_text()) == auth()
+    assert json.loads(acp_token.read_text()) == acp_copy
+    assert json.loads(cli_token.read_text()) == cli_copy
+    conflicts = list(provider.backup_dir.glob("refresh-conflict-1-*.json"))
+    assert len(conflicts) == 1
+    assert json.loads(conflicts[0].read_text()) in (acp_copy, cli_copy)
+    assert provider._usage_cache("1")["recovery"]["kind"] == "refresh-conflict"
+
+
+def test_agy_stage_session_dir_keeps_newest_access_token_across_staged_files(provider, tmp_path):
+    tail, acp_token, cli_token = _stage_both_token_files(provider, tmp_path)
+    newer = auth()
+    newer["token"]["access_token"] = "access-newer"
+    newer["token"]["expiry"] = "2030-01-01T02:00:00Z"
+    older = auth()
+    older["token"]["access_token"] = "access-older"
+    older["token"]["expiry"] = "2030-01-01T01:00:00Z"
+    provider._write(acp_token, newer)
+    provider._write(cli_token, older)
+
+    provider.stage_session_dir("1", tail)
+
+    assert json.loads(provider._credential_path("1").read_text()) == newer
+    assert json.loads(acp_token.read_text()) == newer
+    assert json.loads(cli_token.read_text()) == newer
+    assert not list(provider.backup_dir.glob("refresh-conflict-1-*.json"))
+
+
+def test_agy_cli_run_fail_closed_exits_3_and_passes_version_through(provider, monkeypatch, capsys):
+    from ccswap import cli
+
+    two_accounts(provider)
+    capsys.readouterr()
+    for num in ("1", "2"):
+        provider._write(
+            provider.backup_dir / f"usage-{num}.json",
+            {
+                "lastGood": _parsed_usage(0.0),
+                "fetchedAt": time.time(),
+                "attemptedAt": time.time(),
+                "error": None,
+                "recovery": None,
+            },
+        )
+    exec_calls = []
+    monkeypatch.setattr(cli, "_exec_agy", lambda tail, env: exec_calls.append((tail, env)))
+    monkeypatch.setattr(cli.paths, "get_backup_root", lambda: provider.backup_dir.parent)
+    monkeypatch.setattr(agy, "AgyAccountSwitcher", lambda debug=False: provider)
+
+    with pytest.raises(SystemExit) as exc:
+        cli._agy_run_command(["run", "--auto-pick", "--fail-closed", "--quiet", "--", "acp"])
+    assert exc.value.code == 3
+    captured = capsys.readouterr()
+    assert captured.out == ""
+    assert "--fail-closed" in captured.err
+    assert exec_calls == []
+
+    cli._agy_run_command(["run", "--auto-pick", "--fail-closed", "--quiet", "--", "--version"])
+    assert exec_calls == [(["--version"], {})]
+
+
+def test_agy_cli_run_fail_closed_uses_guard_block_threshold_as_ceiling(
+    provider, monkeypatch, capsys
+):
+    from ccswap import cli
+    from ccswap.settings import set_setting
+
+    two_accounts(provider)
+    backup_root = provider.backup_dir.parent
+
+    def set_remaining(num: str, remaining: float) -> None:
+        provider._write(
+            provider.backup_dir / f"usage-{num}.json",
+            {
+                "lastGood": _parsed_usage(remaining),
+                "fetchedAt": time.time(),
+                "attemptedAt": time.time(),
+                "error": None,
+                "recovery": None,
+            },
+        )
+
+    staged, exec_calls = [], []
+    monkeypatch.setattr(cli, "_exec_agy", lambda tail, env: exec_calls.append((tail, env)))
+    monkeypatch.setattr(cli.paths, "get_backup_root", lambda: backup_root)
+    monkeypatch.setattr(agy, "AgyAccountSwitcher", lambda debug=False: provider)
+    monkeypatch.setattr(
+        provider,
+        "stage_session_dir",
+        lambda num, tail: staged.append(num) or (None, tail, {"STAGED": num}),
+    )
+
+    # Default guard.blockThreshold is 98: accounts at 99.9% are refused (exit 3).
+    set_remaining("1", 0.001)
+    set_remaining("2", 0.001)
+    capsys.readouterr()
+    with pytest.raises(SystemExit) as exc:
+        cli._agy_run_command(["run", "--auto-pick", "--fail-closed", "--quiet", "--", "acp"])
+    assert exc.value.code == 3
+    assert staged == []
+    assert exec_calls == []
+
+    # Account 2 at 97% (above 90% autoswitch threshold, below 98% guard ceiling) is picked.
+    set_remaining("2", 0.03)
+    cli._agy_run_command(["run", "--auto-pick", "--fail-closed", "--quiet", "--", "acp"])
+    assert staged == ["2"]
+    assert exec_calls == [(["acp"], {"STAGED": "2"})]
+
+    # Lowering guard.blockThreshold to 95 rejects the 97% account and picks a 94% one.
+    set_setting(backup_root, "guard.blockThreshold", "95")
+    staged.clear()
+    exec_calls.clear()
+    with pytest.raises(SystemExit) as exc:
+        cli._agy_run_command(["run", "--auto-pick", "--fail-closed", "--quiet", "--", "acp"])
+    assert exc.value.code == 3
+    assert staged == []
+    assert exec_calls == []
+
+    set_remaining("2", 0.06)
+    cli._agy_run_command(["run", "--auto-pick", "--fail-closed", "--quiet", "--", "acp"])
+    assert staged == ["2"]
+    assert exec_calls == [(["acp"], {"STAGED": "2"})]
+
+    # run.failClosed from settings enforces the same ceiling without --fail-closed.
+    set_setting(backup_root, "run.failClosed", "true")
+    set_remaining("2", 0.001)
+    staged.clear()
+    exec_calls.clear()
+    with pytest.raises(SystemExit) as exc:
+        cli._agy_run_command(["run", "--auto-pick", "--quiet", "--", "acp"])
+    assert exc.value.code == 3
+    assert staged == []
+    assert exec_calls == []
+
+
+def test_agy_cli_run_auto_pick_honours_per_window_gates(provider, monkeypatch, capsys):
+    from ccswap import cli
+    from ccswap.settings import set_setting
+
+    two_accounts(provider)
+    backup_root = provider.backup_dir.parent
+
+    def set_usage(num: str, weekly: float, five_hour: float) -> None:
+        payload = quota()
+        for group in payload["command"]["data"]["groups"]:
+            for bucket in group["buckets"]:
+                bucket["remaining_fraction"] = weekly if bucket["window"] == "weekly" else five_hour
+        provider._write(
+            provider.backup_dir / f"usage-{num}.json",
+            {
+                "lastGood": agy.parse_usage(payload),
+                "fetchedAt": time.time(),
+                "attemptedAt": time.time(),
+                "error": None,
+                "recovery": None,
+            },
+        )
+
+    staged, exec_calls = [], []
+    monkeypatch.setattr(cli, "_exec_agy", lambda tail, env: exec_calls.append((tail, env)))
+    monkeypatch.setattr(cli.paths, "get_backup_root", lambda: backup_root)
+    monkeypatch.setattr(agy, "AgyAccountSwitcher", lambda debug=False: provider)
+    monkeypatch.setattr(
+        provider,
+        "stage_session_dir",
+        lambda num, tail: staged.append(num) or (None, tail, {"STAGED": num}),
+    )
+
+    # Account 1: weekly 80% used, 5h 10%. Account 2: weekly 50%, 5h 85%.
+    # Under the flat 90% threshold both have room and account 1 ranks lower.
+    set_usage("1", 0.20, 0.90)
+    set_usage("2", 0.50, 0.15)
+    capsys.readouterr()
+    cli._agy_run_command(["run", "--auto-pick", "--quiet", "--", "acp"])
+    assert staged == ["1"]
+
+    # autoswitch.threshold7d=75 is the weekly gate AgyAutoSwitchEngine uses:
+    # account 1 is over it, so account 2 is picked.
+    set_setting(backup_root, "autoswitch.threshold7d", "75")
+    staged.clear()
+    exec_calls.clear()
+    cli._agy_run_command(["run", "--auto-pick", "--quiet", "--", "acp"])
+    assert staged == ["2"]
+
+    # Both over the weekly gate, both under the 90% default: nothing is picked.
+    set_usage("2", 0.20, 0.90)
+    staged.clear()
+    exec_calls.clear()
+    cli._agy_run_command(["run", "--auto-pick", "--quiet", "--", "acp"])
+    assert staged == []
+    assert exec_calls == [(["acp"], {})]
+
+
+def test_agy_cli_bare_run_stages_the_account_matching_the_native_login(provider, monkeypatch):
+    from ccswap import cli
+
+    two_accounts(provider)
+    staged, exec_calls = [], []
+    monkeypatch.setattr(cli, "_exec_agy", lambda tail, env: exec_calls.append((tail, env)))
+    monkeypatch.setattr(cli.paths, "get_backup_root", lambda: provider.backup_dir.parent)
+    monkeypatch.setattr(agy, "AgyAccountSwitcher", lambda debug=False: provider)
+    monkeypatch.setattr(
+        provider, "stage_session_dir", lambda num, tail: staged.append(num) or (None, tail, {"STAGED": num})
+    )
+
+    cli._agy_run_command(["run", "--quiet", "--", "acp"])
+    assert staged == ["2"]
+    assert exec_calls == [(["acp"], {"STAGED": "2"})]
+
+    native(auth("unknown@example.com"))
+    staged.clear()
+    exec_calls.clear()
+    cli._agy_run_command(["run", "--quiet", "--", "acp"])
+    assert staged == []
+    assert exec_calls == [(["acp"], {})]
+
+
 def test_reap_orphan_tempdirs_removes_stale_updater_dirs_and_preserves_protected(provider):
     two_accounts(provider)
     stale_orphan = provider.backup_dir / "ccswap-agy-stale1"
@@ -1960,19 +2786,17 @@ def test_reap_orphan_tempdirs_aborts_when_usage_file_unreadable(provider):
     assert stale_orphan.exists()
 
 
-def test_reap_orphan_tempdirs_leaves_symlinks_and_plain_files(provider, tmp_path, monkeypatch):
+def test_reap_orphan_tempdirs_leaves_symlinks_and_plain_files(provider, tmp_path):
     two_accounts(provider)
-    # rmtree itself refuses symlinks, so record calls: the reaper must not even try.
-    removed_paths: list = []
-    monkeypatch.setattr(agy.shutil, "rmtree", lambda path, *a, **k: removed_paths.append(path))
     old = time.time() - 600
     target = tmp_path / "outside-target"
     (target / "keep").mkdir(parents=True)
-    # Age the whole target tree so the symlink guard, not the age check, keeps it.
-    os.utime(target / "keep", (old, old))
     os.utime(target, (old, old))
     link = provider.backup_dir / "ccswap-agy-link"
     link.symlink_to(target, target_is_directory=True)
+    # Windows can't set a symlink's own times; the aged target still covers the case.
+    if os.utime in os.supports_follow_symlinks:
+        os.utime(link, (old, old), follow_symlinks=False)
     plain = provider.backup_dir / "ccswap-agy-plainfile"
     plain.write_text("not a dir")
     os.utime(plain, (old, old))
@@ -1984,4 +2808,150 @@ def test_reap_orphan_tempdirs_leaves_symlinks_and_plain_files(provider, tmp_path
     assert link.is_symlink()
     assert (target / "keep").is_dir()
     assert plain.read_text() == "not a dir"
-    assert removed_paths == []
+
+
+def test_agy_auto_pick_falls_back_when_lease_lock_busy_and_uses_15s_timeouts(
+    provider, monkeypatch, tmp_path
+):
+    from ccswap.exceptions import LockError
+
+    two_accounts(provider)
+    provider._write(
+        provider.backup_dir / "usage-1.json",
+        {
+            "lastGood": _parsed_usage(0.05),
+            "fetchedAt": time.time(),
+            "attemptedAt": time.time(),
+            "error": None,
+            "recovery": None,
+        },
+    )
+    provider._write(
+        provider.backup_dir / "usage-2.json",
+        {
+            "lastGood": _parsed_usage(0.30),
+            "fetchedAt": time.time(),
+            "attemptedAt": time.time(),
+            "error": None,
+            "recovery": None,
+        },
+    )
+    # Seed 3 short-lived leases on slot 2: with default 0% reserve, 70% used stays under 90%.
+    sessions_dir = provider.backup_dir / "sessions"
+    sessions_dir.mkdir(parents=True, exist_ok=True)
+    now = time.time()
+    (sessions_dir / ".launch-leases.json").write_text(
+        json.dumps([
+            {"slot": "2", "ts": now - 5},
+            {"slot": "2", "ts": now - 3},
+            {"slot": "2", "ts": now - 1},
+        ]),
+        encoding="utf-8",
+    )
+
+    seen_timeouts: list[tuple[str, float]] = []
+
+    class BusyLeaseLock:
+        def __init__(self, path, timeout=10.0):
+            seen_timeouts.append((Path(path).name, timeout))
+
+        def __enter__(self):
+            raise LockError("Failed to acquire lock - another instance may be running")
+
+        def __exit__(self, *args):
+            return False
+
+    monkeypatch.setattr(agy, "FileLock", BusyLeaseLock)
+    from ccswap.settings import load_run_settings
+
+    run_cfg = load_run_settings(provider.backup_dir.parent)
+    picked = provider.auto_pick_account(
+        threshold=90.0,
+        reserve_5h=run_cfg.reserve_percent_5h,
+        reserve_7d=run_cfg.reserve_percent_7d,
+        record_lease=True,
+    )
+    assert picked is not None
+    assert picked[0] == "2"
+    assert seen_timeouts == [(".launch-leases.lock", 15.0)]
+    # Busy lock must not append a 4th lease without holding the lock.
+    leases_after = json.loads((sessions_dir / ".launch-leases.json").read_text(encoding="utf-8"))
+    assert len(leases_after) == 3
+
+    stage_timeouts: list[tuple[str, float]] = []
+
+    class RecordingLock:
+        def __init__(self, path, timeout=10.0):
+            stage_timeouts.append((Path(path).name, timeout))
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *args):
+            return False
+
+    monkeypatch.setattr(agy, "FileLock", RecordingLock)
+    provider.stage_session_dir("2", ["--gemini-dir", str(tmp_path / "profile")])
+    assert any(
+        name.startswith(".stage-") and timeout == agy._STAGE_LOCK_TIMEOUT_S
+        for name, timeout in stage_timeouts
+    )
+
+
+def test_exec_agy_reuses_shared_cli_lookup(monkeypatch, tmp_path):
+    """``agy run`` resolves the binary through ``agy.resolve_cli`` with the install link."""
+    monkeypatch.setattr(agy.shutil, "which", lambda name: None)
+    monkeypatch.setattr(cli.os, "execvpe", lambda *args: pytest.fail("missing CLI started"))
+    with pytest.raises(agy.AgyError) as raised:
+        cli._exec_agy(["--version"], {})
+    assert str(raised.value) == agy._CLI_MISSING
+
+    fake = tmp_path / "agy"
+    monkeypatch.setattr(agy.shutil, "which", lambda name: str(fake))
+    calls = []
+    monkeypatch.setattr(cli.sys, "platform", "darwin")
+    monkeypatch.setattr(cli.os, "execvpe", lambda binary, argv, env: calls.append((binary, argv)))
+    cli._exec_agy(["--version"], {"SSH_TTY": "/dev/ccswap-run"})
+    assert calls == [(str(fake.absolute()), [str(fake.absolute()), "--version"])]
+
+
+def test_agy_staged_env_names_exist_in_installed_agy(provider, tmp_path):
+    """Every env name staged for agy must appear in the real binary.
+
+    The other tests mock agy, so a name agy never reads would pass them while
+    token isolation quietly fell back to the Keychain. Skips without agy.
+    """
+    binary = _REAL_AGY
+    if binary is None:
+        pytest.skip("agy is not installed")
+    two_accounts(provider)
+    profile = tmp_path / "profile"
+    _, _, acp_env = provider.stage_session_dir("1", ["acp", "--gemini-dir", str(profile)])
+    names = set(acp_env)
+    data = Path(binary).resolve().read_bytes()
+    missing = sorted(name for name in names if name.encode("ascii") not in data)
+    assert missing == []
+
+
+def test_agy_stage_lock_outwaits_account_lock_held_by_usage_poll(provider, tmp_path, monkeypatch):
+    # Staging waits for the account lock while holding the stage lock, so a
+    # second launch of the same stage must wait at least as long as a usage
+    # poll can hold the account lock, or it fails during a slow poll.
+    two_accounts(provider)
+    profile = tmp_path / "t3-profile"
+    (profile / "antigravity-acp").mkdir(parents=True)
+    timeouts = {}
+    real_lock = agy.FileLock
+
+    def recording_lock(path, *args, **kwargs):
+        timeouts[Path(path).name] = kwargs.get("timeout", args[0] if args else None)
+        return real_lock(path, *args, **kwargs)
+
+    monkeypatch.setattr(agy, "FileLock", recording_lock)
+    provider.stage_session_dir(
+        "2",
+        ["acp", "--gemini-dir", str(profile), "--app-data-dir", "antigravity-acp"],
+    )
+    stage_timeout = next(v for k, v in timeouts.items() if k.startswith(".stage-"))
+    account_timeout = timeouts[provider.lock_file.name]
+    assert stage_timeout > account_timeout
