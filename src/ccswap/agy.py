@@ -738,7 +738,7 @@ class AgyAccountSwitcher:
                     result = run(["usage", "--json"], timeout)
                     # agy before 1.5.22 has no usage subcommand; its print mode runs /usage.
                     if result.returncode != 0 and _NO_USAGE_SUBCOMMAND in (result.stderr or ""):
-                        remaining = deadline - time.monotonic()
+                        remaining = min(timeout, deadline - time.monotonic())
                         if remaining <= 0:
                             raise subprocess.TimeoutExpired(binary, timeout)
                         result = run(["-p", prompt, "--output-format", "json"], remaining)
