@@ -238,7 +238,7 @@ def parse_usage(document: dict) -> dict:
                 raise ValueError
             for bucket in buckets:
                 fraction = bucket["remaining_fraction"]
-                window, reset = bucket["window"], bucket["reset_time"]
+                window, reset = bucket["window"], bucket.get("reset_time")
                 bucket_id, bucket_name = bucket["id"], bucket["name"]
                 # A full, untouched bucket reports no reset time; it constrains nothing.
                 if reset is None and fraction == 1 and not isinstance(fraction, bool):

@@ -3026,3 +3026,12 @@ def test_parse_usage_rejects_missing_reset_time_on_used_bucket():
     data["command"]["data"]["groups"][1]["buckets"][1]["reset_time"] = None
     with pytest.raises(agy.AgyError):
         agy.parse_usage(data)
+
+
+def test_parse_usage_skips_full_bucket_with_reset_time_absent():
+    data = quota()
+    bucket = data["command"]["data"]["groups"][1]["buckets"][1]
+    bucket["remaining_fraction"] = 1
+    del bucket["reset_time"]
+    names = [window["name"] for window in agy.parse_usage(data)["scoped"]]
+    assert "Claude and GPT models · 5h" not in names
