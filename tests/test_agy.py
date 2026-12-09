@@ -3009,3 +3009,20 @@ def test_agy_stage_lock_outwaits_account_lock_held_by_usage_poll(provider, tmp_p
     stage_timeout = next(v for k, v in timeouts.items() if k.startswith(".stage-"))
     account_timeout = timeouts[provider.lock_file.name]
     assert stage_timeout > account_timeout
+
+
+def test_parse_usage_skips_full_bucket_without_reset_time():
+    data = quota()
+    bucket = data["command"]["data"]["groups"][1]["buckets"][1]
+    bucket.update(remaining_fraction=1, reset_time=None)
+    parsed = agy.parse_usage(data)
+    names = [window["name"] for window in parsed["scoped"]]
+    assert "Claude and GPT models · 5h" not in names
+    assert "Claude and GPT models · weekly" in names
+
+
+def test_parse_usage_rejects_missing_reset_time_on_used_bucket():
+    data = quota()
+    data["command"]["data"]["groups"][1]["buckets"][1]["reset_time"] = None
+    with pytest.raises(agy.AgyError):
+        agy.parse_usage(data)
