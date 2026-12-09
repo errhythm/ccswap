@@ -148,13 +148,18 @@ def _read_staged_baseline_digest(path: Path, email: str) -> str | None:
     return digest if isinstance(digest, str) and digest else None
 
 
+# Every refresh rewrites these; expires_in drifts by a second between two
+# refreshes of the same grant, so it must not count as a durable difference.
+_SHORT_LIVED_TOKEN_FIELDS = ("access_token", "expiry", "expires_in")
+
+
 def _durable_fields(document: dict) -> dict:
-    """Return credential fields excluding short-lived access token and expiry."""
+    """Return credential fields excluding the short-lived access token and its lifetime."""
     durable = dict(document)
     token = document.get("token")
     if isinstance(token, dict):
         durable["token"] = {key: value for key, value in token.items()
-                            if key not in ("access_token", "expiry")}
+                            if key not in _SHORT_LIVED_TOKEN_FIELDS}
     return durable
 
 

@@ -428,6 +428,26 @@ def test_saved_refresh_conflict_keeps_both_versions(provider, monkeypatch):
     assert json.loads(recovery[0].read_text()) == refreshed
 
 
+def test_saved_refresh_with_only_expires_in_drift_is_not_a_conflict(provider, monkeypatch):
+    two_accounts(provider)
+    external = auth()
+    external["token"].update(access_token="external-access", expires_in=3599,
+                             expiry="2030-01-01T00:00:00Z")
+    refreshed = auth()
+    refreshed["token"].update(access_token="child-access", expires_in=3598,
+                              expiry="2030-01-01T00:00:10Z")
+
+    def run(*args, **kwargs):
+        provider._write(provider._credential_path("1"), external)
+        provider._write(Path(kwargs["env"]["HOME"]) / agy._RELATIVE_AUTH, refreshed)
+        return SimpleNamespace(returncode=0, stdout=json.dumps(quota()))
+
+    monkeypatch.setattr(agy.spawn, "run", run)
+    provider._invoke_usage("1", agy.Credential.parse(auth()), False)
+    assert not list(provider.backup_dir.glob("refresh-conflict-1-*.json"))
+    assert json.loads(provider._credential_path("1").read_text()) == refreshed
+
+
 @pytest.mark.parametrize("failure", ["missing", "malformed", "write"])
 def test_failed_refresh_persistence_retains_private_child_state(provider, monkeypatch, tmp_path, failure):
     two_accounts(provider)
