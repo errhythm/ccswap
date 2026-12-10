@@ -124,24 +124,13 @@ def _managed_settings_path() -> Path:
     return Path("/etc/claude-code/managed-settings.json")
 
 
-def detect_conflicting_base_url(
-    host: str = DEFAULT_HOST,
-    port: int = DEFAULT_PORT,
-    *,
-    env: Mapping[str, str] | None = None,
-    claude_config_home: Path | None = None,
-) -> tuple[str, str] | None:
-    """Return ``(source, url)`` if a non-guard ``ANTHROPIC_BASE_URL`` is configured.
+def _settings_base_urls(claude_config_home: Path | None = None) -> list[tuple[str, str]]:
+    """``(source, url)`` for each Claude Code settings file that sets ``env.ANTHROPIC_BASE_URL``.
 
-    Checks the process environment and the ``env`` block of Claude Code's
-    user, project (current directory) and managed settings, so enabling the
-    guard never silently bypasses a user's existing gateway.
+    In precedence order, lowest first: user ``settings.json`` and
+    ``settings.local.json``, the current directory's project settings, then
+    managed settings. The last entry is the one Claude Code uses.
     """
-    env_map = os.environ if env is None else env
-    env_url = (env_map.get("ANTHROPIC_BASE_URL") or "").strip()
-    if env_url and not _is_guard_url(env_url, host, port):
-        return ("environment variable ANTHROPIC_BASE_URL", env_url)
-
     config_home = claude_config_home or paths.get_claude_config_home()
     project = Path.cwd() / ".claude"
     # shortcut: only the current directory's project settings, since the guard can't
@@ -150,6 +139,7 @@ def detect_conflicting_base_url(
     if project.resolve() != config_home.resolve():
         candidates += [project / "settings.json", project / "settings.local.json"]
     candidates.append(_managed_settings_path())
+    found: list[tuple[str, str]] = []
     for cfg_path in candidates:
         try:
             raw = cfg_path.read_text(encoding="utf-8")
@@ -167,9 +157,148 @@ def detect_conflicting_base_url(
         if not isinstance(cfg_env, dict):
             continue
         cfg_url = cfg_env.get("ANTHROPIC_BASE_URL")
-        if isinstance(cfg_url, str) and cfg_url.strip() and not _is_guard_url(cfg_url, host, port):
-            return (f"{cfg_path} (env.ANTHROPIC_BASE_URL)", cfg_url.strip())
+        if isinstance(cfg_url, str) and cfg_url.strip():
+            found.append((f"{cfg_path} (env.ANTHROPIC_BASE_URL)", cfg_url.strip()))
+    return found
+
+
+def detect_conflicting_base_url(
+    host: str = DEFAULT_HOST,
+    port: int = DEFAULT_PORT,
+    *,
+    env: Mapping[str, str] | None = None,
+    claude_config_home: Path | None = None,
+) -> tuple[str, str] | None:
+    """Return ``(source, url)`` if a non-guard ``ANTHROPIC_BASE_URL`` is configured.
+
+    Checks the process environment and the ``env`` block of Claude Code's
+    user, project (current directory) and managed settings, so enabling the
+    guard never silently bypasses a user's existing gateway.
+    """
+    env_map = os.environ if env is None else env
+    env_url = (env_map.get("ANTHROPIC_BASE_URL") or "").strip()
+    if env_url and not _is_guard_url(env_url, host, port):
+        return ("environment variable ANTHROPIC_BASE_URL", env_url)
+    for source, cfg_url in _settings_base_urls(claude_config_home):
+        if not _is_guard_url(cfg_url, host, port):
+            return (source, cfg_url)
     return None
+
+
+_SETTING_SOURCES_EMPTY = re.compile(r"""--setting-sources(?:=|\s+)(?:""|''|(?=\s|$))""")
+_INLINE_BASE_URL = re.compile(r"""ANTHROPIC_BASE_URL=["']?([^\s"';]+)""")
+_SHELL_CLAUDE_PRINT = re.compile(r"""(?:^|[\s;&|(/"'])claude["']?\s+(?:-p|--print)\b""")
+_AUTO_PICK = re.compile(r"""claude-auto|\bccswap["']?\s+run\b""")
+
+
+def _launch_agent_args(data: dict[str, Any]) -> list[str]:
+    args: list[str] = []
+    program = data.get("Program")
+    if isinstance(program, str):
+        args.append(program)
+    program_args = data.get("ProgramArguments")
+    if isinstance(program_args, list):
+        args += [a for a in program_args if isinstance(a, str)]
+    return args
+
+
+def _inspect_launch_agent(
+    data: dict[str, Any], host: str, port: int
+) -> tuple[bool, str | None]:
+    """``(runs Claude Code without auto-pick, guard bypass or None)`` for one job."""
+    args = _launch_agent_args(data)
+    text = " ".join(args)
+    direct = any(a == "claude" or a.endswith("/claude") for a in args) or any(
+        _SHELL_CLAUDE_PRINT.search(a) for a in args if any(c.isspace() for c in a)
+    )
+    no_auto_pick = direct and not _AUTO_PICK.search(text)
+
+    bypass: str | None = None
+    env_vars = data.get("EnvironmentVariables")
+    env_url = env_vars.get("ANTHROPIC_BASE_URL") if isinstance(env_vars, dict) else None
+    inline = _INLINE_BASE_URL.search(text)
+    if isinstance(env_url, str) and env_url.strip() and not _is_guard_url(env_url, host, port):
+        bypass = f"sets ANTHROPIC_BASE_URL={env_url.strip()}"
+    elif inline and not _is_guard_url(inline.group(1), host, port):
+        bypass = f"sets ANTHROPIC_BASE_URL={inline.group(1)}"
+    elif _SETTING_SOURCES_EMPTY.search(text) or any(
+        a == "--setting-sources" and i + 1 < len(args) and args[i + 1] == ""
+        for i, a in enumerate(args)
+    ):
+        bypass = 'passes --setting-sources "" (skips user settings)'
+    return no_auto_pick, bypass
+
+
+def scan_launch_agents(
+    directory: Path | None = None, host: str = DEFAULT_HOST, port: int = DEFAULT_PORT
+) -> list[dict[str, Any]]:
+    """LaunchAgents that start Claude Code without auto-pick or bypass the guard.
+
+    Read-only. Skips ``Disabled`` jobs and plists that can't be parsed.
+    """
+    import plistlib
+
+    directory = directory or Path.home() / "Library" / "LaunchAgents"
+    try:
+        plists = sorted(directory.glob("*.plist"))
+    except OSError:
+        return []
+    findings: list[dict[str, Any]] = []
+    for plist in plists:
+        try:
+            with plist.open("rb") as fh:
+                data = plistlib.load(fh)
+        except Exception:  # noqa: BLE001, S112 - an unreadable plist is skipped, not fatal
+            continue
+        if not isinstance(data, dict) or data.get("Disabled") is True:
+            continue
+        no_auto_pick, bypass = _inspect_launch_agent(data, host, port)
+        if not no_auto_pick and bypass is None:
+            continue
+        label = data.get("Label")
+        findings.append({
+            "label": label if isinstance(label, str) and label else plist.stem,
+            "plist": str(plist),
+            "noAutoPick": no_auto_pick,
+            "bypass": bypass,
+        })
+    return findings
+
+
+def coverage_report(
+    host: str = DEFAULT_HOST,
+    port: int = DEFAULT_PORT,
+    *,
+    env: Mapping[str, str] | None = None,
+    claude_config_home: Path | None = None,
+    launch_agents_dir: Path | None = None,
+) -> dict[str, Any]:
+    """Whether Claude Code is routed through this guard, and which launchd jobs aren't covered.
+
+    ``routing`` is ``routed`` when the effective settings ``env.ANTHROPIC_BASE_URL``
+    is this guard, ``conflict`` when it points elsewhere, ``not-routed`` when unset.
+    """
+    config_home = claude_config_home or paths.get_claude_config_home()
+    configured = _settings_base_urls(config_home)
+    source, base_url = configured[-1] if configured else (None, None)
+    if base_url is None:
+        routing = "not-routed"
+    elif _is_guard_url(base_url, host, port):
+        routing = "routed"
+    else:
+        routing = "conflict"
+    env_map = os.environ if env is None else env
+    shell_url = (env_map.get("ANTHROPIC_BASE_URL") or "").strip()
+    return {
+        "routing": routing,
+        "source": source,
+        "baseUrl": base_url,
+        "settingsPath": str(config_home / "settings.json"),
+        "shellOverride": shell_url if shell_url and not _is_guard_url(shell_url, host, port) else None,
+        "launchAgents": (
+            scan_launch_agents(launch_agents_dir, host, port) if sys.platform == "darwin" else []
+        ),
+    }
 
 
 def check_no_conflicting_base_url(

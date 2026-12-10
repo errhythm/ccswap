@@ -29,9 +29,26 @@ ccswap guard serve            # Ctrl-C to stop
 | `ccswap guard serve [--host H] [--port P] [--debug]` | Run the proxy in the foreground |
 | `ccswap guard install [--host H] [--port P]` | Install and start the launchd service (macOS) |
 | `ccswap guard uninstall` | Stop and remove the service |
-| `ccswap guard status [--json]` | Whether the service and proxy are up, with forwarded, blocked and tripped counts |
+| `ccswap guard status [--json]` | Whether the service and proxy are up, with forwarded, blocked and tripped counts, the block threshold, and [coverage](#check-coverage) |
 
 To stop using it, run `ccswap guard uninstall` **and** remove `ANTHROPIC_BASE_URL`. If the variable stays set while the guard is down, Claude Code can't connect at all.
+
+## Check coverage
+
+`ccswap guard status` also says whether Claude Code actually goes through the guard. It reads `env.ANTHROPIC_BASE_URL` from the same settings files the startup check reads (`~/.claude/settings.json`, `settings.local.json`, the current folder's `.claude/` settings, then managed settings; the last one that sets it wins):
+
+- `routed`: the effective value is this guard.
+- `conflict`: it points at another gateway.
+- `not routed`: nothing sets it. The output shows the line to add to `~/.claude/settings.json`.
+
+If the shell running `status` has its own `ANTHROPIC_BASE_URL` that isn't the guard, that is reported too.
+
+On macOS it also reads `~/Library/LaunchAgents/*.plist` (read-only, skipping disabled jobs and files it can't parse) and lists:
+
+- jobs that run the Claude Code binary directly (a `.../claude` path, or `claude -p` in a shell command) instead of through `claude-auto` or `ccswap run`. They're still covered by the settings file, but don't get account auto-pick.
+- jobs that bypass the guard: they set their own `ANTHROPIC_BASE_URL`, or pass `--setting-sources ""`, which skips the user settings that route through the guard.
+
+`--json` adds all of this under a `coverage` key. The other keys and the exit code are unchanged.
 
 ## When it blocks
 
