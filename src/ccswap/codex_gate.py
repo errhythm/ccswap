@@ -179,6 +179,19 @@ def check(switcher, settings, *, now: float | None = None) -> GateDecision:
                 EXIT_UNAVAILABLE, f"no fresh Codex usage reading{detail}", account=ref,
                 reading_age=entry.age_s,
             )
+    # The reading belongs to the login that was active when the check began.
+    # If a switch landed meanwhile, that verdict would be about the wrong
+    # account, so fail closed and let the caller retry.
+    try:
+        unchanged = (switcher.current_account_number() == active
+                     and switcher.managed_accounts().get(active) == account)
+    except Exception:
+        unchanged = False
+    if not unchanged:
+        return GateDecision(
+            EXIT_UNAVAILABLE, "the active Codex login changed during the check; retry",
+            account=ref,
+        )
     return decide(entry.last_good, account=ref, age=round(entry.age_s, 1))
 
 

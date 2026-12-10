@@ -37,11 +37,14 @@ class FakeSwitcher:
         self.fetched = fetched
         self.fetch_error = fetch_error
         self.fetches: list = []
+        self.switch_during_fetch = None
 
     def managed_accounts(self):
         return self.accounts
 
     def current_account_number(self):
+        if self.switch_during_fetch is not None and self.fetches:
+            return self.switch_during_fetch
         return self.active
 
     def accounts_snapshot(self, fetch=None):
@@ -114,6 +117,18 @@ def test_unmanaged_login_fails_closed(tmp_path, accounts, active, words):
     decision = _check(FakeSwitcher(tmp_path, accounts=accounts, active=active), UsageEntry())
     assert decision.code == 69
     assert words in decision.reason
+
+
+def test_login_switched_during_the_fetch_fails_closed(tmp_path):
+    fetched = UsageEntry(last_good=_usage(weekly=10), fetched_at=NOW, age_s=0.0)
+    switcher = FakeSwitcher(
+        tmp_path, fetched=fetched,
+        accounts={"1": {"email": "a@example.com"}, "2": {"email": "b@example.com"}},
+    )
+    switcher.switch_during_fetch = "2"
+    decision = _check(switcher, _stored(_usage(weekly=10), age=10_000))
+    assert decision.code == 69
+    assert "changed during the check" in decision.reason
 
 
 def test_trust_window_follows_the_auto_interval_up_to_the_stale_limit():

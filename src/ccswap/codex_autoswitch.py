@@ -178,12 +178,13 @@ class CodexAutoSwitchEngine:
         The baseline lives in the state file, so a restart neither forgets a
         drop nor re-alerts an old one. A drop alerts and moves the baseline
         down; a rise (a top-up) moves it up silently; no reading keeps it.
-        It is keyed by slot and email, so a slot reused for another login
-        starts fresh. A dry run reports drops but never moves the baseline,
+        It is keyed by slot, email and workspace, so a slot reused for
+        another login or workspace starts fresh. A dry run reports drops but never moves the baseline,
         so the real engine still sees them.
         """
         balances = {
-            f"{account.number}|{account.email}": (str(account.number), account.email, balance)
+            f"{account.number}|{account.email}|{account.org_uuid}": (
+                str(account.number), account.email, balance)
             for account in snapshot.accounts
             if (balance := _credit_balance(account.usage.last_good)) is not None
         }
