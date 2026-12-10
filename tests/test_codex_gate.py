@@ -1,0 +1,186 @@
+"""Tests for ``ccswap codex check``, the Codex credit-spend gate."""
+
+from __future__ import annotations
+
+import json
+import sys
+from pathlib import Path
+from unittest.mock import patch
+
+import pytest
+
+from ccswap import cli, codex_gate
+from ccswap.models import AccountSnapshot, AccountsSnapshot
+from ccswap.settings import AutoSwitchSettings
+from ccswap.usage_store import UsageEntry
+
+NOW = 10_000.0
+
+
+def _usage(weekly=None, five_hour=None, **extra) -> dict:
+    usage = dict(extra)
+    if weekly is not None:
+        usage["weekly"] = {"pct": weekly}
+    if five_hour is not None:
+        usage["five_hour"] = {"pct": five_hour}
+    return usage
+
+
+class FakeSwitcher:
+    def __init__(self, tmp_path: Path, *, accounts=None, active="1", fetched=None,
+                 fetch_error=None):
+        self.backup_dir = tmp_path
+        self.provider_dir = tmp_path / "codex"
+        self.accounts = {"1": {"email": "a@example.com", "usageGeneration": "g"}} \
+            if accounts is None else accounts
+        self.active = active
+        self.fetched = fetched
+        self.fetch_error = fetch_error
+        self.fetches: list = []
+
+    def _usage_sequence(self):
+        return {"accounts": self.accounts}
+
+    def current_account_number(self):
+        return self.active
+
+    def accounts_snapshot(self, fetch=None):
+        self.fetches.append(fetch)
+        if self.fetch_error is not None:
+            raise self.fetch_error
+        entry = self.fetched or UsageEntry(last_error="network")
+        account = AccountSnapshot(
+            number="1", email="a@example.com", org_name="Codex", org_uuid="1",
+            is_active=True, kind="oauth", switchable=True, usage=entry,
+        )
+        return AccountsSnapshot("1", (account,), taken_at=0)
+
+
+def _check(switcher, stored: UsageEntry):
+    with patch("ccswap.codex_usage_store.read_usage", return_value=stored):
+        return codex_gate.check(switcher, AutoSwitchSettings(), now=NOW)
+
+
+def _stored(usage, age):
+    return UsageEntry(last_good=usage, fetched_at=NOW - age, age_s=age)
+
+
+@pytest.mark.parametrize(("usage", "code", "words"), [
+    (_usage(weekly=50, five_hour=10), 0, "quota left"),
+    (_usage(weekly=98, five_hour=10), 75, "weekly quota is 98% used"),
+    (_usage(weekly=40, five_hour=99.5), 75, "5-hour quota"),
+    (_usage(weekly=97.9), 0, "quota left"),
+    (_usage(weekly=60, credits={"has_credits": True, "balance": 66130},
+            credit_allowance={"remaining": 0}), 75, "credits"),
+    (_usage(weekly=60, credit_allowance={"remaining": 0}), 0, "quota left"),
+    (_usage(credits={"has_credits": True, "balance": 5}), 69, "no Codex quota reading"),
+    (None, 69, "no Codex quota reading"),
+])
+def test_decide(usage, code, words):
+    decision = codex_gate.decide(usage)
+    assert decision.code == code
+    assert words in decision.reason
+
+
+def test_fresh_snapshot_decides_without_fetching(tmp_path):
+    switcher = FakeSwitcher(tmp_path)
+    decision = _check(switcher, _stored(_usage(weekly=50), age=200))
+    assert decision.code == 0
+    assert switcher.fetches == []
+    assert decision.account == {"number": 1, "email": "a@example.com"}
+    assert decision.reading_age == 200
+
+
+def test_stale_snapshot_fetches_once_and_uses_the_new_reading(tmp_path):
+    fetched = UsageEntry(last_good=_usage(weekly=99), fetched_at=NOW, age_s=0.0)
+    switcher = FakeSwitcher(tmp_path, fetched=fetched)
+    decision = _check(switcher, _stored(_usage(weekly=10), age=10_000))
+    assert switcher.fetches == [{"1"}]
+    assert decision.code == 75
+
+
+@pytest.mark.parametrize("error", [None, OSError("read-only file system")])
+def test_stale_snapshot_with_failed_fetch_fails_closed(tmp_path, error):
+    switcher = FakeSwitcher(tmp_path, fetch_error=error)
+    decision = _check(switcher, _stored(_usage(weekly=10), age=10_000))
+    assert decision.code == 69
+
+
+@pytest.mark.parametrize(("accounts", "active", "words"), [
+    ({}, None, "ccswap codex add"),
+    (None, "7", "not a managed account"),
+])
+def test_unmanaged_login_fails_closed(tmp_path, accounts, active, words):
+    decision = _check(FakeSwitcher(tmp_path, accounts=accounts, active=active), UsageEntry())
+    assert decision.code == 69
+    assert words in decision.reason
+
+
+def test_trust_window_follows_the_auto_interval():
+    window = codex_gate.trust_window(AutoSwitchSettings(interval_seconds=120))
+    assert window == 120 + codex_gate.SERVE_TTL_S + 60
+
+
+def _run_cli(argv, decision, capsys):
+    with patch("ccswap.codex_gate.check", return_value=decision), \
+         patch.object(sys, "argv", ["ccswap", "codex", "check", *argv]):
+        with pytest.raises(SystemExit) as exited:
+            cli.main()
+    return exited.value.code, capsys.readouterr()
+
+
+def test_cli_json_shape_and_exit_code(temp_home, capsys):
+    decision = codex_gate.decide(
+        _usage(weekly=99, five_hour=5, credits={"balance": 12.5}),
+        account={"number": 1, "email": "a@example.com"}, age=3.0,
+    )
+    code, out = _run_cli(["--json"], decision, capsys)
+    assert code == 75
+    assert json.loads(out.out) == {
+        "allowed": False,
+        "reason": decision.reason,
+        "account": {"number": 1, "email": "a@example.com"},
+        "weeklyUsed": 99.0,
+        "fiveHourUsed": 5.0,
+        "creditsBalance": 12.5,
+        "readingAge": 3.0,
+    }
+
+
+def test_cli_human_refusal_goes_to_stderr(temp_home, capsys):
+    code, out = _run_cli([], codex_gate.decide(_usage(weekly=100)), capsys)
+    assert code == 75
+    assert out.out == ""
+    assert "Codex refused: Codex weekly quota is 100% used" in out.err
+
+
+def test_override_logs_and_notifies_every_time_without_changing_the_exit(
+    temp_home, capsys
+):
+    from ccswap.paths import get_backup_root
+
+    root = get_backup_root()
+    root.mkdir(parents=True, exist_ok=True)
+    (root / "settings.json").write_text(json.dumps({
+        "schemaVersion": 1, "notify": {"command": "true"},
+    }))
+    sent = []
+    decision = codex_gate.decide(_usage(weekly=100), account={"number": 1, "email": "a@x"})
+    with patch("ccswap.notify.EventNotifier.handle", lambda self, e: sent.append(e)):
+        for _ in range(2):
+            code, _ = _run_cli(["--override"], decision, capsys)
+            assert code == 75
+    lines = (root / "codex" / codex_gate.OVERRIDE_LOG).read_text().splitlines()
+    assert len(lines) == 2
+    assert json.loads(lines[0])["weeklyUsed"] == 100.0
+    assert [e.kind for e in sent] == ["codex-credit-override"] * 2
+    from ccswap import notify
+    assert "codex-credit-override" not in notify._REPEATING
+
+
+def test_override_on_an_allowed_launch_records_nothing(temp_home, capsys):
+    from ccswap.paths import get_backup_root
+
+    code, _ = _run_cli(["--override"], codex_gate.decide(_usage(weekly=5)), capsys)
+    assert code == 0
+    assert not (get_backup_root() / "codex" / codex_gate.OVERRIDE_LOG).exists()

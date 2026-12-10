@@ -18,6 +18,7 @@ ccswap codex switch --strategy best
 ccswap codex switch --strategy next-available
 ccswap codex switch --strategy consume-first
 ccswap codex auto --once            # switch when active quota reaches the threshold
+ccswap codex check                  # exit 0 if Codex can start on plan quota, 75 if it would spend credits
 ccswap codex remove 2
 ccswap codex disable 2              # skip account 2 when switching; `enable 2` undoes it
 ccswap codex standby 2              # use account 2 only when no regular one has room; `--unset` undoes it, bare `standby` lists
@@ -34,6 +35,27 @@ Banked resets show a countdown and the earliest expiry in this machine's local t
 Codex must use its documented file credential store. If your `~/.codex/config.toml` says `cli_auth_credentials_store = "keyring"`, change it to `"file"`, run `codex login`, then add the account. This deliberate restriction avoids writing a guessed OS-keyring entry.
 
 Usage checks, banked-reset calls and warm-up requests carry the saved account's login, so ccswap sends them only over HTTPS to `chatgpt.com` or `chat.openai.com`. A `chatgpt_base_url` in `config.toml` that points anywhere else turns those calls into an error instead. If a server answers with a redirect, the login headers are not sent on to the new address.
+
+## Credit guard
+
+Once a Codex account's 5-hour or weekly quota is used up, Codex keeps working on paid credits without asking. `ccswap codex check` lets anything that starts Codex refuse first:
+
+```bash
+ccswap codex check           # "Codex allowed: ..." and exit 0, or a refusal on stderr
+ccswap codex check --json    # {allowed, reason, account, weeklyUsed, fiveHourUsed, creditsBalance, readingAge}
+```
+
+| Exit | Meaning |
+|------|---------|
+| 0 | The active account has quota left. |
+| 75 | The 5-hour or weekly window is at 98% or more, or the plan allowance is used up while the account has credits. Starting Codex now would spend credits. |
+| 69 | No fresh reading (the fetch failed, the reading has no quota windows), or the active login isn't a saved account. The gate fails closed; run `ccswap codex add` if no account is saved. |
+
+The check uses the active account's snapshot (below) when it is younger than `autoswitch.intervalSeconds` plus the 180-second serve window plus a minute, and otherwise fetches once. Run `ccswap auto` with `autoswitch.codex true` (or `--codex`) to keep that snapshot fresh, so launches decide without a network call.
+
+`--override` records a launch the user chose to make past a refusal: it appends a JSON line to `<backup>/codex/credit-overrides.log` and sends the `codex-credit-override` notification every time. It never changes the exit code; the caller decides to launch anyway.
+
+With `autoswitch.codex` on, `ccswap auto` also watches each account's credit balance and sends `codex-credits-spent` when it goes down, at most once an hour per account. A top-up raises the baseline without a notification. The baseline is kept in `codex_autoswitch_state.json`, so a restart neither misses a drop nor repeats an old one.
 
 ## Usage snapshots on disk
 

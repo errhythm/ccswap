@@ -123,6 +123,9 @@ class AutoSwitchSettings:
     # same threshold, gates, cooldown and strategy on its Gemini quota.
     # Opt-in like Codex auto-switching.
     antigravity: bool = False
+    # Also run the Codex engine from ``ccswap auto``: keeps Codex usage
+    # snapshots fresh for ``ccswap codex check`` and alerts on credit spend.
+    codex_auto: bool = False
     # Real, quota-consuming Antigravity prompts; deliberately opt-in.
     antigravity_warmup: bool = False
 
@@ -256,7 +259,7 @@ class HistorySettings:
 # Event kinds ``notify.events`` selects by default: the ones a person away
 # from the terminal would act on. ``poll``, ``sleep`` and ``no-switch`` fire
 # every tick and are never sent unless named.
-NOTIFY_DEFAULT_EVENTS = "switch,account-quarantined,all-exhausted,switch-blocked,agy-recovery-required,error,spend-active,spend-increase"
+NOTIFY_DEFAULT_EVENTS = "switch,account-quarantined,all-exhausted,switch-blocked,agy-recovery-required,error,spend-active,spend-increase,codex-credits-spent,codex-credit-override"
 
 
 @dataclass(frozen=True)
@@ -460,6 +463,10 @@ SETTING_SPECS: dict[str, SettingSpec] = {
         SettingSpec(
             "autoswitch", "antigravity", "antigravity", "bool",
             help="Also switch the shared Antigravity login from ccswap auto (Gemini quota)",
+        ),
+        SettingSpec(
+            "autoswitch", "codex", "codex_auto", "bool",
+            help="Also run Codex auto-switching and credit-spend alerts from ccswap auto",
         ),
         SettingSpec(
             "autoswitch", "antigravityWarmup", "antigravity_warmup", "bool",
@@ -1012,6 +1019,7 @@ def _clamped(settings: AutoSwitchSettings) -> AutoSwitchSettings:
                         "warmup_five_hour",
                         "codex_warmup",
                         "antigravity",
+                        "codex_auto",
                         "antigravity_warmup",
                         "credit_fallback_allow_unlimited",
                     )
@@ -1738,6 +1746,7 @@ def merged_with_cli(settings: AutoSwitchSettings, args) -> AutoSwitchSettings:
         ("threshold_7d", "threshold_7d"),
         ("model_thresholds", "model_thresholds"),
         ("antigravity", "antigravity"),
+        ("codex", "codex_auto"),
     ):
         value = getattr(args, attr, None)
         if value is not None:

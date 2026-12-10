@@ -24,11 +24,12 @@ just triggered must still go out, so exit waits at most the timeout.
 Failures are logged, never raised: a broken notifier must not stop
 switching. The kinds that recur while a condition lasts (``all-exhausted``
 on every blocked tick, a repeated ``error``, ``switch-blocked``,
-``agy-recovery-required``) are sent once per distinct message per
+``agy-recovery-required``, ``codex-credits-spent``) are sent once per distinct message per
 ``REPEAT_S``, with digits ignored so a moving reset time or count still
 counts as the same message. An event whose ``dedup_key`` is set is keyed on
 that instead, so ``switch-blocked`` repeats once per active account and
-``agy-recovery-required`` once per Antigravity account. The engine already
+``agy-recovery-required`` once per Antigravity account and
+``codex-credits-spent`` once per Codex account. The engine already
 reports every other kind once per change, account or reset, so those are
 always sent.
 
@@ -57,7 +58,9 @@ COMMAND_TIMEOUT_S = 30.0
 REPEAT_S = 3600.0
 
 # Kinds the engine emits on every tick while the condition lasts.
-_REPEATING = frozenset({"all-exhausted", "error", "switch-blocked", "agy-recovery-required"})
+_REPEATING = frozenset({
+    "all-exhausted", "error", "switch-blocked", "agy-recovery-required", "codex-credits-spent",
+})
 
 _TITLES = {
     "switch": "Auto-switched account",
@@ -71,6 +74,8 @@ _TITLES = {
     "waste-warning": "Quota about to go unused",
     "spend-active": "Extra usage spend started",
     "spend-increase": "Extra usage spend increased",
+    "codex-credits-spent": "Credits spent",
+    "codex-credit-override": "Credit guard overridden",
 }
 
 _PROVIDER_NAMES = {"claude": "Claude Code", "codex": "Codex", "agy": "Antigravity"}

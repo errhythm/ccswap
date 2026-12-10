@@ -1377,6 +1377,21 @@ def _codex_command(argv: list[str]) -> None:
     ):
         command = subcommands.add_parser(name, help=help_text)
         command.add_argument("--json", action="store_true")
+    check = subcommands.add_parser(
+        "check",
+        help="Exit 0 if Codex may start without spending credits (75 refuse, 69 unknown)",
+        description=(
+            "Decide whether a Codex launch would run on plan quota. Exits 0 when "
+            "quota is left, 75 when the 5-hour or weekly window is at 98%% or the "
+            "plan allowance is used up (the launch would spend credits), and 69 "
+            "when there is no fresh reading. Launchers call this before Codex starts."
+        ),
+    )
+    check.add_argument("--json", action="store_true")
+    check.add_argument(
+        "--override", action="store_true",
+        help="Record a deliberate launch past a refusal (logs and notifies; the exit code is unchanged)",
+    )
     run = subcommands.add_parser("run", help="Run Codex as a saved account", allow_abbrev=False)
     run.add_argument("account", nargs="?", metavar="NUM|EMAIL")
     run.add_argument("--require-session", action="store_true",
@@ -1455,6 +1470,20 @@ def _codex_command(argv: list[str]) -> None:
                                  shared=args.shared, codex_args=codex_args,
                                  env=os.environ, cwd=Path.cwd()))
         switcher = CodexAccountSwitcher(debug=args.debug)
+        if args.action == "check":
+            from ccswap import codex_gate
+            from ccswap.settings import load_settings
+
+            decision = codex_gate.check(switcher, load_settings(switcher.backup_dir))
+            if args.override and decision.code == codex_gate.EXIT_REFUSE:
+                codex_gate.record_override(switcher, decision)
+            if args.json:
+                print(json.dumps(decision.to_json()))
+            else:
+                verdict = "allowed" if decision.allowed else "refused"
+                print(f"Codex {verdict}: {decision.reason}",
+                      file=sys.stdout if decision.allowed else sys.stderr)
+            sys.exit(decision.code)
         if args.action == "list":
             switcher.list_accounts(json_output=args.json)
         elif args.action == "status":
@@ -1673,7 +1702,9 @@ def _run_agy_loop(agy_engine) -> None:
         agy_engine.run_loop()
 
 
-def _stop_agy_thread(agy_engine, agy_thread, json_output: bool = False) -> None:
+def _stop_agy_thread(
+    agy_engine, agy_thread, json_output: bool = False, label: str = "Antigravity"
+) -> None:
     """Stop the Antigravity loop and wait for its in-flight tick.
 
     A tick can be mid-way through `switch_to` moving the native login, or
@@ -1688,7 +1719,7 @@ def _stop_agy_thread(agy_engine, agy_thread, json_output: bool = False) -> None:
     agy_thread.join(timeout=_AGY_STOP_GRACE_S)
     if agy_thread.is_alive():
         # A /usage read can take up to a minute; say so instead of looking hung.
-        note = dimmed("Waiting for the Antigravity check to finish. Ctrl-C again quits now.")
+        note = dimmed(f"Waiting for the {label} check to finish. Ctrl-C again quits now.")
         if json_output:
             print(note, file=sys.stderr, flush=True)
         else:
@@ -1733,6 +1764,7 @@ Examples:
   ccswap auto --once; echo $?       # single tick, outcome in exit code
   ccswap auto --dry-run             # log decisions, never actually switch
   ccswap auto --antigravity         # also switch the shared Antigravity login
+  ccswap auto --codex               # also switch Codex and alert on credit spend
   ccswap auto --install-service     # run at every login via launchd (macOS)
 
 Defaults live in settings.json in the backup root; flags override them.
@@ -1842,6 +1874,16 @@ Defaults live in settings.json in the backup root; flags override them.
         ),
     )
     parser.add_argument(
+        "--codex",
+        action=argparse.BooleanOptionalAction,
+        default=None,
+        help=(
+            "Also run Codex auto-switching, keep its usage readings fresh for "
+            "`ccswap codex check`, and alert when Codex spends credits "
+            "(default: autoswitch.codex, off)"
+        ),
+    )
+    parser.add_argument(
         "--dry-run",
         action="store_true",
         help="Evaluate and report, but never switch or write state",
@@ -1934,18 +1976,42 @@ Defaults live in settings.json in the backup root; flags override them.
                 dry_run=args.dry_run,
             )
 
+        codex_engine = None
+        if settings.codex_auto:
+            from ccswap.codex import CodexAccountSwitcher
+            from ccswap.codex_autoswitch import CodexAutoSwitchEngine
+
+            codex_engine = CodexAutoSwitchEngine(
+                CodexAccountSwitcher(debug=args.debug),
+                settings,
+                (lambda event: jsonl_emit(event, "codex"))
+                if args.json
+                else (lambda event: human_emit(event, "Codex: ")),
+                dry_run=args.dry_run,
+            )
+        # (engine, thread name, label) for each engine beside Claude's.
+        side_engines = [
+            (side, name, label)
+            for side, name, label in (
+                (agy_engine, "ccswap-agy-auto", "Antigravity"),
+                (codex_engine, "ccswap-codex-auto", "Codex"),
+            )
+            if side is not None
+        ]
+
         _claim_or_exit(engine, args.json)
         if args.once:
             outcome = engine.tick()
-            if agy_engine is not None and _claimed(agy_engine):
-                agy_engine.tick()  # the exit code stays Claude's outcome
+            for side, _name, _label in side_engines:
+                if _claimed(side):
+                    side.tick()  # the exit code stays Claude's outcome
             sys.exit(outcome.value)
 
         # Loop mode: SIGTERM (systemd stop) exits the loop cleanly.
         def stop(*_) -> None:
             engine.stop()
-            if agy_engine is not None:
-                agy_engine.stop()
+            for side, _name, _label in side_engines:
+                side.stop()
 
         signal.signal(signal.SIGTERM, stop)
         if not args.json:
@@ -1955,23 +2021,28 @@ Defaults live in settings.json in the backup root; flags override them.
                     f"every {settings.interval_seconds:.0f}s"
                     f"{_gate_banner(settings)}"
                     f"{', Antigravity on' if agy_engine is not None else ''}"
+                    f"{', Codex on' if codex_engine is not None else ''}"
                     f"{' (dry-run)' if args.dry_run else ''} — Ctrl-C to stop"
                 )
             )
-        agy_thread = None
-        if agy_engine is not None:
-            # Its own thread: an Antigravity usage read can hold the
-            # Antigravity lock for up to a minute and must not delay Claude.
+        side_threads = []
+        for side, name, label in side_engines:
+            # Its own thread: an Antigravity or Codex usage read can hold its
+            # provider lock for up to a minute and must not delay Claude.
             # Carry this invocation's quota direction into its output.
-            agy_thread = threading.Thread(
-                target=contextvars.copy_context().run, args=(_run_agy_loop, agy_engine),
-                name="ccswap-agy-auto", daemon=True,
+            thread = threading.Thread(
+                target=contextvars.copy_context().run, args=(_run_agy_loop, side),
+                name=name, daemon=True,
             )
-            agy_thread.start()
+            thread.start()
+            side_threads.append((side, thread, label))
         try:
             code = engine.run_loop()
         finally:
-            _stop_agy_thread(agy_engine, agy_thread, args.json)
+            for side, thread, label in side_threads:
+                side.stop()  # stop every loop first so the waits overlap
+            for side, thread, label in side_threads:
+                _stop_agy_thread(side, thread, args.json, label)
         sys.exit(code)
     except ClaudeSwitchError as e:
         if args.json:

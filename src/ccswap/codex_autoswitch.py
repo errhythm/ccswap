@@ -13,9 +13,10 @@ import json
 import threading
 import time
 from collections.abc import Callable
-from dataclasses import replace
+from dataclasses import dataclass, replace
 from datetime import datetime, timezone
 from pathlib import Path
+from typing import ClassVar
 
 from ccswap import oauth
 from ccswap.autoswitch import (
@@ -24,6 +25,7 @@ from ccswap.autoswitch import (
     ErrorEvent,
     NoSwitchEvent,
     PollEvent,
+    QuotaDisplay,
     SwitchEvent,
     TickOutcome,
     WarmupEvent,
@@ -38,6 +40,43 @@ from ccswap.settings import AutoSwitchSettings, atomic_write_json, gate_threshol
 
 STATE_FILENAME = "codex_autoswitch_state.json"
 STATE_SCHEMA_VERSION = 1
+
+
+@dataclass(frozen=True)
+class CodexCreditsSpentEvent(AutoSwitchEvent):
+    """A Codex account's paid credit balance went down: Codex is drawing
+    credits instead of plan quota.
+
+    Sent on every tick that sees a drop; notify repeats it at most hourly
+    per account.
+    """
+
+    kind: ClassVar[str] = "codex-credits-spent"
+    account: dict  # account_ref shape
+    previous: float
+    balance: float
+
+    @property
+    def dedup_key(self) -> str | None:
+        return f"{self.account.get('number')}|{self.account.get('email')}"
+
+    def _fields(self) -> dict:
+        return {"account": self.account, "previous": self.previous, "balance": self.balance}
+
+    def human(self, mode: QuotaDisplay = QuotaDisplay()) -> str:
+        return (
+            f"Account-{self.account.get('number')} ({self.account.get('email')}): "
+            f"Codex spent {self.previous - self.balance:,.2f} credits "
+            f"({self.previous:,.2f} -> {self.balance:,.2f} left)"
+        )
+
+
+def _credit_balance(usage: dict | None) -> float | None:
+    credits = usage.get("credits") if isinstance(usage, dict) else None
+    balance = credits.get("balance") if isinstance(credits, dict) else None
+    if isinstance(balance, bool) or not isinstance(balance, (int, float)):
+        return None
+    return float(balance)
 
 
 def _ref(number: str, email: str) -> dict:
@@ -127,8 +166,45 @@ class CodexAutoSwitchEngine:
     def _observe_snapshot(self, snapshot) -> None:
         """Look at every account polled this tick, before any switch decision.
 
-        Runs even when no managed login is active. Nothing to do here.
+        Runs even when no managed login is active. For Codex: alert when an
+        account's paid credit balance drops (see :meth:`_watch_credits`).
         """
+        if self.PROVIDER == "codex":
+            self._watch_credits(snapshot)
+
+    def _watch_credits(self, snapshot) -> None:
+        """Compare each account's credit balance with the last one seen.
+
+        The baseline lives in the state file, so a restart neither forgets a
+        drop nor re-alerts an old one. A drop alerts and moves the baseline
+        down; a rise (a top-up) moves it up silently; no reading keeps it.
+        """
+        balances = {
+            str(account.number): (account.email, balance)
+            for account in snapshot.accounts
+            if (balance := _credit_balance(account.usage.last_good)) is not None
+        }
+        if not balances:
+            return
+        spent: list[CodexCreditsSpentEvent] = []
+        with self._state_lock():
+            state = self._read_state()
+            seen = state.get("creditBalances")
+            seen = dict(seen) if isinstance(seen, dict) else {}
+            for number, (email, balance) in balances.items():
+                previous = seen.get(number)
+                if (isinstance(previous, (int, float)) and not isinstance(previous, bool)
+                        and balance < previous):
+                    spent.append(CodexCreditsSpentEvent(
+                        account=_ref(number, email), previous=float(previous), balance=balance,
+                    ))
+                seen[number] = balance
+            if seen != state.get("creditBalances"):
+                state["schemaVersion"] = STATE_SCHEMA_VERSION
+                state["creditBalances"] = seen
+                atomic_write_json(self.state_path, state)
+        for event in spent:
+            self._emit(event)
 
     def _decision_usage(self, account) -> dict | None:
         return account.usage.last_good if account.usage.sentinel is None else None

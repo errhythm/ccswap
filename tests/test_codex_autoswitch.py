@@ -616,3 +616,63 @@ def test_codex_threshold_leaves_antigravity_on_threshold7d():
     settings = AutoSwitchSettings(threshold_7d=98, codex_threshold=80)
     assert _codex_gates(settings, "codex")["weekly"] == 80
     assert _codex_gates(settings, "agy")["weekly"] == 98
+
+
+def _with_balance(account: AccountSnapshot, balance) -> AccountSnapshot:
+    usage = dict(account.usage.last_good or {})
+    if balance is not None:
+        usage["credits"] = {"has_credits": True, "balance": balance}
+    return replace(account, usage=UsageEntry(last_good=usage))
+
+
+def _credit_events(tmp_path, monkeypatch, balances_per_tick, *, provider_cls=CodexAutoSwitchEngine):
+    """Tick once per balance list; return each tick's credits-spent events."""
+    monkeypatch.setattr("ccswap.codex.is_codex_running", lambda: False)
+    ticks = []
+    for balances in balances_per_tick:
+        switcher = FakeCodexSwitcher(tmp_path, tuple(
+            _with_balance(_account(str(n), 10, active=n == 1), balance)
+            for n, balance in enumerate(balances, start=1)
+        ))
+        events = []
+        # A fresh engine each tick: the baseline must survive a restart.
+        provider_cls(switcher, AutoSwitchSettings(), events.append, clock=lambda: 1_000).tick()
+        ticks.append([e for e in events if e.kind == "codex-credits-spent"])
+    return ticks
+
+
+def test_credit_balance_drop_alerts_once_per_drop_and_survives_restart(tmp_path, monkeypatch):
+    ticks = _credit_events(tmp_path, monkeypatch, [[500.0], [500.0], [497.5], [497.5]])
+    assert [len(t) for t in ticks] == [0, 0, 1, 0]
+    event = ticks[2][0]
+    assert event.account == {"number": 1, "email": "1@example.com"}
+    assert (event.previous, event.balance) == (500.0, 497.5)
+    assert event.dedup_key == "1|1@example.com"
+    assert "spent 2.50 credits" in event.human()
+    assert event.to_json()["event"] == "codex-credits-spent"
+
+
+def test_credit_top_up_resets_baseline_silently_and_missing_reading_keeps_it(
+    tmp_path, monkeypatch
+):
+    ticks = _credit_events(
+        tmp_path, monkeypatch, [[100.0], [1000.0], [None], [990.0]]
+    )
+    assert [len(t) for t in ticks] == [0, 0, 0, 1]
+    assert (ticks[3][0].previous, ticks[3][0].balance) == (1000.0, 990.0)
+
+
+def test_credit_baseline_is_tracked_per_account(tmp_path, monkeypatch):
+    ticks = _credit_events(tmp_path, monkeypatch, [[50.0, 80.0], [50.0, 70.0]])
+    assert [e.account["number"] for e in ticks[1]] == [2]
+    state = json.loads((tmp_path / "codex_autoswitch_state.json").read_text())
+    assert state["creditBalances"] == {"1": 50.0, "2": 70.0}
+
+
+def test_antigravity_does_not_watch_codex_credits(tmp_path, monkeypatch):
+    class Engine(AgyAutoSwitchEngine):
+        def _settings_root(self):
+            return self.switcher.backup_dir
+
+    ticks = _credit_events(tmp_path, monkeypatch, [[50.0], [10.0]], provider_cls=Engine)
+    assert ticks == [[], []]
