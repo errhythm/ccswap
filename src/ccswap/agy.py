@@ -895,24 +895,28 @@ class AgyAccountSwitcher:
                     self._persist_refresh(number, saved, refreshed)
         except (AgyError, OSError):
             return login
-        cleared = dict(cached, recovery=None, error=None, attemptedAt=None)
-        try:
-            self._write(self.backup_dir / f"usage-{number}.json", cleared)
-        except (AgyError, OSError):
+        if not self._clear_recovery_marker(number, cached):
             return login  # The credential now matches the copy, so the next pass clears the marker.
-        cached.update(cleared)
         parts = retained.relative_to(self.backup_dir).parts if retained.is_relative_to(self.backup_dir) else ()
         if len(parts) == 4 and parts[0].startswith("ccswap-agy-") and Path(*parts[1:]) == _RELATIVE_AUTH:
             shutil.rmtree(self.backup_dir / parts[0], ignore_errors=True)
         return login
 
-    def _reconcile_conflict(self, number: str, cached: dict, data: dict) -> None:
-        """Clear a refresh-conflict marker whose copy is the saved login.
+    def _clear_recovery_marker(self, number: str, cached: dict) -> bool:
+        """Persist the usage cache without its recovery marker; False if the write failed."""
+        cleared = dict(cached, recovery=None, error=None, attemptedAt=None)
+        try:
+            self._write(self.backup_dir / f"usage-{number}.json", cleared)
+        except (AgyError, OSError):
+            return False
+        cached.update(cleared)
+        return True
 
-        Before short-lived token fields stopped counting as durable, two refreshes
-        of the same grant were recorded as a conflict. A copy that matches the
-        saved login on every durable field has nothing to recover. The copy stays
-        on disk; any failure to read either side keeps the marker.
+    def _reconcile_conflict(self, number: str, cached: dict, data: dict) -> None:
+        """Clear a refresh-conflict marker whose copy matches the saved login.
+
+        Older releases recorded two refreshes of the same grant as a conflict.
+        The copy stays on disk; any failure to read either side keeps the marker.
         """
         recovery = cached["recovery"]
         if recovery is None or recovery["kind"] != "refresh-conflict":
@@ -922,14 +926,8 @@ class AgyAccountSwitcher:
             saved = self._saved(number, data)
         except (AgyError, OSError):
             return
-        if copy.email != saved.email or _durable_fields(copy.document) != _durable_fields(saved.document):
-            return
-        cleared = dict(cached, recovery=None, error=None, attemptedAt=None)
-        try:
-            self._write(self.backup_dir / f"usage-{number}.json", cleared)
-        except (AgyError, OSError):
-            return
-        cached.update(cleared)
+        if copy.email == saved.email and _durable_fields(copy.document) == _durable_fields(saved.document):
+            self._clear_recovery_marker(number, cached)
 
     def _usage_entry(self, number: str, cached: dict, credential: Credential | None,
                      active: bool, deadline: float | None,
