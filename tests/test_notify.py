@@ -333,3 +333,24 @@ def test_spend_alerts_are_included_in_default_events():
         )
     )
     assert [c[1]["event"] for c in rec.calls] == ["spend-active", "spend-increase"]
+
+
+def test_switch_blocked_on_two_accounts_both_sent():
+    from ccswap.autoswitch import SwitchBlockedEvent
+
+    def blocked(n: int) -> SwitchBlockedEvent:
+        return SwitchBlockedEvent(
+            active={"number": n, "email": f"{n}@example.com"},
+            used_pct=98.0,
+            gate="",
+            gate_pct=90.0,
+            reason="no-viable-target",
+            candidates=["#3 skip-live-session"],
+        )
+
+    n, rec = _notifier()
+    n.handle(blocked(1))
+    n.handle(blocked(2))
+    n.handle(blocked(1))
+    assert [c[2]["CCSWAP_EVENT"] for c in rec.calls] == ["switch-blocked"] * 2
+    assert rec.calls[0][2]["CCSWAP_TITLE"] == "Claude Code: Auto-switch blocked"
