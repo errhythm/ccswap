@@ -178,9 +178,12 @@ class CodexAutoSwitchEngine:
         The baseline lives in the state file, so a restart neither forgets a
         drop nor re-alerts an old one. A drop alerts and moves the baseline
         down; a rise (a top-up) moves it up silently; no reading keeps it.
+        It is keyed by slot and email, so a slot reused for another login
+        starts fresh. A dry run reports drops but never moves the baseline,
+        so the real engine still sees them.
         """
         balances = {
-            str(account.number): (account.email, balance)
+            f"{account.number}|{account.email}": (str(account.number), account.email, balance)
             for account in snapshot.accounts
             if (balance := _credit_balance(account.usage.last_good)) is not None
         }
@@ -191,15 +194,15 @@ class CodexAutoSwitchEngine:
             state = self._read_state()
             seen = state.get("creditBalances")
             seen = dict(seen) if isinstance(seen, dict) else {}
-            for number, (email, balance) in balances.items():
-                previous = seen.get(number)
+            for key, (number, email, balance) in balances.items():
+                previous = seen.get(key)
                 if (isinstance(previous, (int, float)) and not isinstance(previous, bool)
                         and balance < previous):
                     spent.append(CodexCreditsSpentEvent(
                         account=_ref(number, email), previous=float(previous), balance=balance,
                     ))
-                seen[number] = balance
-            if seen != state.get("creditBalances"):
+                seen[key] = balance
+            if not self.dry_run and seen != state.get("creditBalances"):
                 state["schemaVersion"] = STATE_SCHEMA_VERSION
                 state["creditBalances"] = seen
                 atomic_write_json(self.state_path, state)

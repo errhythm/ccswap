@@ -105,6 +105,7 @@ def _measurement(record: dict[str, Any], published_at: float) -> dict[str, Any]:
         }),
         "allowance": _fields(record.get("allowance"), {
             "remaining": _number, "limit": _number, "resetsAt": _iso_timestamp,
+            "limitReached": _boolean,
         }),
         "bankedResets": _fields(record.get("bankedResets"), {
             "count": _integer, "earliestExpiry": _iso_timestamp,
@@ -136,6 +137,7 @@ def _snapshot(entry: UsageEntry, published_at: float) -> dict[str, Any]:
         }),
         "allowance": _renamed(usage.get("credit_allowance"), {
             "remaining": "remaining", "limit": "limit", "resets_at": "resetsAt",
+            "limit_reached": "limitReached",
         }),
         "bankedResets": _renamed(usage.get("reset_credits"), {
             "available": "count", "expires_at": "earliestExpiry",
@@ -239,7 +241,8 @@ def read_usage(
         ("credits", "credits", {"hasCredits": "has_credits", "unlimited": "unlimited",
                                 "balance": "balance"}),
         ("allowance", "credit_allowance", {"remaining": "remaining", "limit": "limit",
-                                           "resetsAt": "resets_at"}),
+                                           "resetsAt": "resets_at",
+                                           "limitReached": "limit_reached"}),
         ("bankedResets", "reset_credits", {"count": "available",
                                            "earliestExpiry": "expires_at"}),
     ):

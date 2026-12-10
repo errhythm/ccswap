@@ -38,8 +38,8 @@ class FakeSwitcher:
         self.fetch_error = fetch_error
         self.fetches: list = []
 
-    def _usage_sequence(self):
-        return {"accounts": self.accounts}
+    def managed_accounts(self):
+        return self.accounts
 
     def current_account_number(self):
         return self.active
@@ -116,9 +116,44 @@ def test_unmanaged_login_fails_closed(tmp_path, accounts, active, words):
     assert words in decision.reason
 
 
-def test_trust_window_follows_the_auto_interval():
-    window = codex_gate.trust_window(AutoSwitchSettings(interval_seconds=120))
-    assert window == 120 + codex_gate.SERVE_TTL_S + 60
+def test_trust_window_follows_the_auto_interval_up_to_the_stale_limit():
+    assert codex_gate.trust_window(AutoSwitchSettings(interval_seconds=30)) == (
+        30 + codex_gate.SERVE_TTL_S + 60
+    )
+    assert codex_gate.trust_window(AutoSwitchSettings(interval_seconds=3600)) == (
+        codex_gate.STALE_OK_S
+    )
+
+
+def test_long_auto_interval_does_not_trust_an_old_snapshot(tmp_path):
+    fetched = UsageEntry(last_good=_usage(weekly=99), fetched_at=NOW, age_s=0.0)
+    switcher = FakeSwitcher(tmp_path, fetched=fetched)
+    with patch("ccswap.codex_usage_store.read_usage",
+               return_value=_stored(_usage(weekly=10), age=1800)):
+        decision = codex_gate.check(
+            switcher, AutoSwitchSettings(interval_seconds=3600), now=NOW
+        )
+    assert switcher.fetches == [{"1"}]
+    assert decision.code == 75
+
+
+@pytest.mark.parametrize(("allowance", "credits", "code"), [
+    ({"limit_reached": True}, {"has_credits": True, "balance": 5.0}, 75),
+    ({"remaining": 0.0, "limit": 500.0}, {"unlimited": True}, 75),
+    ({"remaining": 120.0, "limit": 500.0}, {"has_credits": True, "balance": 5.0}, 0),
+])
+def test_disk_snapshot_round_trip_decides_like_the_fetch(tmp_path, allowance, credits, code):
+    """What ``codex auto`` writes to usage-N.json and the gate reads back
+    must reach the same verdict as the live reading it came from."""
+    from ccswap.codex_usage_store import _snapshot, read_usage
+
+    usage = {"weekly": {"pct": 60.0}, "five_hour": {"pct": 5.0},
+             "credits": credits, "credit_allowance": allowance}
+    record = {"schemaVersion": 1, "number": 1, "slotGeneration": "g",
+              **_snapshot(UsageEntry(last_good=usage, fetched_at=NOW), NOW), "lastError": None}
+    (tmp_path / "usage-1.json").write_text(json.dumps(record))
+    entry = read_usage(tmp_path, "1", {"usageGeneration": "g"}, NOW)
+    assert codex_gate.decide(entry.last_good).code == codex_gate.decide(usage).code == code
 
 
 def _run_cli(argv, decision, capsys):
@@ -176,6 +211,15 @@ def test_override_logs_and_notifies_every_time_without_changing_the_exit(
     assert [e.kind for e in sent] == ["codex-credit-override"] * 2
     from ccswap import notify
     assert "codex-credit-override" not in notify._REPEATING
+
+
+def test_override_past_an_unknown_reading_is_recorded_too(temp_home, capsys):
+    from ccswap.paths import get_backup_root
+
+    code, _ = _run_cli(["--override"], codex_gate.decide(None), capsys)
+    assert code == 69
+    log = get_backup_root() / "codex" / codex_gate.OVERRIDE_LOG
+    assert json.loads(log.read_text())["reason"] == "no Codex quota reading"
 
 
 def test_override_on_an_allowed_launch_records_nothing(temp_home, capsys):

@@ -51,9 +51,9 @@ ccswap codex check --json    # {allowed, reason, account, weeklyUsed, fiveHourUs
 | 75 | The 5-hour or weekly window is at 98% or more, or the plan allowance is used up while the account has credits. Starting Codex now would spend credits. |
 | 69 | No fresh reading (the fetch failed, the reading has no quota windows), or the active login isn't a saved account. The gate fails closed; run `ccswap codex add` if no account is saved. |
 
-The check uses the active account's snapshot (below) when it is younger than `autoswitch.intervalSeconds` plus the 180-second serve window plus a minute, and otherwise fetches once. Run `ccswap auto` with `autoswitch.codex true` (or `--codex`) to keep that snapshot fresh, so launches decide without a network call.
+The check uses the active account's snapshot (below) when it is younger than `autoswitch.intervalSeconds` plus the 180-second serve window plus a minute, capped at 5 minutes, and otherwise fetches once. Run `ccswap auto` with `autoswitch.codex true` (or `--codex`) to keep that snapshot fresh, so launches decide without a network call.
 
-`--override` records a launch the user chose to make past a refusal: it appends a JSON line to `<backup>/codex/credit-overrides.log` and sends the `codex-credit-override` notification every time. It never changes the exit code; the caller decides to launch anyway.
+`--override` records a launch the user chose to make past a refusal (75 or 69): it appends a JSON line to `<backup>/codex/credit-overrides.log` and sends the `codex-credit-override` notification every time. It never changes the exit code; the caller decides to launch anyway.
 
 With `autoswitch.codex` on, `ccswap auto` also watches each account's credit balance and sends `codex-credits-spent` when it goes down, at most once an hour per account. A top-up raises the baseline without a notification. The baseline is kept in `codex_autoswitch_state.json`, so a restart neither misses a drop nor repeats an old one.
 
@@ -68,7 +68,7 @@ Each file has `schemaVersion: 1`, `number`, `email` and `planType` (the labels a
 | `fetchedAt` | Unix seconds at the start of the last successful fetch, or `null` before any success. |
 | `windows` | Available `weekly` and `fiveHour` objects with `usedPercent`, `windowMinutes` and optional `resetsAt` (UTC ISO 8601). Durations are 10080 and 300 minutes, following the client's existing window classification and legacy fallback when the API omits durations. |
 | `credits` | Available `hasCredits`, `unlimited` and numeric `balance` fields, or `null`. |
-| `allowance` | Available `remaining`, `limit` and `resetsAt` fields, or `null`. |
+| `allowance` | Available `remaining`, `limit`, `resetsAt` and `limitReached` fields, or `null`. |
 | `bankedResets` | Available `count` and `earliestExpiry` (UTC ISO 8601) fields, or `null`. |
 | `lastError` | The newest failed attempt newer than the retained successful attempt, otherwise `null`. Success wins at equal timestamps. For example, `{ "class": "CodexUsageError", "attemptedAt": 1800000061.0 }`, with Unix seconds for the failed attempt. Class labels use an explicit allowlist with `Exception` as the fallback; no exception message is saved. |
 

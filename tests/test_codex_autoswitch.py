@@ -625,18 +625,23 @@ def _with_balance(account: AccountSnapshot, balance) -> AccountSnapshot:
     return replace(account, usage=UsageEntry(last_good=usage))
 
 
-def _credit_events(tmp_path, monkeypatch, balances_per_tick, *, provider_cls=CodexAutoSwitchEngine):
+def _credit_events(tmp_path, monkeypatch, balances_per_tick, *,
+                   provider_cls=CodexAutoSwitchEngine, dry_runs=None, emails=None):
     """Tick once per balance list; return each tick's credits-spent events."""
     monkeypatch.setattr("ccswap.codex.is_codex_running", lambda: False)
     ticks = []
-    for balances in balances_per_tick:
-        switcher = FakeCodexSwitcher(tmp_path, tuple(
-            _with_balance(_account(str(n), 10, active=n == 1), balance)
-            for n, balance in enumerate(balances, start=1)
-        ))
+    for tick, balances in enumerate(balances_per_tick):
+        accounts = []
+        for n, balance in enumerate(balances, start=1):
+            account = _with_balance(_account(str(n), 10, active=n == 1), balance)
+            if emails is not None:
+                account = replace(account, email=emails[tick])
+            accounts.append(account)
+        switcher = FakeCodexSwitcher(tmp_path, tuple(accounts))
         events = []
         # A fresh engine each tick: the baseline must survive a restart.
-        provider_cls(switcher, AutoSwitchSettings(), events.append, clock=lambda: 1_000).tick()
+        provider_cls(switcher, AutoSwitchSettings(), events.append, clock=lambda: 1_000,
+                     dry_run=bool(dry_runs and dry_runs[tick])).tick()
         ticks.append([e for e in events if e.kind == "codex-credits-spent"])
     return ticks
 
@@ -666,7 +671,26 @@ def test_credit_baseline_is_tracked_per_account(tmp_path, monkeypatch):
     ticks = _credit_events(tmp_path, monkeypatch, [[50.0, 80.0], [50.0, 70.0]])
     assert [e.account["number"] for e in ticks[1]] == [2]
     state = json.loads((tmp_path / "codex_autoswitch_state.json").read_text())
-    assert state["creditBalances"] == {"1": 50.0, "2": 70.0}
+    assert state["creditBalances"] == {"1|1@example.com": 50.0, "2|2@example.com": 70.0}
+
+
+def test_dry_run_reports_a_drop_but_leaves_the_baseline_for_the_real_engine(
+    tmp_path, monkeypatch
+):
+    ticks = _credit_events(
+        tmp_path, monkeypatch, [[100.0], [90.0], [90.0]], dry_runs=[False, True, False]
+    )
+    # The dry run prints the drop; the real engine after it still alerts.
+    assert [len(t) for t in ticks] == [0, 1, 1]
+    state = json.loads((tmp_path / "codex_autoswitch_state.json").read_text())
+    assert state["creditBalances"] == {"1|1@example.com": 90.0}
+
+
+def test_reused_slot_starts_a_fresh_baseline(tmp_path, monkeypatch):
+    ticks = _credit_events(
+        tmp_path, monkeypatch, [[500.0], [20.0]], emails=["old@example.com", "new@example.com"]
+    )
+    assert ticks == [[], []]
 
 
 def test_antigravity_does_not_watch_codex_credits(tmp_path, monkeypatch):

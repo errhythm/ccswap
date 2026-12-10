@@ -71,7 +71,7 @@ def test_both_run_loops_refuse_and_release(tmp_path: Path, monkeypatch):
 def test_ccswap_auto_reports_a_busy_antigravity_engine_and_carries_on():
     engine = MagicMock()
     engine.claim.side_effect = LockError("Another Antigravity auto-switch is already running.")
-    cli._run_agy_loop(engine)
+    cli._run_side_loop(engine)
     engine.run_loop.assert_not_called()
     (event,), _ = engine.on_event.call_args
     assert isinstance(event, ErrorEvent) and not event.transient

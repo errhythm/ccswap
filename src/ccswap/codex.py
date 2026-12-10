@@ -207,6 +207,10 @@ class CodexAccountSwitcher:
         data["lastUpdated"] = _timestamp()
         self._write_json(self.sequence_file, data)
 
+    def managed_accounts(self) -> dict[str, dict[str, Any]]:
+        """Saved accounts by slot number, as ``sequence.json`` lists them."""
+        return self._usage_sequence()["accounts"]
+
     def _usage_sequence(self) -> dict[str, Any]:
         """Assign legacy slots a non-secret generation before capturing usage."""
         data = self._read_sequence()

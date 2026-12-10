@@ -25,7 +25,7 @@ from pathlib import Path
 from typing import ClassVar
 
 from ccswap.autoswitch import AutoSwitchEvent, QuotaDisplay
-from ccswap.usage_store import SERVE_TTL_S
+from ccswap.usage_store import SERVE_TTL_S, STALE_OK_S
 
 EXIT_ALLOW = 0
 EXIT_REFUSE = 75
@@ -134,8 +134,10 @@ def decide(usage: dict | None, *, account: dict | None = None,
 def trust_window(settings) -> float:
     """How old a reading may be and still decide: ``ccswap auto`` refreshes
     it every ``autoswitch.intervalSeconds``, and a fetch is served for
-    ``SERVE_TTL_S``; a minute more absorbs a slow tick."""
-    return float(settings.interval_seconds) + SERVE_TTL_S + 60.0
+    ``SERVE_TTL_S``; a minute more absorbs a slow tick. Never longer than
+    ``STALE_OK_S``, the age the switch engine itself stops trusting: a
+    long auto interval must not let a 2% margin ride on an hour-old reading."""
+    return min(float(settings.interval_seconds) + SERVE_TTL_S + 60.0, STALE_OK_S)
 
 
 def check(switcher, settings, *, now: float | None = None) -> GateDecision:
@@ -145,7 +147,7 @@ def check(switcher, settings, *, now: float | None = None) -> GateDecision:
 
     now = time.time() if now is None else now
     try:
-        accounts = switcher._usage_sequence()["accounts"]
+        accounts = switcher.managed_accounts()
         active = switcher.current_account_number()
     except Exception as exc:  # an unreadable store fails closed
         return GateDecision(EXIT_UNAVAILABLE, f"cannot read Codex accounts: {exc}")
@@ -181,8 +183,9 @@ def check(switcher, settings, *, now: float | None = None) -> GateDecision:
 
 
 def record_override(switcher, decision: GateDecision, *, now: float | None = None) -> None:
-    """Log and announce a launch past the guard. Never raises: the user
-    asked for the launch, and a full disk must not block it."""
+    """Log and announce a launch past a refusal (75) or an unknown (69).
+    Never raises: the user asked for the launch, and a full disk must not
+    block it."""
     from ccswap.notify import EventNotifier
 
     now = time.time() if now is None else now

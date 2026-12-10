@@ -1475,7 +1475,7 @@ def _codex_command(argv: list[str]) -> None:
             from ccswap.settings import load_settings
 
             decision = codex_gate.check(switcher, load_settings(switcher.backup_dir))
-            if args.override and decision.code == codex_gate.EXIT_REFUSE:
+            if args.override and not decision.allowed:
                 codex_gate.record_override(switcher, decision)
             if args.json:
                 print(json.dumps(decision.to_json()))
@@ -1664,8 +1664,8 @@ def _emit_line(line: str) -> None:
         sys.stdout.flush()
 
 
-# How long shutdown waits quietly before saying it is waiting on Antigravity.
-_AGY_STOP_GRACE_S = 0.5
+# How long shutdown waits quietly before saying it is waiting on a side engine.
+_SIDE_STOP_GRACE_S = 0.5
 
 
 def _claim_or_exit(engine, json_output: bool) -> None:
@@ -1683,48 +1683,48 @@ def _claim_or_exit(engine, json_output: bool) -> None:
         sys.exit(0)
 
 
-def _claimed(agy_engine) -> bool:
-    """Whether the Antigravity engine got its lock; a busy one is reported
-    and skipped, so Claude switching keeps running."""
+def _claimed(side_engine) -> bool:
+    """Whether a side engine (Antigravity, Codex) got its lock; a busy one
+    is reported and skipped, so Claude switching keeps running."""
     from ccswap.autoswitch import ErrorEvent
 
     try:
-        agy_engine.claim()
+        side_engine.claim()
     except LockError as e:
-        agy_engine.on_event(ErrorEvent(message=str(e), transient=False))
+        side_engine.on_event(ErrorEvent(message=str(e), transient=False))
         return False
     return True
 
 
-def _run_agy_loop(agy_engine) -> None:
-    """The Antigravity loop in its thread (see :func:`_claimed`)."""
-    if _claimed(agy_engine):
-        agy_engine.run_loop()
+def _run_side_loop(side_engine) -> None:
+    """A side engine's loop in its thread (see :func:`_claimed`)."""
+    if _claimed(side_engine):
+        side_engine.run_loop()
 
 
-def _stop_agy_thread(
-    agy_engine, agy_thread, json_output: bool = False, label: str = "Antigravity"
+def _stop_side_thread(
+    side_engine, side_thread, json_output: bool = False, label: str = "Antigravity"
 ) -> None:
-    """Stop the Antigravity loop and wait for its in-flight tick.
+    """Stop a side engine's loop and wait for its in-flight tick.
 
     A tick can be mid-way through `switch_to` moving the native login, or
-    holding the Antigravity lock for a `/usage` read. Exiting under it would
+    holding the provider lock for a `/usage` read. Exiting under it would
     kill that work at an arbitrary point, so shutdown waits for the tick to
     return. run_loop checks the stop flag before every tick, so the join ends
     as soon as the current tick does.
     """
-    if agy_thread is None:
+    if side_thread is None:
         return
-    agy_engine.stop()
-    agy_thread.join(timeout=_AGY_STOP_GRACE_S)
-    if agy_thread.is_alive():
+    side_engine.stop()
+    side_thread.join(timeout=_SIDE_STOP_GRACE_S)
+    if side_thread.is_alive():
         # A /usage read can take up to a minute; say so instead of looking hung.
         note = dimmed(f"Waiting for the {label} check to finish. Ctrl-C again quits now.")
         if json_output:
             print(note, file=sys.stderr, flush=True)
         else:
             _emit_line(note)
-        agy_thread.join()
+        side_thread.join()
 
 
 def _auto_command(argv: list[str]) -> None:
@@ -2031,7 +2031,7 @@ Defaults live in settings.json in the backup root; flags override them.
             # provider lock for up to a minute and must not delay Claude.
             # Carry this invocation's quota direction into its output.
             thread = threading.Thread(
-                target=contextvars.copy_context().run, args=(_run_agy_loop, side),
+                target=contextvars.copy_context().run, args=(_run_side_loop, side),
                 name=name, daemon=True,
             )
             thread.start()
@@ -2042,7 +2042,7 @@ Defaults live in settings.json in the backup root; flags override them.
             for side, thread, label in side_threads:
                 side.stop()  # stop every loop first so the waits overlap
             for side, thread, label in side_threads:
-                _stop_agy_thread(side, thread, args.json, label)
+                _stop_side_thread(side, thread, args.json, label)
         sys.exit(code)
     except ClaudeSwitchError as e:
         if args.json:
