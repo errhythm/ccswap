@@ -148,13 +148,18 @@ def _read_staged_baseline_digest(path: Path, email: str) -> str | None:
     return digest if isinstance(digest, str) and digest else None
 
 
+# Every refresh rewrites these; expires_in drifts by a second between two
+# refreshes of the same grant, so it must not count as a durable difference.
+_SHORT_LIVED_TOKEN_FIELDS = ("access_token", "expiry", "expires_in")
+
+
 def _durable_fields(document: dict) -> dict:
-    """Return credential fields excluding short-lived access token and expiry."""
+    """Return credential fields excluding the short-lived access token and its lifetime."""
     durable = dict(document)
     token = document.get("token")
     if isinstance(token, dict):
         durable["token"] = {key: value for key, value in token.items()
-                            if key not in ("access_token", "expiry")}
+                            if key not in _SHORT_LIVED_TOKEN_FIELDS}
     return durable
 
 
@@ -238,8 +243,11 @@ def parse_usage(document: dict) -> dict:
                 raise ValueError
             for bucket in buckets:
                 fraction = bucket["remaining_fraction"]
-                window, reset = bucket["window"], bucket["reset_time"]
+                window, reset = bucket["window"], bucket.get("reset_time")
                 bucket_id, bucket_name = bucket["id"], bucket["name"]
+                # A full, untouched bucket reports no reset time; it constrains nothing.
+                if reset is None and fraction == 1 and not isinstance(fraction, bool):
+                    continue
                 if (
                     isinstance(fraction, bool)
                     or not isinstance(fraction, (int, float))
@@ -887,16 +895,39 @@ class AgyAccountSwitcher:
                     self._persist_refresh(number, saved, refreshed)
         except (AgyError, OSError):
             return login
-        cleared = dict(cached, recovery=None, error=None, attemptedAt=None)
-        try:
-            self._write(self.backup_dir / f"usage-{number}.json", cleared)
-        except (AgyError, OSError):
+        if not self._clear_recovery_marker(number, cached):
             return login  # The credential now matches the copy, so the next pass clears the marker.
-        cached.update(cleared)
         parts = retained.relative_to(self.backup_dir).parts if retained.is_relative_to(self.backup_dir) else ()
         if len(parts) == 4 and parts[0].startswith("ccswap-agy-") and Path(*parts[1:]) == _RELATIVE_AUTH:
             shutil.rmtree(self.backup_dir / parts[0], ignore_errors=True)
         return login
+
+    def _clear_recovery_marker(self, number: str, cached: dict) -> bool:
+        """Persist the usage cache without its recovery marker; False if the write failed."""
+        cleared = dict(cached, recovery=None, error=None, attemptedAt=None)
+        try:
+            self._write(self.backup_dir / f"usage-{number}.json", cleared)
+        except (AgyError, OSError):
+            return False
+        cached.update(cleared)
+        return True
+
+    def _reconcile_conflict(self, number: str, cached: dict, data: dict) -> None:
+        """Clear a refresh-conflict marker whose copy matches the saved login.
+
+        Older releases recorded two refreshes of the same grant as a conflict.
+        The copy stays on disk; any failure to read either side keeps the marker.
+        """
+        recovery = cached["recovery"]
+        if recovery is None or recovery["kind"] != "refresh-conflict":
+            return
+        try:
+            copy = Credential.parse(_json_file(Path(recovery["path"])))
+            saved = self._saved(number, data)
+        except (AgyError, OSError):
+            return
+        if copy.email == saved.email and _durable_fields(copy.document) == _durable_fields(saved.document):
+            self._clear_recovery_marker(number, cached)
 
     def _usage_entry(self, number: str, cached: dict, credential: Credential | None,
                      active: bool, deadline: float | None,
@@ -1005,6 +1036,7 @@ class AgyAccountSwitcher:
                 account, cached = data["accounts"][number], caches[number]
                 credential = None
                 login = self._reconcile_interrupted(number, cached, data, login=login, active=active)
+                self._reconcile_conflict(number, cached, data)
                 if cached["recovery"] is None:
                     saved = self._saved(number, data)
                     credential = login.credential if number == active and login else saved
@@ -1288,8 +1320,13 @@ class AgyAccountSwitcher:
                     candidate = candidates[0]
                     for other in candidates[1:]:
                         if _durable_fields(other.document) != _durable_fields(candidate.document):
+                            # Keep aside a copy the saved login lacks: one that merely
+                            # matches it would read as a false conflict and be cleared.
+                            kept = other
+                            if _durable_fields(other.document) == _durable_fields(credential.document):
+                                kept = candidate
                             recovery = self.backup_dir / f"refresh-conflict-{number}-{time.time_ns()}.json"
-                            self._write(recovery, other.document)
+                            self._write(recovery, kept.document)
                             raise _RecoveryRequired(
                                 UsageRecovery("refresh-conflict", str(recovery.absolute()))
                             )

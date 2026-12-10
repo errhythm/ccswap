@@ -9460,3 +9460,119 @@ def test_spend_alert_ignores_a_pre_reset_reading_older_than_the_baseline(temp_ho
     engine._check_spend_alerts({"1": spend(0.0)}, entries={"1": UsageEntry(last_good=spend(0.0), fetched_at=300.0)})
     engine._check_spend_alerts({"1": spend(40.0)}, entries={"1": UsageEntry(last_good=spend(40.0), fetched_at=100.0)})
     assert not [e for e in events if isinstance(e, SpendAlertEvent)]
+
+
+class TestSwitchBlockedAlert:
+    """Over its line with nowhere to go, the active account raises an alert."""
+
+    def _two(self, temp_home: Path, **kw) -> EngineHarness:
+        h = EngineHarness(temp_home, **kw)
+        h.seed(1, "one@example.com")
+        h.seed(2, "two@example.com")
+        h.make_live("two@example.com", 2)
+        return h
+
+    def _notify(self, h: EngineHarness, events: str | None = None) -> list:
+        from ccswap.settings import set_setting
+
+        set_setting(h.switcher.backup_dir, "notify.command", "true")
+        if events is not None:
+            set_setting(h.switcher.backup_dir, "notify.events", events)
+        h.engine = h._make_engine()
+        sent: list = []
+        h.engine._notifier._runner = lambda cmd, payload, env: sent.append(
+            env["CCSWAP_EVENT"]
+        ) or 0
+        h.engine._notifier._background = False
+        h.engine._notifier._clock = h.clock
+        return sent
+
+    def _blocked(self, h: EngineHarness) -> list:
+        return [e for e in h.events if e.kind == "switch-blocked"]
+
+    def _live_session_on_one(self, h: EngineHarness):
+        return patch.object(
+            h.switcher,
+            "live_session_pids_for",
+            side_effect=lambda num, email: [4242] if num == "1" else [],
+        )
+
+    def test_live_session_peer_names_account_usage_and_cause(self, temp_home):
+        h = self._two(temp_home)
+        with self._live_session_on_one(h):
+            outcome = h.tick_with_usage({"1": _usage(10), "2": _usage(98)})
+        assert outcome is TickOutcome.BLOCKED
+        [event] = self._blocked(h)
+        message = event.human()
+        assert "Account-2" in message
+        assert "98%" in message
+        assert "in use by a live session" in message
+
+    def test_same_condition_within_the_hour_notifies_once(self, temp_home):
+        h = self._two(temp_home)
+        sent = self._notify(h)
+        with self._live_session_on_one(h):
+            h.tick_with_usage({"1": _usage(10), "2": _usage(98)})
+            h.clock.advance(59 * 60)
+            h.tick_with_usage({"1": _usage(10), "2": _usage(98)})
+        assert len(self._blocked(h)) == 2
+        assert sent.count("switch-blocked") == 1
+
+    def test_below_threshold_with_no_viable_target_stays_silent(self, temp_home):
+        # consume-first looks for a target below the threshold; the only
+        # sooner-resetting peer is held by a live session.
+        h = self._two(temp_home, strategy="consume-first")
+        with self._live_session_on_one(h):
+            outcome = h.tick_with_usage({
+                "1": _usage7(10, 10, _R_SOON),
+                "2": _usage7(85, 40, _R_LATER),
+            })
+        assert outcome is TickOutcome.BLOCKED
+        reasons = [e.reason for e in h.events if isinstance(e, NoSwitchEvent)]
+        assert reasons == ["no-viable-target"]
+        assert self._blocked(h) == []
+
+    def test_peer_with_unreadable_usage_alerts(self, temp_home):
+        h = self._two(temp_home)
+        h.tick_with_usage({"1": None, "2": _usage(98)})
+        [event] = self._blocked(h)
+        assert event.reason == "no-comparison"
+        assert event.candidates == ["#1 usage-unknown"]
+
+    def test_peer_failing_hysteresis_alerts(self, temp_home):
+        h = self._two(temp_home)
+        h.tick_with_usage({"1": _usage(88), "2": _usage(95)})
+        [event] = self._blocked(h)
+        assert event.reason == "no-qualifying-candidate"
+
+    def test_every_peer_quarantined_alerts(self, temp_home):
+        h = self._two(temp_home)
+        h.engine._quarantine("1", "one@example.com", "invalid_grant")
+        h.tick_with_usage({"1": _usage(10), "2": _usage(95)})
+        [event] = self._blocked(h)
+        assert event.reason == "no-candidates"
+
+    def test_per_gate_override_trips_the_alert(self, temp_home):
+        # 5h at 85% is under the shared 90% line but over its own 80% gate.
+        h = self._two(temp_home, threshold_5h=80.0)
+        with self._live_session_on_one(h):
+            outcome = h.tick_with_usage({"1": _windows(10, 10), "2": _windows(85, 10)})
+        assert outcome is TickOutcome.BLOCKED
+        [event] = self._blocked(h)
+        assert event.reason == "no-viable-target"
+
+    def test_systemic_freshen_failure_reports_error_only(self, temp_home):
+        h = self._two(temp_home)
+        with patch.object(h.engine, "_freshen_target", return_value="store-unmirrored"):
+            outcome = h.tick_with_usage({"1": _usage(10), "2": _usage(98)})
+        assert outcome is TickOutcome.ERROR
+        assert "error" in h.kinds()
+        assert self._blocked(h) == []
+
+    def test_unselected_kind_is_emitted_but_not_sent(self, temp_home):
+        h = self._two(temp_home)
+        sent = self._notify(h, events="switch,error")
+        with self._live_session_on_one(h):
+            h.tick_with_usage({"1": _usage(10), "2": _usage(98)})
+        assert len(self._blocked(h)) == 1
+        assert sent == []

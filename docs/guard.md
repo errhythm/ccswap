@@ -29,9 +29,26 @@ ccswap guard serve            # Ctrl-C to stop
 | `ccswap guard serve [--host H] [--port P] [--debug]` | Run the proxy in the foreground |
 | `ccswap guard install [--host H] [--port P]` | Install and start the launchd service (macOS) |
 | `ccswap guard uninstall` | Stop and remove the service |
-| `ccswap guard status [--json]` | Whether the service and proxy are up, with forwarded, blocked and tripped counts |
+| `ccswap guard status [--json]` | Whether the service and proxy are up, with forwarded, blocked and tripped counts, the block threshold, and [coverage](#check-coverage) |
 
 To stop using it, run `ccswap guard uninstall` **and** remove `ANTHROPIC_BASE_URL`. If the variable stays set while the guard is down, Claude Code can't connect at all.
+
+## Check coverage
+
+`ccswap guard status` also says whether Claude Code actually goes through the guard. It reads `env.ANTHROPIC_BASE_URL` from the same settings files the startup check reads (`~/.claude/settings.json`, `settings.local.json`, the current folder's `.claude/` settings, then managed settings; the last one that sets it wins):
+
+- `routed`: the effective value is this guard.
+- `conflict`: it points at another gateway.
+- `not routed`: nothing sets it. The output shows the line to add to `~/.claude/settings.json`.
+
+When no settings file sets it, the `ANTHROPIC_BASE_URL` exported in the shell running `status` is the effective value. When a settings file does set it and the shell has a different, non-guard value, that is reported too. A URL with a malformed port never counts as the guard.
+
+On macOS it also reads `~/Library/LaunchAgents/*.plist` (read-only, skipping disabled jobs and files it can't parse) and lists:
+
+- jobs that run the Claude Code binary directly (a `.../claude` path, or `claude -p` in a shell command) instead of through `claude-auto` or `ccswap run`. They're still covered by the settings file, but don't get account auto-pick.
+- jobs that bypass the guard: they set their own `ANTHROPIC_BASE_URL`, or pass `--setting-sources ""`, which skips the user settings that route through the guard.
+
+`--json` adds all of this under a `coverage` key. The other keys and the exit code are unchanged.
 
 ## When it blocks
 
@@ -53,6 +70,10 @@ The guard reacts after the fact. The first paid request is already billed by the
 The guard matches each request's token to a saved ccswap account: the account's backup, the previous backup, its `ccswap run` session profile and the active login. A message request whose token matches none of them gets a 403, because the guard can't tell which account would be billed. Other endpoints pass through, and so does everything when `guard.blockExtraUsage` is off.
 
 You'll see the 403 right after `claude /login` to an account you haven't added. Run `ccswap add` and retry. If the account is already added, check the guard can read its credentials (on macOS, that the Keychain is unlocked). The guard rescans credentials at once when it sees a new token, and at most every 10 seconds for a token it has already failed to match.
+
+An API key (`sk-ant-...`) that isn't a saved account is forwarded unchanged instead of refused. API-key usage is billed to the key's API organization, never to a subscription's extra usage, so there is nothing for the guard to block. This keeps scripts and tools that bring their own `ANTHROPIC_API_KEY` working when they inherit `ANTHROPIC_BASE_URL` from Claude Code. The guard logs each such key once, at info level and by hash only. An OAuth token it can't match still gets the 403, since it may be a subscription login you haven't added.
+
+If the active account switches while the guard is rescanning credentials, the scan can't tell which account the active token belongs to. The guard answers that request with a retryable 503 and `Retry-After` instead of a 403, and the retry resolves once the switch has finished.
 
 `credentials.backend` is read when the guard starts, so restart the guard after changing it.
 

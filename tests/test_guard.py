@@ -1027,6 +1027,11 @@ def test_guard_returns_retryable_503_on_unreadable_store_and_recovers_next_reque
         err1 = json.loads(b1)
         assert err1["error"]["type"] == "api_error"
         assert len(ustate.calls) == 0
+        # An API-key-shaped token can't be ruled out as a managed API-key slot
+        # while the store is unreadable, so it is held back too, not forwarded.
+        s_key, _, _ = _req(px_port, "POST", "/v1/messages", token="sk-ant-api03-maybe-managed", body=b"{}")
+        assert s_key == 503
+        assert len(ustate.calls) == 0
 
         # Once Keychain recovers, immediate retry succeeds (negative miss was NOT cached).
         keychain_down["down"] = False
@@ -1212,3 +1217,244 @@ def test_session_keychain_failure_arms_shared_backoff_for_the_scan(tmp_path: Pat
     assert unavailable is True
     # One stalled session read per scan (initial + one retry), not one per profile.
     assert reads["n"] == 2
+
+
+def test_unmapped_api_key_is_forwarded_and_unmapped_oauth_token_refused(proxy_env, caplog):
+    port, ustate, gstate, _, _ = proxy_env
+    api_key = "sk-ant-api03-unmanaged-project-key"
+    with caplog.at_level("INFO", logger="ccswap.guard"):
+        s1, h1, _ = _req(port, "POST", "/v1/messages", token=api_key, body=b"{}")
+        s2, _, _ = _req(port, "POST", "/v1/messages", token=api_key, body=b"{}")
+    assert (s1, s2) == (200, 200)
+    assert "x-ccswap-guard-refused" not in h1
+    assert [c[2] for c in ustate.calls] == [f"Bearer {api_key}"] * 2
+    assert gstate.forwarded_requests == 2
+    forwarded_logs = [r for r in caplog.records if "API key" in r.getMessage()]
+    assert len(forwarded_logs) == 1
+    assert forwarded_logs[0].levelname == "INFO"
+    assert api_key not in caplog.text
+
+    s3, h3, _ = _req(port, "POST", "/v1/messages", token="sk-ant-oat01-unregistered", body=b"{}")
+    assert s3 == 403
+    assert h3["x-ccswap-guard-refused"] == "true"
+    assert len(ustate.calls) == 2
+
+
+def test_active_identity_change_mid_scan_returns_503_then_resolves(tmp_path: Path, monkeypatch):
+    from types import SimpleNamespace
+
+    ustate = _UpstreamState()
+    upstream = ThreadingHTTPServer(("127.0.0.1", 0), _make_upstream(ustate))
+    up_port = upstream.server_address[1]
+    threading.Thread(target=upstream.serve_forever, daemon=True).start()
+
+    resolver = _resolver_with_accounts(tmp_path)
+    resolver._retry_delay_s = 0.0
+    creds = lambda tok: json.dumps({"claudeAiOauth": {"accessToken": tok, "refreshToken": "r"}})
+    store = resolver._store
+    backups = {"1": creds("tok-alice"), "2": creds("tok-bob-old")}
+    monkeypatch.setattr(
+        store, "_read_account_credentials", lambda slot, email, failed=None, *, cached=False: backups[slot]
+    )
+    monkeypatch.setattr(store, "_read_previous_backup", lambda slot, email, failed=None: "")
+    monkeypatch.setattr(
+        store,
+        "_read_active_credentials",
+        lambda: SimpleNamespace(value=creds("tok-bob-new"), degraded=False, keychain_unavailable=False),
+    )
+    alice, bob = ("alice@example.com", "org-1"), ("bob@example.com", "org-2")
+    switching = {"on": True, "reads": 0}
+
+    def identity():
+        # Mid-switch, .claude.json flips between reads; afterwards it settles on Bob.
+        switching["reads"] += 1
+        if switching["on"]:
+            return alice if switching["reads"] % 2 else bob
+        return bob
+
+    monkeypatch.setattr(guard, "_read_active_claude_identity", identity)
+
+    gstate = guard.GuardState(block_extra_usage=True, block_threshold=98.0)
+    proxy = ThreadingHTTPServer(
+        ("127.0.0.1", 0),
+        guard.make_handler(
+            gstate,
+            upstream_url=f"http://127.0.0.1:{up_port}",
+            resolve_account=resolver.resolve,
+        ),
+    )
+    px_port = proxy.server_address[1]
+    threading.Thread(target=proxy.serve_forever, daemon=True).start()
+    try:
+        s1, h1, _ = _req(px_port, "POST", "/v1/messages", token="tok-bob-new", body=b"{}")
+        assert s1 == 503
+        assert int(h1["retry-after"]) >= 1
+        assert ustate.calls == []
+
+        switching["on"] = False
+        s2, _, _ = _req(px_port, "POST", "/v1/messages", token="tok-bob-new", body=b"{}")
+        assert s2 == 200
+        assert len(ustate.calls) == 1
+    finally:
+        proxy.shutdown()
+        proxy.server_close()
+        upstream.shutdown()
+        upstream.server_close()
+
+
+def _write_settings(path: Path, base_url: str) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(json.dumps({"env": {"ANTHROPIC_BASE_URL": base_url}}), encoding="utf-8")
+
+
+def _coverage(config_home: Path, env: dict[str, str] | None = None) -> dict:
+    return guard.coverage_report(
+        "127.0.0.1", 8318, env=env or {}, claude_config_home=config_home,
+        launch_agents_dir=config_home / "no-launch-agents",
+    )
+
+
+def test_coverage_reports_routed_from_settings_or_settings_local(tmp_path: Path):
+    _write_settings(tmp_path / "settings.json", "http://127.0.0.1:8318")
+    cov = _coverage(tmp_path)
+    assert cov["routing"] == "routed"
+    assert cov["baseUrl"] == "http://127.0.0.1:8318"
+
+    (tmp_path / "settings.json").unlink()
+    _write_settings(tmp_path / "settings.local.json", "http://localhost:8318")
+    cov = _coverage(tmp_path)
+    assert cov["routing"] == "routed"
+    assert "settings.local.json" in cov["source"]
+
+
+def test_coverage_reports_not_routed_and_conflict(tmp_path: Path):
+    cov = _coverage(tmp_path)
+    assert cov["routing"] == "not-routed"
+    assert cov["baseUrl"] is None
+
+    _write_settings(tmp_path / "settings.json", "https://gateway.corp.internal")
+    cov = _coverage(tmp_path)
+    assert cov["routing"] == "conflict"
+    assert cov["baseUrl"] == "https://gateway.corp.internal"
+    # Same answer the install-time check gives for this file.
+    assert guard.detect_conflicting_base_url(
+        "127.0.0.1", 8318, env={}, claude_config_home=tmp_path
+    ) == (cov["source"], cov["baseUrl"])
+
+
+def test_coverage_reports_shell_override_over_routed_settings(tmp_path: Path):
+    _write_settings(tmp_path / "settings.json", "http://127.0.0.1:8318")
+    cov = _coverage(tmp_path, env={"ANTHROPIC_BASE_URL": "https://elsewhere.example"})
+    assert cov["routing"] == "routed"
+    assert cov["shellOverride"] == "https://elsewhere.example"
+    assert _coverage(tmp_path, env={"ANTHROPIC_BASE_URL": "http://127.0.0.1:8318"})["shellOverride"] is None
+
+
+def test_coverage_uses_the_shell_value_when_settings_are_unset(tmp_path: Path):
+    cov = _coverage(tmp_path, env={"ANTHROPIC_BASE_URL": "http://127.0.0.1:8318"})
+    assert cov["routing"] == "routed"
+    assert cov["source"] == "environment variable ANTHROPIC_BASE_URL"
+    assert cov["shellOverride"] is None
+
+    cov = _coverage(tmp_path, env={"ANTHROPIC_BASE_URL": "https://elsewhere.example"})
+    assert cov["routing"] == "conflict"
+    assert cov["baseUrl"] == "https://elsewhere.example"
+    assert cov["shellOverride"] is None
+
+
+def test_malformed_base_url_port_is_a_bypass_not_a_crash(tmp_path: Path):
+    assert guard._is_guard_url("http://localhost:bad", "127.0.0.1", 8318) is False
+    agents = tmp_path / "agents"
+    _write_plist(
+        agents, "com.example.badurl",
+        ProgramArguments=["/usr/local/bin/claude", "-p", "hi"],
+        EnvironmentVariables={"ANTHROPIC_BASE_URL": "http://localhost:bad"},
+    )
+    findings = guard.scan_launch_agents(agents, "127.0.0.1", 8318)
+    assert [f["bypass"] for f in findings] == ["sets ANTHROPIC_BASE_URL=http://localhost:bad"]
+    _write_settings(tmp_path / "settings.json", "http://localhost:bad")
+    assert _coverage(tmp_path)["routing"] == "conflict"
+
+
+def _write_plist(directory: Path, label: str, **fields) -> None:
+    import plistlib
+
+    directory.mkdir(parents=True, exist_ok=True)
+    with (directory / f"{label}.plist").open("wb") as fh:
+        plistlib.dump({"Label": label, **fields}, fh)
+
+
+def test_launch_agent_scan_flags_direct_claude_and_bypasses(tmp_path: Path):
+    agents = tmp_path / "LaunchAgents"
+    _write_plist(agents, "com.x.tincan", ProgramArguments=[
+        "/usr/local/bin/tincan", "watch", "--claude", "/Users/x/.local/bin/claude",
+    ])
+    _write_plist(agents, "com.x.osc-status", ProgramArguments=[
+        "/bin/zsh", "-lc", "cd ~/work && claude -p '/osc-status' --model opus",
+    ])
+    _write_plist(agents, "com.x.auto", ProgramArguments=[
+        "/bin/zsh", "-lc", '"$HOME/bin/claude-auto" -p "/osc-status"',
+    ])
+    _write_plist(agents, "com.x.gateway", ProgramArguments=[
+        "/bin/zsh", "-lc", '"$HOME/bin/claude-auto" -p hi',
+    ], EnvironmentVariables={"ANTHROPIC_BASE_URL": "https://gw.example"})
+    _write_plist(agents, "com.x.nosettings", ProgramArguments=[
+        "/bin/zsh", "-lc", "ccswap run -- -p hi --setting-sources \"\"",
+    ])
+    _write_plist(agents, "com.x.disabled", Disabled=True, ProgramArguments=["/opt/bin/claude", "-p", "x"])
+    (agents / "com.x.broken.plist").write_bytes(b"not a plist \x00\x01")
+    _write_plist(agents, "com.x.unrelated", ProgramArguments=["/usr/bin/true"])
+    _write_plist(agents, "com.x.other-gateway", ProgramArguments=["/opt/bin/proxy-daemon"],
+                 EnvironmentVariables={"ANTHROPIC_BASE_URL": "https://gw.example"})
+
+    found = {a["label"]: a for a in guard.scan_launch_agents(agents)}
+    assert set(found) == {"com.x.tincan", "com.x.osc-status", "com.x.gateway", "com.x.nosettings"}
+    assert found["com.x.tincan"]["noAutoPick"] is True
+    assert found["com.x.osc-status"]["noAutoPick"] is True
+    assert found["com.x.gateway"]["noAutoPick"] is False
+    assert "https://gw.example" in found["com.x.gateway"]["bypass"]
+    assert found["com.x.nosettings"]["noAutoPick"] is False
+    assert "--setting-sources" in found["com.x.nosettings"]["bypass"]
+    assert found["com.x.tincan"]["bypass"] is None
+    assert found["com.x.tincan"]["plist"].endswith("com.x.tincan.plist")
+
+
+def _status_health() -> dict:
+    return {
+        "ok": True, "blockExtraUsage": True, "blockThreshold": 98.0,
+        "forwardedRequests": 3, "blockedRequests": 0, "trippedAccounts": {},
+    }
+
+
+def _run_status(argv: list[str]) -> int:
+    svc = {"installed": True, "loaded": True, "state": "running", "pid": 42, "plist": ""}
+    with (
+        patch.object(guard, "health_check", return_value=_status_health()),
+        patch.object(launch_agent, "status", return_value=svc),
+        pytest.raises(SystemExit) as exc,
+    ):
+        cli._guard_command(["status", "--port", "8318", *argv])
+    return exc.value.code
+
+
+def test_guard_status_text_shows_threshold_and_what_to_set(temp_home: Path, monkeypatch, capsys):
+    monkeypatch.delenv("ANTHROPIC_BASE_URL", raising=False)
+    monkeypatch.delenv("CLAUDE_CONFIG_DIR", raising=False)
+    assert _run_status([]) == 0
+    out = capsys.readouterr().out
+    assert "threshold=98%" in out
+    assert "not routed" in out
+    assert '"ANTHROPIC_BASE_URL": "http://127.0.0.1:8318"' in out
+    assert str(temp_home / ".claude" / "settings.json") in out
+
+
+def test_guard_status_json_keeps_keys_and_adds_coverage(temp_home: Path, monkeypatch, capsys):
+    monkeypatch.delenv("ANTHROPIC_BASE_URL", raising=False)
+    monkeypatch.delenv("CLAUDE_CONFIG_DIR", raising=False)
+    _write_settings(temp_home / ".claude" / "settings.json", "http://127.0.0.1:8318")
+    assert _run_status(["--json"]) == 0
+    payload = json.loads(capsys.readouterr().out)
+    assert {"url", "healthy", "health", "service"} <= set(payload)
+    assert payload["health"]["blockThreshold"] == 98.0
+    assert payload["coverage"]["routing"] == "routed"
+    assert payload["coverage"]["launchAgents"] == []

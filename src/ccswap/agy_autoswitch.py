@@ -17,10 +17,18 @@ the custody lock, recovery journal and outgoing-login capture all apply.
 
 from __future__ import annotations
 
+from dataclasses import dataclass
 from pathlib import Path
+from typing import ClassVar
 
 from ccswap.agy import SWITCH_NOTE
-from ccswap.autoswitch import TickOutcome, WarmupEvent
+from ccswap.autoswitch import (
+    AutoSwitchEvent,
+    QuotaDisplay,
+    TickOutcome,
+    WarmupEvent,
+    _ref,
+)
 from ccswap.codex_autoswitch import CodexAutoSwitchEngine
 from ccswap.poll_policy import parse_reset_ts
 
@@ -68,6 +76,29 @@ def gemini_windows(
     return windows
 
 
+@dataclass(frozen=True)
+class AgyRecoveryRequiredEvent(AutoSwitchEvent):
+    """A saved Antigravity login is locked until someone signs in again.
+
+    Sent on every tick while the account carries a refresh-conflict marker;
+    notify repeats it at most hourly per account.
+    """
+
+    kind: ClassVar[str] = "agy-recovery-required"
+    account: dict  # account_ref shape
+    instruction: str
+
+    @property
+    def dedup_key(self) -> str | None:
+        return f"{self.account.get('number')}|{self.account.get('email')}"
+
+    def _fields(self) -> dict:
+        return {"account": self.account, "instruction": self.instruction}
+
+    def human(self, mode: QuotaDisplay = QuotaDisplay()) -> str:
+        return f"Account-{self.account.get('number')} ({self.account.get('email')}): {self.instruction}"
+
+
 class AgyAutoSwitchEngine(CodexAutoSwitchEngine):
     """Switch the shared Antigravity login once its Gemini quota nears a limit.
 
@@ -97,6 +128,17 @@ class AgyAutoSwitchEngine(CodexAutoSwitchEngine):
             except Exception:
                 self._emit(WarmupEvent(message="Warmup unavailable; switching continues"))
         return outcome
+
+    def _observe_snapshot(self, snapshot) -> None:
+        # A refresh-persistence marker retries on its own, so only a conflict,
+        # which needs a fresh sign-in, is worth interrupting someone for.
+        for account in snapshot.accounts:
+            recovery = account.usage.recovery
+            if recovery is not None and recovery.kind == "refresh-conflict":
+                self._emit(AgyRecoveryRequiredEvent(
+                    account=_ref(account.number, account.email),
+                    instruction=recovery.instruction,
+                ))
 
     def _decision_usage(self, account) -> dict | None:
         entry = account.usage

@@ -22,11 +22,15 @@ and after ``COMMAND_TIMEOUT_S`` it is killed with everything it started. The thr
 just triggered must still go out, so exit waits at most the timeout.
 
 Failures are logged, never raised: a broken notifier must not stop
-switching. The two kinds that recur while a condition lasts (``all-exhausted``
-on every blocked tick, a repeated ``error``) are sent once per distinct
-message per ``REPEAT_S``, with digits ignored so a moving reset time or count
-still counts as the same message. The engine already reports every other kind
-once per change, account or reset, so those are always sent.
+switching. The kinds that recur while a condition lasts (``all-exhausted``
+on every blocked tick, a repeated ``error``, ``switch-blocked``,
+``agy-recovery-required``) are sent once per distinct message per
+``REPEAT_S``, with digits ignored so a moving reset time or count still
+counts as the same message. An event whose ``dedup_key`` is set is keyed on
+that instead, so ``switch-blocked`` repeats once per active account and
+``agy-recovery-required`` once per Antigravity account. The engine already
+reports every other kind once per change, account or reset, so those are
+always sent.
 
 Adapted from realiti4/claude-swap PR #577 (MIT).
 """
@@ -53,7 +57,7 @@ COMMAND_TIMEOUT_S = 30.0
 REPEAT_S = 3600.0
 
 # Kinds the engine emits on every tick while the condition lasts.
-_REPEATING = frozenset({"all-exhausted", "error"})
+_REPEATING = frozenset({"all-exhausted", "error", "switch-blocked", "agy-recovery-required"})
 
 _TITLES = {
     "switch": "Auto-switched account",
@@ -61,6 +65,8 @@ _TITLES = {
     "account-unquarantined": "Account back in rotation",
     "all-exhausted": "All accounts exhausted",
     "error": "Auto-switch error",
+    "switch-blocked": "Auto-switch blocked",
+    "agy-recovery-required": "Login needs recovery",
     "config-warning": "Configuration warning",
     "waste-warning": "Quota about to go unused",
     "spend-active": "Extra usage spend started",
@@ -146,7 +152,7 @@ class EventNotifier:
         self._clock = clock
         self._runner = runner
         self._background = background
-        self._sent: dict[tuple[str, str], float] = {}
+        self._sent: dict[tuple[str, str, str], float] = {}
         self._lock = threading.Lock()
 
     @classmethod
@@ -171,7 +177,11 @@ class EventNotifier:
         kind = event.kind
         if kind not in _REPEATING:
             return True
-        key = (kind, re.sub(r"\d+", "#", message))
+        dedup_key = getattr(event, "dedup_key", None)
+        if dedup_key is not None:
+            key = (kind, "key", dedup_key)
+        else:
+            key = (kind, "message", re.sub(r"\d+", "#", message))
         now = self._clock()
         with self._lock:
             for k in [k for k, t in self._sent.items() if now - t >= REPEAT_S]:

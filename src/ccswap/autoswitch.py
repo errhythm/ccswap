@@ -327,6 +327,16 @@ class AutoSwitchEvent:
     def human(self, mode: QuotaDisplay = QuotaDisplay()) -> str:  # pragma: no cover - overridden
         return self.kind
 
+    @property
+    def dedup_key(self) -> str | None:
+        """What makes two sends of a repeating kind the same notification.
+
+        None (the default) keys on the message with digits ignored. A kind
+        whose message differs only in digits between distinct subjects (two
+        accounts, say) returns its subject here so each is sent.
+        """
+        return None
+
 
 @dataclass(frozen=True)
 class WarmupEvent(AutoSwitchEvent):
@@ -482,6 +492,72 @@ class NoSwitchEvent(AutoSwitchEvent):
             detail = " ".join(filter(None, (window, reading)))
             detail += f", switch at {mode.switch_point(gate)}"
         return f"no switch: {self.reason}" + (f" ({detail})" if detail else "")
+
+
+_BLOCKED_REASON_WORDS = {
+    "no-candidates": "no other account is in rotation",
+    "no-comparison": "no other account's usage can be read",
+    "no-qualifying-candidate": "no other account has enough room to switch to",
+    "no-viable-target": "no other account can be activated",
+}
+
+_CANDIDATE_STATUS_WORDS = {
+    "skip-live-session": "is in use by a live session",
+    "skip-live-login": "is held by the live login",
+    "identity-conflict": "holds a different account's login",
+    "invalid_grant": "needs logging in again",
+    "quarantined": "is quarantined",
+    "api-key": "is an API-key account outside rotation",
+    "usage-unknown": "has unreadable usage",
+}
+
+
+@dataclass(frozen=True)
+class SwitchBlockedEvent(AutoSwitchEvent):
+    """The active account is over its line and auto found nowhere to go.
+
+    Sent beside the ``no-switch`` event of the same tick, which only logs.
+    ``candidates`` holds one ``"#<number> <status>"`` per other account:
+    a skip reason (``skip-live-session``), ``quarantined``, ``api-key``,
+    ``usage-unknown``, or its reading (``88%``).
+    """
+
+    kind: ClassVar[str] = "switch-blocked"
+    active: dict  # account_ref shape
+    used_pct: float | None
+    gate: str  # window label of the gate that tripped; "" for the shared threshold
+    gate_pct: float
+    reason: str
+    candidates: list[str] = field(default_factory=list)
+
+    @property
+    def dedup_key(self) -> str | None:
+        return f"{self.active.get('number')}|{self.active.get('email')}"
+
+    def _fields(self) -> dict:
+        return {
+            "active": self.active,
+            "usedPct": self.used_pct,
+            "gate": self.gate,
+            "gatePct": self.gate_pct,
+            "reason": self.reason,
+            "candidates": self.candidates,
+        }
+
+    def human(self, mode: QuotaDisplay = QuotaDisplay()) -> str:
+        who = f"Account-{self.active.get('number')}"
+        if self.active.get("email"):
+            who += f" ({self.active['email']})"
+        reading = "usage unknown" if self.used_pct is None else f"{self.used_pct:.10g}%"
+        gate = ", ".join(filter(None, (self.gate, f"switch at {self.gate_pct:.10g}%")))
+        why = _BLOCKED_REASON_WORDS.get(self.reason, self.reason)
+        peers = []
+        for entry in self.candidates:
+            number, _, status = entry.partition(" ")
+            words = f"is at {status}" if status.endswith("%") else _CANDIDATE_STATUS_WORDS.get(status, status)
+            peers.append(f"Account-{number.lstrip('#')} {words}")
+        detail = f" ({'; '.join(peers)})" if peers else ""
+        return f"{who} is at {reading} ({gate}) and cannot switch: {why}{detail}"
 
 
 @dataclass(frozen=True)
@@ -850,6 +926,14 @@ def _waste_claimed(book: dict, key: str, reset: float) -> bool:
 
 def _ref(number: str, email: str) -> dict:
     return {"number": int(number), "email": email}
+
+
+def _candidate_readings(numbers: list[str], headroom: dict[str, float | None]) -> list[str]:
+    """``"#2 88%"`` per candidate, or ``"#2 usage-unknown"``."""
+    return [
+        f"#{n} {100.0 - headroom[n]:.10g}%" if headroom.get(n) is not None else f"#{n} usage-unknown"
+        for n in numbers
+    ]
 
 
 def _headroom_by_account(
@@ -1967,6 +2051,14 @@ class AutoSwitchEngine:
             # re-polling at full cadence.
             self._blocked_wait_long = True
             self._emit(NoSwitchEvent(reason="no-candidates"))
+            self._emit_switch_blocked(
+                trigger, "no-candidates", active_ref, usage.get(current), headroom.get(current),
+                [
+                    f"#{n} {'quarantined' if n in quarantined else 'api-key'}"
+                    for n in self.switcher.switchable_account_numbers()
+                    if n != current
+                ],
+            )
             return TickOutcome.BLOCKED
 
         consume_first = settings.strategy == "consume-first"
@@ -2216,6 +2308,10 @@ class AutoSwitchEngine:
                         detail="no candidate has readable usage",
                     )
                 )
+                self._emit_switch_blocked(
+                    trigger, "no-comparison", active_ref, usage.get(current), headroom.get(current),
+                    _candidate_readings(oauth_candidates, headroom),
+                )
                 return TickOutcome.BLOCKED
             if trigger == "consume-first":
                 # Below the threshold and healthy: staying put is a correct
@@ -2268,6 +2364,10 @@ class AutoSwitchEngine:
                         ),
                     )
                 )
+                self._emit_switch_blocked(
+                    trigger, "no-qualifying-candidate", active_ref, usage.get(current),
+                    headroom.get(current), _candidate_readings(oauth_candidates, headroom),
+                )
                 return TickOutcome.BLOCKED
             self._blocked_wait_long = True
             earliest = self._earliest_recovery(usage)
@@ -2297,6 +2397,7 @@ class AutoSwitchEngine:
         )
         transient_failure = False
         systemic = ""
+        skipped: list[str] = []
         for num in ordered:
             email = self.switcher.account_email(num)
             if trigger == "consume-first":
@@ -2329,9 +2430,11 @@ class AutoSwitchEngine:
                 # account. Quarantine (auto-released once a re-add replaces
                 # the credential).
                 self._quarantine(num, email, "identity-conflict")
+                skipped.append(f"#{num} {status}")
                 continue
             if status == "invalid_grant":
                 self._quarantine(num, email, "invalid_grant")
+                skipped.append(f"#{num} {status}")
                 continue
             if status == "transient":
                 transient_failure = True
@@ -2351,6 +2454,7 @@ class AutoSwitchEngine:
                     systemic = status
                 continue
             if status in ("skip-live-session", "skip-live-login"):
+                skipped.append(f"#{num} {status}")
                 continue
             outcome = self._perform(num, email, trigger, left_snapshot)
             if outcome is TickOutcome.SWITCHED:
@@ -2371,6 +2475,10 @@ class AutoSwitchEngine:
             )
             return TickOutcome.ERROR
         self._emit(NoSwitchEvent(reason="no-viable-target"))
+        self._emit_switch_blocked(
+            trigger, "no-viable-target", active_ref, usage.get(current), headroom.get(current),
+            skipped,
+        )
         return TickOutcome.BLOCKED
 
     def _account_slot(self, value: str | None, key: str) -> str | None:
@@ -3732,22 +3840,63 @@ class AutoSwitchEngine:
             for num, value in usage.items()
         }
 
-    def _below_threshold_event(self, usage_value, absolute_headroom: float) -> NoSwitchEvent:
-        """``"50% < 90%"`` when gates share one threshold (the historical
-        text); otherwise the tightest gate, ``"Fable 35% < 40%"``."""
+    def _binding_gate(
+        self, usage_value, absolute_headroom: float | None
+    ) -> tuple[str, float | None, float]:
+        """``(window, used, gate)`` of the gate nearest to (or past) its
+        line: ``("", used, threshold)`` when gates share one threshold,
+        otherwise the tightest window, ``("Fable", 35.0, 40.0)``."""
         gates = self._active_gates()
+        used = None if absolute_headroom is None else 100.0 - absolute_headroom
         if not gates.overrides:
-            return NoSwitchEvent.below_threshold("", 100.0 - absolute_headroom, gates.default)
+            return "", used, gates.default
         windows = oauth.relevant_windows(
             usage_value if isinstance(usage_value, dict) else None,
             self._models,
             self._windows,
         )
+        if not windows:
+            return "", used, gates.default
         label, pct, _resets_at = min(
             windows,
             key=lambda w: (gates.for_label(w[0]) - w[1], -w[1]),
         )
-        return NoSwitchEvent.below_threshold(label, pct, gates.for_label(label))
+        return label, pct, gates.for_label(label)
+
+    def _below_threshold_event(self, usage_value, absolute_headroom: float) -> NoSwitchEvent:
+        """``"50% < 90%"`` when gates share one threshold (the historical
+        text); otherwise the tightest gate, ``"Fable 35% < 40%"``."""
+        label, used, gate = self._binding_gate(usage_value, absolute_headroom)
+        return NoSwitchEvent.below_threshold(label, used, gate)
+
+    def _emit_switch_blocked(
+        self,
+        trigger: str,
+        reason: str,
+        active_ref: dict,
+        usage_value,
+        absolute_headroom: float | None,
+        candidates: list[str],
+    ) -> None:
+        """Alert that the active account is over its line with nowhere to go.
+
+        Only for a tick that set out to leave because a gate tripped
+        (``proactive``/``at-limit``): a below-threshold consume-first nudge
+        or a failover has nothing spent to warn about.
+        """
+        if trigger not in ("proactive", "at-limit"):
+            return
+        label, used, gate = self._binding_gate(usage_value, absolute_headroom)
+        self._emit(
+            SwitchBlockedEvent(
+                active=active_ref,
+                used_pct=used,
+                gate=label,
+                gate_pct=gate,
+                reason=reason,
+                candidates=candidates,
+            )
+        )
 
     def _clears_gates(
         self,

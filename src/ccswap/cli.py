@@ -1006,6 +1006,30 @@ def _guard_command(argv: list[str]) -> None:
         pass
 
 
+def _print_guard_coverage(coverage: dict, url: str) -> None:
+    """Print whether Claude Code is routed through the guard, and uncovered launchd jobs."""
+    routing = coverage.get("routing")
+    if routing == "routed":
+        print(f"  coverage: routed through the guard ({coverage.get('source')})")
+    elif routing == "conflict":
+        print(
+            f"  coverage: conflict, {coverage.get('source')} points at "
+            f"{coverage.get('baseUrl')}, not this guard"
+        )
+    else:
+        print(
+            f"  coverage: not routed; add \"env\": {{\"ANTHROPIC_BASE_URL\": \"{url}\"}} "
+            f"to {coverage.get('settingsPath')}"
+        )
+    if coverage.get("shellOverride"):
+        print(f"  shell: ANTHROPIC_BASE_URL={coverage['shellOverride']} is set in this shell, not the guard")
+    for agent in coverage.get("launchAgents") or []:
+        if agent.get("noAutoPick"):
+            print(f"  launchd: {agent['label']} starts Claude Code without account auto-pick ({agent['plist']})")
+        if agent.get("bypass"):
+            print(f"  launchd: {agent['label']} bypasses the guard: {agent['bypass']} ({agent['plist']})")
+
+
 def _guard_service(args) -> int:
     from ccswap import guard, launch_agent
 
@@ -1038,6 +1062,7 @@ def _guard_service(args) -> int:
             return 0
         url = guard.format_url(args.host, args.port)
         health = guard.health_check(args.host, args.port)
+        coverage = guard.coverage_report(args.host, args.port)
         if getattr(args, "json", False):
             svc = launch_agent.status(label=label) if sys.platform == "darwin" else None
             print(json.dumps({
@@ -1045,6 +1070,7 @@ def _guard_service(args) -> int:
                 "healthy": health is not None,
                 "health": health,
                 "service": svc,
+                "coverage": coverage,
             }, indent=2))
             return 0 if health is not None else 1
         code = 0
@@ -1052,14 +1078,22 @@ def _guard_service(args) -> int:
             code = _print_service_status(launch_agent.status(label=label), "Guard", "guard install")
         if health is not None:
             tripped = len(health.get("trippedAccounts") or health.get("trippedTokens") or {})
+            threshold = health.get("blockThreshold")
+            threshold_part = (
+                f", threshold={threshold:g}%"
+                if isinstance(threshold, (int, float)) and not isinstance(threshold, bool)
+                else ""
+            )
             print(
                 f"  proxy: {url} "
                 f"(forwarded={health.get('forwardedRequests', 0)}, "
                 f"blocked={health.get('blockedRequests', 0)}, "
-                f"tripped_accounts={tripped})"
+                f"tripped_accounts={tripped}{threshold_part})"
             )
+            _print_guard_coverage(coverage, url)
             return 0
         print(dimmed(f"  proxy: not responding at {url}"))
+        _print_guard_coverage(coverage, url)
         return code if code != 0 else 1
     except ClaudeSwitchError as exc:
         error(f"Error: {exc}")
