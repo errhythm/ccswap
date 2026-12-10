@@ -54,6 +54,10 @@ The guard matches each request's token to a saved ccswap account: the account's 
 
 You'll see the 403 right after `claude /login` to an account you haven't added. Run `ccswap add` and retry. If the account is already added, check the guard can read its credentials (on macOS, that the Keychain is unlocked). The guard rescans credentials at once when it sees a new token, and at most every 10 seconds for a token it has already failed to match.
 
+An API key (`sk-ant-...`) that isn't a saved account is forwarded unchanged instead of refused. API-key usage is billed to the key's API organization, never to a subscription's extra usage, so there is nothing for the guard to block. This keeps scripts and tools that bring their own `ANTHROPIC_API_KEY` working when they inherit `ANTHROPIC_BASE_URL` from Claude Code. The guard logs each such key once, at info level and by hash only. An OAuth token it can't match still gets the 403, since it may be a subscription login you haven't added.
+
+If the active account switches while the guard is rescanning credentials, the scan can't tell which account the active token belongs to. The guard answers that request with a retryable 503 and `Retry-After` instead of a 403, and the retry resolves once the switch has finished.
+
 `credentials.backend` is read when the guard starts, so restart the guard after changing it.
 
 ## Safety

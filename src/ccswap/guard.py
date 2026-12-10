@@ -12,7 +12,8 @@ synthetic HTTP 429 ``rate_limit_error`` until the reported reset window elapses.
 Security properties:
 - Refuses to bind to any non-loopback address.
 - Maps each request's auth token to its managed ccswap account and refuses
-  requests whose token cannot be mapped to an account.
+  message requests whose OAuth token cannot be mapped to an account. Unmapped
+  API keys are forwarded unchanged: they bill an API org, not extra usage.
 - Keys state by a non-reversible truncated SHA-256 hash of the account identity;
   raw tokens and email addresses are never logged or written to disk.
 - Only blocks ``POST /v1/messages`` for a tripped account; other accounts and
@@ -336,6 +337,9 @@ class AccountTokenResolver:
 
     def _build_map(self, previous: dict[str, str]) -> tuple[dict[str, str], tuple[int, int, int] | None]:
         degraded = False
+        # Read before the scan and compared after it: an account switch in between
+        # means the scan saw a mix of the two accounts' credentials.
+        active_identity = _read_active_claude_identity()
         seq_stat = self._sequence_stat()
         data = self._read_sequence()
         accounts = data.get("accounts") if isinstance(data, dict) else None
@@ -429,7 +433,6 @@ class AccountTokenResolver:
                 degraded = True
 
         # 4. Active Claude Code credentials (Claude Code refreshes tokens in place here).
-        active_identity = _read_active_claude_identity()
         active_slot: str | None = None
         if active_identity is not None:
             live_email, live_org = active_identity
@@ -443,6 +446,7 @@ class AccountTokenResolver:
                     active_slot = str(slot_str)
                     break
 
+        atok: str | None = None
         if active_slot is not None and active_slot in slot_keys:
             try:
                 active_res = self._store._read_active_credentials()
@@ -455,8 +459,12 @@ class AccountTokenResolver:
                 active_creds = None
                 degraded = True
             atok = _extract_credential_token(active_creds)
-            if atok and _read_active_claude_identity() == active_identity:
-                new_map.setdefault(_token_hash(atok), slot_keys[active_slot])
+        if _read_active_claude_identity() != active_identity:
+            # Mid-switch: the active token can't be attributed, and a miss now would
+            # be cached as a 403. Degraded makes the caller answer with a retryable 503.
+            degraded = True
+        elif atok and active_slot is not None:
+            new_map.setdefault(_token_hash(atok), slot_keys[active_slot])
 
         # Also check an active managed API-key slot (which has no oauthAccount).
         active_num = data.get("activeAccountNumber") if isinstance(data, dict) else None
@@ -1013,6 +1021,10 @@ def make_handler(
         else:
             resolver_detailed_fn = lambda tok: (resolve_account(tok), False)
 
+    # Hashes of unmanaged API keys already logged, so each is logged once.
+    logged_api_keys: set[str] = set()
+    logged_api_keys_lock = threading.Lock()
+
     class GuardHandler(BaseHTTPRequestHandler):
         server_version = "ccswap-guard"
         protocol_version = "HTTP/1.0"
@@ -1043,8 +1055,25 @@ def make_handler(
                 account_id, store_unavailable = resolver_detailed_fn(raw_token)
             else:
                 account_id, store_unavailable = None, False
+            unmanaged = not account_id and state.block_extra_usage and _is_messages_post(
+                self.command, self.path
+            )
+            if unmanaged and not store_unavailable and looks_like_api_key(raw_token):
+                # API-key traffic bills the key's API org, never a subscription's
+                # extra usage, so forward it unchanged (e.g. a script with its own
+                # ANTHROPIC_API_KEY that inherited the guard's base URL).
+                key_hash = _token_hash(raw_token or "")[:16]
+                with logged_api_keys_lock:
+                    first = key_hash not in logged_api_keys
+                    logged_api_keys.add(key_hash)
+                if first:
+                    _logger.info(
+                        "guard forwarding unmanaged API key key=%s (not a ccswap account)",
+                        key_hash,
+                    )
+                unmanaged = False
             # With blocking off there's nothing to decide, so an unknown token passes too.
-            if not account_id and state.block_extra_usage and _is_messages_post(self.command, self.path):
+            if unmanaged:
                 if store_unavailable:
                     _logger.warning(
                         "guard temporarily refused POST /v1/messages: credential store unreadable (returning 503)"

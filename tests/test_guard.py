@@ -1212,3 +1212,86 @@ def test_session_keychain_failure_arms_shared_backoff_for_the_scan(tmp_path: Pat
     assert unavailable is True
     # One stalled session read per scan (initial + one retry), not one per profile.
     assert reads["n"] == 2
+
+
+def test_unmapped_api_key_is_forwarded_and_unmapped_oauth_token_refused(proxy_env, caplog):
+    port, ustate, gstate, _, _ = proxy_env
+    api_key = "sk-ant-api03-unmanaged-project-key"
+    with caplog.at_level("INFO", logger="ccswap.guard"):
+        s1, h1, _ = _req(port, "POST", "/v1/messages", token=api_key, body=b"{}")
+        s2, _, _ = _req(port, "POST", "/v1/messages", token=api_key, body=b"{}")
+    assert (s1, s2) == (200, 200)
+    assert "x-ccswap-guard-refused" not in h1
+    assert [c[2] for c in ustate.calls] == [f"Bearer {api_key}"] * 2
+    assert gstate.forwarded_requests == 2
+    forwarded_logs = [r for r in caplog.records if "API key" in r.getMessage()]
+    assert len(forwarded_logs) == 1
+    assert forwarded_logs[0].levelname == "INFO"
+    assert api_key not in caplog.text
+
+    s3, h3, _ = _req(port, "POST", "/v1/messages", token="sk-ant-oat01-unregistered", body=b"{}")
+    assert s3 == 403
+    assert h3["x-ccswap-guard-refused"] == "true"
+    assert len(ustate.calls) == 2
+
+
+def test_active_identity_change_mid_scan_returns_503_then_resolves(tmp_path: Path, monkeypatch):
+    from types import SimpleNamespace
+
+    ustate = _UpstreamState()
+    upstream = ThreadingHTTPServer(("127.0.0.1", 0), _make_upstream(ustate))
+    up_port = upstream.server_address[1]
+    threading.Thread(target=upstream.serve_forever, daemon=True).start()
+
+    resolver = _resolver_with_accounts(tmp_path)
+    resolver._retry_delay_s = 0.0
+    creds = lambda tok: json.dumps({"claudeAiOauth": {"accessToken": tok, "refreshToken": "r"}})
+    store = resolver._store
+    backups = {"1": creds("tok-alice"), "2": creds("tok-bob-old")}
+    monkeypatch.setattr(
+        store, "_read_account_credentials", lambda slot, email, failed=None, *, cached=False: backups[slot]
+    )
+    monkeypatch.setattr(store, "_read_previous_backup", lambda slot, email, failed=None: "")
+    monkeypatch.setattr(
+        store,
+        "_read_active_credentials",
+        lambda: SimpleNamespace(value=creds("tok-bob-new"), degraded=False, keychain_unavailable=False),
+    )
+    alice, bob = ("alice@example.com", "org-1"), ("bob@example.com", "org-2")
+    switching = {"on": True, "reads": 0}
+
+    def identity():
+        # Mid-switch, .claude.json flips between reads; afterwards it settles on Bob.
+        switching["reads"] += 1
+        if switching["on"]:
+            return alice if switching["reads"] % 2 else bob
+        return bob
+
+    monkeypatch.setattr(guard, "_read_active_claude_identity", identity)
+
+    gstate = guard.GuardState(block_extra_usage=True, block_threshold=98.0)
+    proxy = ThreadingHTTPServer(
+        ("127.0.0.1", 0),
+        guard.make_handler(
+            gstate,
+            upstream_url=f"http://127.0.0.1:{up_port}",
+            resolve_account=resolver.resolve,
+        ),
+    )
+    px_port = proxy.server_address[1]
+    threading.Thread(target=proxy.serve_forever, daemon=True).start()
+    try:
+        s1, h1, _ = _req(px_port, "POST", "/v1/messages", token="tok-bob-new", body=b"{}")
+        assert s1 == 503
+        assert int(h1["retry-after"]) >= 1
+        assert ustate.calls == []
+
+        switching["on"] = False
+        s2, _, _ = _req(px_port, "POST", "/v1/messages", token="tok-bob-new", body=b"{}")
+        assert s2 == 200
+        assert len(ustate.calls) == 1
+    finally:
+        proxy.shutdown()
+        proxy.server_close()
+        upstream.shutdown()
+        upstream.server_close()
