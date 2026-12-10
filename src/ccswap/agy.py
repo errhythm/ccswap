@@ -1320,8 +1320,13 @@ class AgyAccountSwitcher:
                     candidate = candidates[0]
                     for other in candidates[1:]:
                         if _durable_fields(other.document) != _durable_fields(candidate.document):
+                            # Keep aside a copy the saved login lacks: one that merely
+                            # matches it would read as a false conflict and be cleared.
+                            kept = other
+                            if _durable_fields(other.document) == _durable_fields(credential.document):
+                                kept = candidate
                             recovery = self.backup_dir / f"refresh-conflict-{number}-{time.time_ns()}.json"
-                            self._write(recovery, other.document)
+                            self._write(recovery, kept.document)
                             raise _RecoveryRequired(
                                 UsageRecovery("refresh-conflict", str(recovery.absolute()))
                             )

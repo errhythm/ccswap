@@ -2642,6 +2642,28 @@ def test_agy_stage_session_dir_conflicts_when_both_staged_tokens_rotate_differen
     assert provider._usage_cache("1")["recovery"]["kind"] == "refresh-conflict"
 
 
+@pytest.mark.parametrize("rotated_in", ["acp", "cli"])
+def test_agy_stage_session_dir_keeps_the_rotated_copy_when_a_sibling_only_refreshed_access(
+    provider, tmp_path, rotated_in
+):
+    tail, acp_token, cli_token = _stage_both_token_files(provider, tmp_path)
+    rotated = auth()
+    rotated["token"]["refresh_token"] = "synthetic-rotated"
+    access_only = auth()
+    access_only["token"]["access_token"] = "access-newer"
+    access_only["token"]["expires_in"] = 3598
+    provider._write(acp_token, rotated if rotated_in == "acp" else access_only)
+    provider._write(cli_token, access_only if rotated_in == "acp" else rotated)
+
+    with pytest.raises(agy.AgyError, match="recovery"):
+        provider.stage_session_dir("1", tail)
+
+    # The kept-aside copy must be the one that differs from the saved login, so
+    # the marker is not mistaken for a false conflict and the rotation is not lost.
+    [conflict] = provider.backup_dir.glob("refresh-conflict-1-*.json")
+    assert json.loads(conflict.read_text()) == rotated
+
+
 def test_agy_stage_session_dir_keeps_newest_access_token_across_staged_files(provider, tmp_path):
     tail, acp_token, cli_token = _stage_both_token_files(provider, tmp_path)
     newer = auth()
