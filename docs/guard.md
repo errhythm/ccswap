@@ -41,7 +41,7 @@ To stop using it, run `ccswap guard uninstall` **and** remove `ANTHROPIC_BASE_UR
 - `conflict`: it points at another gateway.
 - `not routed`: nothing sets it. The output shows the line to add to `~/.claude/settings.json`.
 
-If the shell running `status` has its own `ANTHROPIC_BASE_URL` that isn't the guard, that is reported too.
+When no settings file sets it, the `ANTHROPIC_BASE_URL` exported in the shell running `status` is the effective value. When a settings file does set it and the shell has a different, non-guard value, that is reported too. A URL with a malformed port never counts as the guard.
 
 On macOS it also reads `~/Library/LaunchAgents/*.plist` (read-only, skipping disabled jobs and files it can't parse) and lists:
 

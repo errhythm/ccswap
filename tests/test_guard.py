@@ -1350,6 +1350,32 @@ def test_coverage_reports_shell_override_over_routed_settings(tmp_path: Path):
     assert _coverage(tmp_path, env={"ANTHROPIC_BASE_URL": "http://127.0.0.1:8318"})["shellOverride"] is None
 
 
+def test_coverage_uses_the_shell_value_when_settings_are_unset(tmp_path: Path):
+    cov = _coverage(tmp_path, env={"ANTHROPIC_BASE_URL": "http://127.0.0.1:8318"})
+    assert cov["routing"] == "routed"
+    assert cov["source"] == "environment variable ANTHROPIC_BASE_URL"
+    assert cov["shellOverride"] is None
+
+    cov = _coverage(tmp_path, env={"ANTHROPIC_BASE_URL": "https://elsewhere.example"})
+    assert cov["routing"] == "conflict"
+    assert cov["baseUrl"] == "https://elsewhere.example"
+    assert cov["shellOverride"] is None
+
+
+def test_malformed_base_url_port_is_a_bypass_not_a_crash(tmp_path: Path):
+    assert guard._is_guard_url("http://localhost:bad", "127.0.0.1", 8318) is False
+    agents = tmp_path / "agents"
+    _write_plist(
+        agents, "com.example.badurl",
+        ProgramArguments=["/usr/local/bin/claude", "-p", "hi"],
+        EnvironmentVariables={"ANTHROPIC_BASE_URL": "http://localhost:bad"},
+    )
+    findings = guard.scan_launch_agents(agents, "127.0.0.1", 8318)
+    assert [f["bypass"] for f in findings] == ["sets ANTHROPIC_BASE_URL=http://localhost:bad"]
+    _write_settings(tmp_path / "settings.json", "http://localhost:bad")
+    assert _coverage(tmp_path)["routing"] == "conflict"
+
+
 def _write_plist(directory: Path, label: str, **fields) -> None:
     import plistlib
 

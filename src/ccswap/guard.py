@@ -102,7 +102,11 @@ def _is_guard_url(url: str, host: str, port: int) -> bool:
     parsed = urlsplit(url.strip())
     if parsed.scheme.lower() != "http":
         return False
-    if (parsed.port or 80) != port:
+    try:
+        url_port = parsed.port or 80
+    except ValueError:  # a malformed port is never this guard
+        return False
+    if url_port != port:
         return False
     if parsed.path.rstrip("/") or parsed.query or parsed.fragment:
         return False
@@ -278,26 +282,33 @@ def coverage_report(
 ) -> dict[str, Any]:
     """Whether Claude Code is routed through this guard, and which launchd jobs aren't covered.
 
-    ``routing`` is ``routed`` when the effective settings ``env.ANTHROPIC_BASE_URL``
-    is this guard, ``conflict`` when it points elsewhere, ``not-routed`` when unset.
+    ``routing`` is ``routed`` when the effective ``ANTHROPIC_BASE_URL`` (settings
+    ``env``, else the shell) is this guard, ``conflict`` when it points elsewhere,
+    ``not-routed`` when unset.
     """
     config_home = claude_config_home or paths.get_claude_config_home()
     configured = _settings_base_urls(config_home)
+    env_map = os.environ if env is None else env
+    shell_url = (env_map.get("ANTHROPIC_BASE_URL") or "").strip()
     source, base_url = configured[-1] if configured else (None, None)
+    if base_url is None and shell_url:
+        # No settings value, so the exported shell variable is what Claude Code uses.
+        source, base_url = "environment variable ANTHROPIC_BASE_URL", shell_url
     if base_url is None:
         routing = "not-routed"
     elif _is_guard_url(base_url, host, port):
         routing = "routed"
     else:
         routing = "conflict"
-    env_map = os.environ if env is None else env
-    shell_url = (env_map.get("ANTHROPIC_BASE_URL") or "").strip()
     return {
         "routing": routing,
         "source": source,
         "baseUrl": base_url,
         "settingsPath": str(config_home / "settings.json"),
-        "shellOverride": shell_url if shell_url and not _is_guard_url(shell_url, host, port) else None,
+        # Only an override when settings chose the route; otherwise the shell value is ``baseUrl``.
+        "shellOverride": (
+            shell_url if configured and shell_url and not _is_guard_url(shell_url, host, port) else None
+        ),
         "launchAgents": (
             scan_launch_agents(launch_agents_dir, host, port) if sys.platform == "darwin" else []
         ),
