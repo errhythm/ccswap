@@ -256,7 +256,7 @@ class HistorySettings:
 # Event kinds ``notify.events`` selects by default: the ones a person away
 # from the terminal would act on. ``poll``, ``sleep`` and ``no-switch`` fire
 # every tick and are never sent unless named.
-NOTIFY_DEFAULT_EVENTS = "switch,account-quarantined,all-exhausted,switch-blocked,error,spend-active,spend-increase"
+NOTIFY_DEFAULT_EVENTS = "switch,account-quarantined,all-exhausted,switch-blocked,agy-recovery-required,error,spend-active,spend-increase"
 
 
 @dataclass(frozen=True)

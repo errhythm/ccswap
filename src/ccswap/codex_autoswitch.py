@@ -124,6 +124,12 @@ class CodexAutoSwitchEngine:
         if self._notifier is not None:
             self._notifier.handle(event)
 
+    def _observe_snapshot(self, snapshot) -> None:
+        """Look at every account polled this tick, before any switch decision.
+
+        Runs even when no managed login is active. Nothing to do here.
+        """
+
     def _decision_usage(self, account) -> dict | None:
         return account.usage.last_good if account.usage.sentinel is None else None
 
@@ -203,6 +209,7 @@ class CodexAutoSwitchEngine:
 
     def _tick(self) -> TickOutcome:
         snapshot = self.switcher.accounts_snapshot(fetch=None)
+        self._observe_snapshot(snapshot)
         accounts = {account.number: account for account in snapshot.accounts}
         current = snapshot.active_number
         now = self.clock()

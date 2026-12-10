@@ -11,7 +11,7 @@ from ccswap.agy_autoswitch import AgyAutoSwitchEngine, gemini_windows
 from ccswap.autoswitch import TickOutcome
 from ccswap.models import AccountSnapshot, AccountsSnapshot
 from ccswap.settings import AutoSwitchSettings, load_settings
-from ccswap.usage_store import UsageEntry
+from ccswap.usage_store import UsageEntry, UsageRecovery
 
 NOW = 1_000_000.0
 UNUSED = "1970-01-01T00:00:00Z"
@@ -40,11 +40,12 @@ def _usage(weekly: float, five_hour: float = 0.0, *, weekly_reset: float = NOW +
 
 def _account(number: str, usage: dict | None, *, active: bool = False,
              switchable: bool = True, age_s: float | None = 5.0,
-             last_error: str | None = None) -> AccountSnapshot:
+             last_error: str | None = None,
+             recovery: UsageRecovery | None = None) -> AccountSnapshot:
     return AccountSnapshot(
         number=number, email=f"{number}@example.com", org_name="Antigravity", org_uuid="",
         is_active=active, kind="oauth", switchable=switchable,
-        usage=UsageEntry(last_good=usage, age_s=age_s, last_error=last_error),
+        usage=UsageEntry(last_good=usage, age_s=age_s, last_error=last_error, recovery=recovery),
     )
 
 
@@ -228,6 +229,76 @@ def test_no_managed_login_names_the_agy_add_step(tmp_path):
     assert _engine(switcher, events).tick() is TickOutcome.NO_ACTION
     assert events[-1].reason == "no-active-account"
     assert "ccswap agy add" in events[-1].detail
+
+
+def _conflict(number: str) -> UsageRecovery:
+    return UsageRecovery("refresh-conflict", f"/backup/agy/refresh-conflict-{number}-1.json")
+
+
+def _recovery_alerts(events) -> list:
+    return [event for event in events if event.kind == "agy-recovery-required"]
+
+
+def test_account_needing_recovery_alerts_with_the_add_step(tmp_path):
+    switcher = FakeAgySwitcher(tmp_path, (
+        _account("1", _usage(10), active=True),
+        _account("2", None, switchable=False, recovery=_conflict("2")),
+    ))
+    events = []
+    _engine(switcher, events).tick()
+    [alert] = _recovery_alerts(events)
+    assert "2@example.com" in alert.human()
+    assert "ccswap agy add" in alert.human()
+    assert alert.to_json()["account"] == {"number": 2, "email": "2@example.com"}
+
+
+def test_recovery_alerts_without_an_active_managed_login(tmp_path):
+    switcher = FakeAgySwitcher(tmp_path, (
+        _account("1", None, switchable=False, recovery=_conflict("1")),
+    ))
+    events = []
+    assert _engine(switcher, events).tick() is TickOutcome.NO_ACTION
+    [alert] = _recovery_alerts(events)
+    assert "1@example.com" in alert.human()
+
+
+def test_pending_save_retry_does_not_alert(tmp_path):
+    switcher = FakeAgySwitcher(tmp_path, (
+        _account("1", _usage(10), active=True),
+        _account("2", None, switchable=False,
+                 recovery=UsageRecovery("refresh-persistence", "/backup/agy/tmp-2")),
+    ))
+    events = []
+    _engine(switcher, events).tick()
+    assert _recovery_alerts(events) == []
+
+
+def test_recovery_alert_is_sent_per_account_and_hourly(tmp_path):
+    from ccswap.notify import EventNotifier
+    from ccswap.settings import NOTIFY_DEFAULT_EVENTS, NotifySettings
+
+    switcher = FakeAgySwitcher(tmp_path, (
+        _account("1", None, switchable=False, recovery=_conflict("1")),
+        _account("2", None, switchable=False, recovery=_conflict("2")),
+    ))
+    calls = []
+    clock = {"now": 0.0}
+    notifier = EventNotifier(
+        NotifySettings(command="notify-me", events=NOTIFY_DEFAULT_EVENTS), "agy",
+        clock=lambda: clock["now"],
+        runner=lambda command, payload, env: calls.append(env) or 0,
+        background=False,
+    )
+    engine = _engine(switcher, [])
+    engine._notifier = notifier
+    engine.tick()
+    clock["now"] = 59 * 60
+    engine.tick()
+    assert [env["CCSWAP_EVENT"] for env in calls] == ["agy-recovery-required"] * 2
+    assert calls[0]["CCSWAP_TITLE"] == "Antigravity: Login needs recovery"
+    clock["now"] = 61 * 60
+    engine.tick()
+    assert len(calls) == 4
 
 
 def test_antigravity_setting_is_opt_in_and_strict(tmp_path):
