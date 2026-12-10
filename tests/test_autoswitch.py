@@ -9532,6 +9532,13 @@ class TestSwitchBlockedAlert:
         assert reasons == ["no-viable-target"]
         assert self._blocked(h) == []
 
+    def test_peer_with_unreadable_usage_alerts(self, temp_home):
+        h = self._two(temp_home)
+        h.tick_with_usage({"1": None, "2": _usage(98)})
+        [event] = self._blocked(h)
+        assert event.reason == "no-comparison"
+        assert event.candidates == ["#1 usage-unknown"]
+
     def test_peer_failing_hysteresis_alerts(self, temp_home):
         h = self._two(temp_home)
         h.tick_with_usage({"1": _usage(88), "2": _usage(95)})

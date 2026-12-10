@@ -211,7 +211,10 @@ def _inspect_launch_agent(
     direct = any(a == "claude" or a.endswith("/claude") for a in args) or any(
         _SHELL_CLAUDE_PRINT.search(a) for a in args if any(c.isspace() for c in a)
     )
-    no_auto_pick = direct and not _AUTO_PICK.search(text)
+    auto_pick = _AUTO_PICK.search(text) is not None
+    no_auto_pick = direct and not auto_pick
+    if not (direct or auto_pick):
+        return False, None  # a job that never starts Claude Code can't bypass its guard
 
     bypass: str | None = None
     env_vars = data.get("EnvironmentVariables")

@@ -1027,6 +1027,11 @@ def test_guard_returns_retryable_503_on_unreadable_store_and_recovers_next_reque
         err1 = json.loads(b1)
         assert err1["error"]["type"] == "api_error"
         assert len(ustate.calls) == 0
+        # An API-key-shaped token can't be ruled out as a managed API-key slot
+        # while the store is unreadable, so it is held back too, not forwarded.
+        s_key, _, _ = _req(px_port, "POST", "/v1/messages", token="sk-ant-api03-maybe-managed", body=b"{}")
+        assert s_key == 503
+        assert len(ustate.calls) == 0
 
         # Once Keychain recovers, immediate retry succeeds (negative miss was NOT cached).
         keychain_down["down"] = False
@@ -1373,6 +1378,8 @@ def test_launch_agent_scan_flags_direct_claude_and_bypasses(tmp_path: Path):
     _write_plist(agents, "com.x.disabled", Disabled=True, ProgramArguments=["/opt/bin/claude", "-p", "x"])
     (agents / "com.x.broken.plist").write_bytes(b"not a plist \x00\x01")
     _write_plist(agents, "com.x.unrelated", ProgramArguments=["/usr/bin/true"])
+    _write_plist(agents, "com.x.other-gateway", ProgramArguments=["/opt/bin/proxy-daemon"],
+                 EnvironmentVariables={"ANTHROPIC_BASE_URL": "https://gw.example"})
 
     found = {a["label"]: a for a in guard.scan_launch_agents(agents)}
     assert set(found) == {"com.x.tincan", "com.x.osc-status", "com.x.gateway", "com.x.nosettings"}
