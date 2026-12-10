@@ -1221,6 +1221,69 @@ def test_malformed_recovery_metadata_fails_without_leaking(provider, metadata):
     assert str(raised.value) == "Invalid Antigravity usage cache"
 
 
+def access_only_refresh(email="one@example.com"):
+    """A copy of the saved login that a second refresh of the same grant would write."""
+    document = auth(email)
+    document["token"].update(access_token="child-access", expires_in=3598,
+                             expiry="2030-01-01T00:00:10Z")
+    return document
+
+
+def conflict_marker(provider, copy):
+    """Usage cache for account 1 pointing at a refresh-conflict copy; ``copy`` may be raw text."""
+    recovery = provider.backup_dir / "refresh-conflict-1-1.json"
+    if isinstance(copy, dict):
+        provider._write(recovery, copy)
+    elif copy is not None:
+        recovery.write_text(copy)
+    marker = {"kind": "refresh-conflict", "path": str(recovery.absolute())}
+    provider._write(provider.backup_dir / "usage-1.json", {
+        "recovery": marker, "error": "Antigravity usage unavailable",
+        "attemptedAt": 1.0, "fetchedAt": 1.0})
+    return recovery, marker
+
+
+def test_conflict_marker_matching_saved_login_clears_on_next_poll(provider):
+    two_accounts(provider)
+    recovery, _ = conflict_marker(provider, access_only_refresh())
+    account = agy.AgyAccountSwitcher().accounts_snapshot(fetch={"1"}).accounts[0]
+    assert account.usage.recovery is None
+    assert account.usage.last_error is None
+    assert account.usage.last_good is not None and account.usage.fetched_at > 1.0
+    assert account.switchable is True
+    stored = json.loads((provider.backup_dir / "usage-1.json").read_text())
+    assert stored["recovery"] is None and stored["error"] is None
+    assert json.loads(provider._credential_path("1").read_text()) == auth()
+    assert recovery.is_file()
+
+
+@pytest.mark.parametrize("copy", ["rotated", "foreign", "missing", "malformed"])
+def test_conflict_marker_without_a_matching_copy_stays(provider, monkeypatch, copy):
+    two_accounts(provider)
+    if copy == "rotated":
+        document = access_only_refresh()
+        document["token"]["refresh_token"] = "synthetic-rotated-elsewhere"
+    elif copy == "foreign":
+        document = access_only_refresh("two@example.com")
+    else:
+        document = None if copy == "missing" else "{"
+    _, marker = conflict_marker(provider, document)
+    before = (provider.backup_dir / "usage-1.json").read_text()
+    monkeypatch.setattr(agy.spawn, "run", lambda *args, **kwargs: pytest.fail("blocked account refetched"))
+    account = agy.AgyAccountSwitcher().accounts_snapshot(fetch={"1"}).accounts[0]
+    assert account.usage.recovery == agy.UsageRecovery(**marker)
+    assert "ccswap agy add" in account.usage.last_error
+    assert account.switchable is False
+    assert (provider.backup_dir / "usage-1.json").read_text() == before
+
+
+def test_persistence_marker_in_grace_window_ignores_conflict_self_heal(provider, monkeypatch):
+    two_accounts(provider)
+    home = interrupted_fetch(provider, access_only_refresh(), age=1)
+    blocked(provider, monkeypatch)
+    assert home.exists()
+
+
 def test_full_and_compact_cards_show_recovery_with_cached_quota(provider, monkeypatch):
     from tests.test_tui import card, mini
 

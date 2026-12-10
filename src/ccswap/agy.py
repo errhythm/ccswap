@@ -906,6 +906,31 @@ class AgyAccountSwitcher:
             shutil.rmtree(self.backup_dir / parts[0], ignore_errors=True)
         return login
 
+    def _reconcile_conflict(self, number: str, cached: dict, data: dict) -> None:
+        """Clear a refresh-conflict marker whose copy is the saved login.
+
+        Before short-lived token fields stopped counting as durable, two refreshes
+        of the same grant were recorded as a conflict. A copy that matches the
+        saved login on every durable field has nothing to recover. The copy stays
+        on disk; any failure to read either side keeps the marker.
+        """
+        recovery = cached["recovery"]
+        if recovery is None or recovery["kind"] != "refresh-conflict":
+            return
+        try:
+            copy = Credential.parse(_json_file(Path(recovery["path"])))
+            saved = self._saved(number, data)
+        except (AgyError, OSError):
+            return
+        if copy.email != saved.email or _durable_fields(copy.document) != _durable_fields(saved.document):
+            return
+        cleared = dict(cached, recovery=None, error=None, attemptedAt=None)
+        try:
+            self._write(self.backup_dir / f"usage-{number}.json", cleared)
+        except (AgyError, OSError):
+            return
+        cached.update(cleared)
+
     def _usage_entry(self, number: str, cached: dict, credential: Credential | None,
                      active: bool, deadline: float | None,
                      native_login: NativeLogin | None = None) -> UsageEntry:
@@ -1013,6 +1038,7 @@ class AgyAccountSwitcher:
                 account, cached = data["accounts"][number], caches[number]
                 credential = None
                 login = self._reconcile_interrupted(number, cached, data, login=login, active=active)
+                self._reconcile_conflict(number, cached, data)
                 if cached["recovery"] is None:
                     saved = self._saved(number, data)
                     credential = login.credential if number == active and login else saved
