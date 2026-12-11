@@ -53,7 +53,7 @@ that session first.
 | `free-tier-unavailable` | a quota error reports a limit of 0 (the project fell back to the free tier); no reset day fixes it, probed again every 6 hours |
 | `ceiling-reached` | this cycle's ledger spend reached the key's ceiling (default $95) |
 | `invalid-key` | Google rejected the key (probe or real request); out until a later success, probed again every 6 hours |
-| `spend-unreadable` | the key's ledger or OpenCode history could not be read, so new spend cannot be counted; held back until it can |
+| `spend-unreadable` | the key's ledger or OpenCode history could not be read, so new spend cannot be counted; held back until it can. A history database that is a symlink, or that has gone missing after this cycle's ledger recorded OpenCode usage, counts as unreadable (a key that has never run simply has no history) |
 | `unknown` | enrolled but never verified |
 
 `keys probe` sends one 5-token `gemini-4-hydrogen` request per key, at most once
@@ -71,6 +71,11 @@ environment only). An inherited `OPENCODE_CONFIG` or
 `OPENCODE_CONFIG_CONTENT` is dropped, so inline config cannot add providers to a
 key-backed session. `--model google-ai-plan/<m>` flags are rewritten to
 `gemini-credits/<m>`.
+
+Just before launching, with the key's live lock held, ccswap checks the key's
+status again. If the key was rotated in the meantime (a replacement starts as
+`unknown`) or is no longer usable, the run stops there; with `--fail-closed` it
+exits 3.
 
 ccswap stays the parent process on a key (it does not `exec`), copies the
 session's usage into the key's ledger every 15 seconds with the same scanner

@@ -2477,13 +2477,15 @@ class OpenCodeUltraAccountSwitcher:
                         f"credit key {key_id} has ${row['remainingUsd']:.2f} left under its ceiling"
                     )
                 raise OpenCodeUltraError(f"credit key {key_id} is {row['status']}")
+            # run rechecks the key under its launch lock and raises if it is no longer usable.
+            code = pool.run(key_id, opencode_bin, opencode_args, quiet=quiet)
         except ClaudeSwitchError as exc:
             msg = f"ccswap opencode-ultra run: {exc}"
             if fail_closed:
                 print(msg, file=sys.stderr)
                 sys.exit(3)
             raise OpenCodeUltraError(msg) from None
-        sys.exit(pool.run(key_id, opencode_bin, opencode_args, quiet=quiet))
+        sys.exit(code)
 
     # ------------------------------------------------------------------
     # Doctor audit

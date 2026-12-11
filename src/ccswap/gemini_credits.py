@@ -961,6 +961,12 @@ class GeminiCreditKeys:
         )
         if scan.get("scan_failed"):
             raise GeminiCreditError(f"Cannot read OpenCode history for credit key {key_id}")
+        if not db_path.is_file() or db_path.is_symlink():
+            # The scanner reads a missing database as an empty history. That is right for a
+            # key that has never run, but once this cycle's ledger holds OpenCode usage the
+            # history has gone missing, and spend made since then cannot be counted.
+            if db_path.is_symlink() or self._has_recent_opencode_usage(key_id, start):
+                raise GeminiCreditError(f"OpenCode history for credit key {key_id} is missing or unsafe")
         entries = []
         for mid, msg in scan["messages"].items():
             if msg["ts_s"] < start and msg.get("final"):
@@ -993,9 +999,9 @@ class GeminiCreditKeys:
         if success_ts is not None and (success_ts < start or (epoch is not None and success_ts < epoch)):
             success_ts = None
         if success_ts is not None:
-            state = self.read_state(key_id)
-            if (_parse_iso(state.get("okAt")) or 0.0) < success_ts:
-                self._update_state(key_id, {"okAt": _iso(success_ts)})
+            # mark compares with the saved okAt under the key lock, so an older scan cannot
+            # move okAt backward past a newer success and revive a cleared failure.
+            self.mark(key_id, "ok", at=success_ts)
         # Look at every error after the last success, newest first, and act on the
         # newest one that says something about the key. A timeout after a 402
         # must not hide the 402.
@@ -1014,6 +1020,16 @@ class GeminiCreditKeys:
                 self.mark(key_id, kind, at=err_ts, message=err_msg)
             break
         return {"id": key_id, "added": added}
+
+    def _has_recent_opencode_usage(self, key_id: str, cycle_start: float) -> bool:
+        """True when the ledger holds OpenCode usage from this cycle (or its lookback)."""
+        cutoff = cycle_start - HARVEST_LOOKBACK_S
+        for e in self.read_ledger(key_id)["entries"]:
+            if not isinstance(e, dict) or not str(e.get("id") or "").startswith("oc:"):
+                continue
+            if (_parse_iso(e.get("at")) or 0.0) >= cutoff:
+                return True
+        return False
 
     # -- status --------------------------------------------------------
 
@@ -1179,6 +1195,17 @@ class GeminiCreditKeys:
                     raise GeminiCreditError(f"Credit key {key_id} is no longer enrolled")
                 if row.get("disabled"):
                     raise GeminiCreditError(f"Credit key {key_id} is disabled")
+                # Recheck usability here: the caller's check ran before this lock, so the key
+                # may have been rotated (a replacement starts as unknown) or used up since.
+                # Under the registry lock the status, the custody file and the secret read
+                # below all belong to the same key.
+                current = self.key_status(key_id)
+                if not current["usable"]:
+                    if current["status"] == STATUS_OK:
+                        raise GeminiCreditError(
+                            f"Credit key {key_id} has ${current['remainingUsd']:.2f} left under its ceiling"
+                        )
+                    raise GeminiCreditError(f"Credit key {key_id} is {current['status']}")
                 xdg_root = self.prepare_xdg(key_id, sorted(extra))
                 env = self.build_env(key_id, xdg_root)
             if not quiet and sys.stderr.isatty():

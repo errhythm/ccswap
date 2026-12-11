@@ -862,6 +862,7 @@ def test_remove_refuses_while_run_holds_the_live_lock(temp_home, tmp_path, monke
     sw = _switcher()
     _enroll(sw, tmp_path, "a", KEY_A)
     pool = sw.credit_keys
+    pool.mark("a", "ok", at=time.time() + 1)  # run only launches a usable key
     seen = {}
 
     def fake_watch(key_id, child):
@@ -920,6 +921,7 @@ def test_replace_refuses_to_rotate_a_key_while_run_holds_the_live_lock(temp_home
     sw = _switcher()
     _enroll(sw, tmp_path, "a", KEY_A)
     pool = sw.credit_keys
+    pool.mark("a", "ok", at=time.time() + 1)  # run only launches a usable key
     seen = {}
 
     def fake_watch(key_id, child):
@@ -1135,3 +1137,109 @@ def test_watchdog_harvests_once_after_a_short_run_exits(temp_home, tmp_path, mon
     assert time.monotonic() - started < 30  # exited well before the first periodic check
     ids = [e["id"] for e in pool.read_ledger("a")["entries"]]
     assert "oc:m1" in ids
+
+
+# ----------------------------------------------------------------------
+# Review regressions, second round
+# ----------------------------------------------------------------------
+
+
+def _neon_success(db: Path, msg_id: str, ts_ms: int, *, seq: int = 1) -> None:
+    _insert_message(
+        db,
+        msg_id=msg_id,
+        seq=seq,
+        created_ms=ts_ms,
+        data={"model": {"providerID": "gemini-credits", "id": "gemini-4-neon"}, "finish": "stop",
+              "time": {"completed": ts_ms}, "tokens": {"input": 1_000_000, "output": 0}},
+    )
+
+
+def test_missing_history_after_use_reads_as_spend_unreadable(temp_home, tmp_path):
+    sw = _switcher()
+    _enroll(sw, tmp_path, "a", KEY_A)
+    _enroll(sw, tmp_path, "b", KEY_B)
+    pool = sw.credit_keys
+    # A key that has never run has no history and that is fine.
+    pool.mark("b", "ok", at=time.time() + 1)
+    assert pool.key_status("b")["status"] == STATUS_OK
+    pool.mark("a", "ok", at=time.time() + 1)
+    db = pool.xdg_dir("a") / "data" / "opencode" / "opencode.db"
+    _init_opencode_db(db)
+    _neon_success(db, "m1", int(time.time() * 1000))
+    assert pool.key_status("a")["status"] == STATUS_OK
+    assert pool.key_status("a")["spentUsd"] == pytest.approx(3.0)
+    # The database disappears after use: spend can no longer be counted.
+    for suffix in ("", "-wal", "-shm"):
+        Path(str(db) + suffix).unlink(missing_ok=True)
+    row = pool.key_status("a")
+    assert row["status"] == STATUS_SPEND_UNKNOWN and row["usable"] is False
+    # A symlink in its place is refused too, even for a key that never ran.
+    other = tmp_path / "elsewhere.db"
+    _init_opencode_db(other)
+    db.symlink_to(other)
+    assert pool.key_status("a")["status"] == STATUS_SPEND_UNKNOWN
+    db_b = pool.xdg_dir("b") / "data" / "opencode" / "opencode.db"
+    db_b.parent.mkdir(parents=True, exist_ok=True)
+    db_b.symlink_to(other)
+    assert pool.key_status("b")["status"] == STATUS_SPEND_UNKNOWN
+
+
+def test_older_harvest_cannot_move_ok_backward_and_revive_a_cleared_failure(temp_home, tmp_path, monkeypatch):
+    sw = _switcher()
+    _enroll(sw, tmp_path, "a", KEY_A)
+    pool = sw.credit_keys
+    base = time.time() + 10  # evidence must postdate enrollment
+    pool.mark("a", "invalid-key", at=base)
+    db = pool.xdg_dir("a") / "data" / "opencode" / "opencode.db"
+    _init_opencode_db(db)
+    _neon_success(db, "m1", int((base + 10) * 1000))
+
+    # Another process records a newer failure and a newer success that clears it, just
+    # before this harvest saves its (older) success time.
+    armed = {"on": False}
+    real_add, real_key_lock = pool.add_entries, pool._key_lock
+
+    def add_entries(*a, **k):
+        out = real_add(*a, **k)
+        armed["on"] = True
+        return out
+
+    def key_lock(key_id):
+        if armed["on"]:
+            armed["on"] = False
+            pool.mark("a", "invalid-key", at=base + 20)
+            pool.mark("a", "ok", at=base + 30)
+        return real_key_lock(key_id)
+
+    monkeypatch.setattr(pool, "add_entries", add_entries)
+    monkeypatch.setattr(pool, "_key_lock", key_lock)
+    pool.harvest("a")
+    assert gc._parse_iso(pool.read_state("a")["okAt"]) == pytest.approx(base + 30)
+    assert pool.key_status("a", harvest=False)["status"] == STATUS_OK
+
+
+def test_run_rechecks_the_key_under_its_launch_lock(temp_home, tmp_path, monkeypatch):
+    sw = _switcher()
+    _enroll(sw, tmp_path, "a", KEY_A)
+    pool = sw.credit_keys
+    pool.mark("a", "ok", at=time.time() + 1)
+    assert pool.key_status("a")["usable"] is True
+    launched = []
+    monkeypatch.setattr(gc.subprocess, "Popen", lambda *a, **k: launched.append(a) or object())
+    monkeypatch.setattr(pool, "_watch", lambda key_id, child: 0)
+    real_run = pool.run
+
+    def rotated_then_run(*a, **k):
+        # `keys add --replace` lands between the caller's check and the launch lock.
+        pool.enroll("a", _key_file(tmp_path, "rotated", KEY_B), replace=True)
+        return real_run(*a, **k)
+
+    monkeypatch.setattr(pool, "run", rotated_then_run)
+    with pytest.raises(SystemExit) as exc:
+        sw._run_on_credit_key("a", sys.executable, [], fail_closed=True, quiet=True)
+    assert exc.value.code == 3
+    assert launched == []
+    with pytest.raises(gc.ClaudeSwitchError, match="unknown"):
+        sw._run_on_credit_key("a", sys.executable, [], fail_closed=False, quiet=True)
+    assert launched == []
