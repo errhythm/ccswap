@@ -28,7 +28,7 @@ Or ccswap auto-picks by remaining quota — `ccswap switch --strategy best` (mos
 
 ## Refresh expired tokens
 
-If a saved account's login expires, renew it without switching to it:
+If a saved account's login expires, renew it without switching to it. A switch to an account whose saved login has expired is refused, `--force` included, because it would sign Claude Code out:
 
 ```bash
 ccswap relogin 2      # NUM, EMAIL or alias
