@@ -54,6 +54,9 @@ class Capabilities:
     warmup: bool = False
     plans: bool = False  # refresh_subscription_plans
     add_token: bool = False
+    # Adding an account runs an interactive sign-in instead of saving the current login, so
+    # it needs a real terminal: the dashboard and menu bar point to the CLI command instead.
+    interactive_add: bool = False
 
 
 @dataclass(frozen=True)
@@ -83,10 +86,22 @@ def _agy(debug: bool = False) -> UsageProvider:
     return AgyAccountSwitcher(debug=debug)
 
 
+def _opencode_ultra(debug: bool = False) -> UsageProvider:
+    from ccswap.opencode_ultra import OpenCodeUltraAccountSwitcher
+
+    return OpenCodeUltraAccountSwitcher(debug=debug)
+
+
 def _codex_cli(argv: list[str]) -> None:
     from ccswap.cli import _codex_command
 
     _codex_command(argv)
+
+
+def _opencode_ultra_cli(argv: list[str]) -> None:
+    from ccswap.cli import _opencode_ultra_command
+
+    _opencode_ultra_command(argv)
 
 
 _STRATEGIES = ("best", "next-available", "consume-first")
@@ -127,6 +142,13 @@ PROVIDERS: dict[str, ProviderSpec] = {
         "Antigravity",
         Capabilities(restart_after_switch=True, standby=True, session_mode=True),
         _agy,
+    ),
+    "opencode-ultra": ProviderSpec(
+        "opencode-ultra",
+        "OpenCode Ultra",
+        Capabilities(switch=False, disable=True, standby=True, session_mode=True, interactive_add=True),
+        _opencode_ultra,
+        _opencode_ultra_cli,
     ),
 }
 

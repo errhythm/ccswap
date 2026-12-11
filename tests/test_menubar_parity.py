@@ -22,12 +22,18 @@ import pytest
 from ccswap import cli, menubar_controller as mc, menubar_popover as mp
 from ccswap.agy import AgyAccountSwitcher
 from ccswap.codex import CodexAccountSwitcher
+from ccswap.opencode_ultra import OpenCodeUltraAccountSwitcher
 from ccswap.providers import PROVIDERS
 from ccswap.settings import AutoSwitchSettings
 from ccswap.switcher import ClaudeAccountSwitcher
 from tests.test_menubar_controller import FakeSwitcher, snap, usage
 
-REAL = {"claude": ClaudeAccountSwitcher, "codex": CodexAccountSwitcher, "agy": AgyAccountSwitcher}
+REAL = {
+    "claude": ClaudeAccountSwitcher,
+    "codex": CodexAccountSwitcher,
+    "agy": AgyAccountSwitcher,
+    "opencode-ultra": OpenCodeUltraAccountSwitcher,
+}
 ACTIONS = ("switch", "switch_to", "set_account_disabled", "remove_account",
            "add_account", "add_account_from_token")
 
@@ -250,3 +256,34 @@ def test_remove_cancelled_reaches_nothing(menu):
     reply = mp.dispatch(menu.ctl, {"action": "remove", "provider": "agy", "number": 1},
                         confirm=lambda *_: False)
     assert reply["cancelled"] and all(sw.calls == [] for sw in menu.sws.values())
+
+
+def test_opencode_ultra_switch_refused_and_disable_matches_cli(tmp_path, monkeypatch):
+    claude = Recorder(snap((1, "a@x.com", usage())), config_path=tmp_path / "claude.json")
+    ultra = Recorder(snap((1, "user1@gmail.com", None), active=None))
+    provs = {
+        "claude": PROVIDERS["claude"],
+        "opencode-ultra": replace(PROVIDERS["opencode-ultra"], factory=lambda: ultra),
+    }
+    monkeypatch.setattr("ccswap.claude_integration.is_enabled", lambda key: False)
+    monkeypatch.setattr(mc, "load_settings", lambda root: AutoSwitchSettings())
+    ctl = mc.MenuBarController(
+        claude, tmp_path, tmp_path / "log", notify=lambda *a: None, alert=lambda *a: None, providers=provs
+    )
+    ctl._spawn = lambda fn, *a: fn(*a)
+
+    # switch is disabled in capabilities
+    reply = mp.dispatch(ctl, {"action": "switch", "provider": "opencode-ultra", "number": 1}, confirm=lambda *_: True)
+    assert not reply["ok"] and ultra.calls == []
+
+    # disable matches CLI
+    mock = MagicMock()
+    with patch("ccswap.opencode_ultra.OpenCodeUltraAccountSwitcher", return_value=mock):
+        cli._opencode_ultra_command(["disable", "1"])
+    expected = [norm("opencode-ultra", n, a, k) for n, a, k in mock.mock_calls if n in ACTIONS]
+    reply = mp.dispatch(
+        ctl, {"action": "toggleDisabled", "provider": "opencode-ultra", "number": 1, "disabled": True},
+        confirm=lambda *_: True,
+    )
+    assert reply["ok"]
+    assert [norm("opencode-ultra", *c) for c in ultra.calls] == expected

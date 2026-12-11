@@ -27,20 +27,27 @@ def _protocol_methods(proto) -> dict[str, object]:
 def _provider_class(spec):
     # The factory imports lazily; calling it with the class's own ctor is
     # avoided (it would touch the real store), so resolve the class by name.
-    module = {"claude": "switcher", "codex": "codex", "agy": "agy"}[spec.id]
+    module = {
+        "claude": "switcher",
+        "codex": "codex",
+        "agy": "agy",
+        "opencode-ultra": "opencode_ultra",
+    }[spec.id]
     cls_name = {
         "claude": "ClaudeAccountSwitcher",
         "codex": "CodexAccountSwitcher",
         "agy": "AgyAccountSwitcher",
+        "opencode-ultra": "OpenCodeUltraAccountSwitcher",
     }[spec.id]
     mod = __import__(f"ccswap.{module}", fromlist=[cls_name])
     return getattr(mod, cls_name)
 
 
 def test_ids_unique_and_ordered():
-    assert list(providers.PROVIDERS) == ["claude", "codex", "agy"]
+    assert list(providers.PROVIDERS) == ["claude", "codex", "agy", "opencode-ultra"]
     assert all(k == s.id for k, s in providers.PROVIDERS.items())
     assert providers.get("codex").label == "Codex"
+    assert providers.get("opencode-ultra").label == "OpenCode Ultra"
     with pytest.raises(KeyError):
         providers.get("nope")
 
@@ -94,7 +101,7 @@ def test_protocol_methods_accept_the_documented_arguments():
 def test_import_is_lazy():
     code = (
         "import sys, ccswap.providers\n"
-        "bad = [m for m in ('ccswap.switcher', 'ccswap.codex', 'ccswap.agy')"
+        "bad = [m for m in ('ccswap.switcher', 'ccswap.codex', 'ccswap.agy', 'ccswap.opencode_ultra')"
         " if m in sys.modules]\n"
         "assert not bad, bad"
     )
