@@ -11,7 +11,7 @@ import subprocess
 import sys
 import textwrap
 import time
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 import pytest
@@ -993,3 +993,145 @@ def test_successful_probe_keeps_a_failure_recorded_while_it_was_in_flight(temp_h
     assert "freeTierAt" not in state  # older than the probe: cleared
     assert "depletedAt" in state  # newer than the probe: kept
     assert pool.key_status("a")["status"] == STATUS_DEPLETED
+
+
+# ----------------------------------------------------------------------
+# Review regressions: ordering of evidence and charges
+# ----------------------------------------------------------------------
+
+
+def test_late_failure_report_does_not_replace_newer_evidence_of_the_same_kind(temp_home, tmp_path):
+    sw = _switcher()
+    _enroll(sw, tmp_path, "a", KEY_A)
+    pool = sw.credit_keys
+    base = time.time() + 60  # evidence must postdate enrollment
+    t1, t2, t3 = base, base + 60, base + 120
+    pool.mark("a", "free-tier", at=t3, message="newest free tier")
+    pool.mark("a", "ok", at=t2)
+    assert pool.key_status("a", harvest=False)["status"] == STATUS_FREE_TIER
+    # A delayed report of an older failure arrives last; it must not pull freeTierAt back
+    # behind the success and return the key to rotation.
+    pool.mark("a", "free-tier", at=t1, message="old free tier")
+    state = pool.read_state("a")
+    assert gc._parse_iso(state["freeTierAt"]) == pytest.approx(t3)
+    assert state["freeTierMessage"] == "newest free tier"
+    assert pool.key_status("a", harvest=False)["status"] == STATUS_FREE_TIER
+    # Successes do not move backward either.
+    pool.mark("a", "ok", at=t1)
+    assert gc._parse_iso(pool.read_state("a")["okAt"]) == pytest.approx(t2)
+    pool.mark("a", "depleted", at=t3)
+    pool.mark("a", "depleted", at=t1)
+    assert gc._parse_iso(pool.read_state("a")["depletedAt"]) == pytest.approx(t3)
+
+
+def test_upsert_never_moves_a_final_charge_backward(temp_home, tmp_path):
+    sw = _switcher()
+    _enroll(sw, tmp_path, "a", KEY_A)
+    pool = sw.credit_keys
+    created = _iso(time.time() - 120)
+    completed = _iso(time.time() - 60)
+    partial = {"id": "oc:m1", "at": created, "model": "gemini-4-neon", "inputTokens": 1000,
+               "costUsd": 0.003, "source": "opencode"}
+    final = {"id": "oc:m1", "at": completed, "model": "gemini-4-neon", "inputTokens": 1_000_000,
+             "costUsd": 3.0, "source": "opencode", "final": True}
+    pool.add_entries("a", [final], upsert=True)
+    # A slower scan that read the message mid-stream writes after the final charge landed.
+    pool.add_entries("a", [partial], upsert=True)
+    pool.add_entries("a", [partial], replace_ids=["oc:m1"])
+    (entry,) = pool.read_ledger("a")["entries"]
+    assert entry["costUsd"] == pytest.approx(3.0)
+    assert entry["at"] == completed and entry["final"] is True
+    # Growth still lands: a partial charge is replaced by a larger read and then the final one.
+    pool.add_entries("a", [{**partial, "id": "oc:m2"}], upsert=True)
+    pool.add_entries("a", [{**partial, "id": "oc:m2", "inputTokens": 5000, "costUsd": 0.015}], upsert=True)
+    assert pool.read_ledger("a")["entries"][1]["inputTokens"] == 5000
+    pool.add_entries("a", [{**final, "id": "oc:m2"}], upsert=True)
+    assert pool.read_ledger("a")["entries"][1]["costUsd"] == pytest.approx(3.0)
+
+
+def test_request_spanning_the_reset_is_charged_once_to_the_cycle_it_completed_in(temp_home, tmp_path):
+    sw = _switcher()
+    # A reset two days out, so the post-reset turns postdate enrollment and count as evidence.
+    today = datetime.now(timezone.utc).replace(hour=0, minute=0, second=0, microsecond=0)
+    reset_dt = today + timedelta(days=2)
+    reset = reset_dt.timestamp()
+    _enroll(sw, tmp_path, "a", KEY_A, reset_day=reset_dt.day)
+    pool = sw.credit_keys
+    db = pool.xdg_dir("a") / "data" / "opencode" / "opencode.db"
+    _init_opencode_db(db)
+    created_ms = int((reset - 3600) * 1000)
+    model = {"providerID": "gemini-credits", "id": "gemini-4-neon"}
+    _insert_message(
+        db,
+        msg_id="span",
+        created_ms=created_ms,
+        data={"model": model, "time": {"created": created_ms}, "tokens": {"input": 100_000, "output": 0}},
+    )
+    # A message that finished before the reset belongs to the old cycle and stays there.
+    _insert_message(
+        db,
+        msg_id="old",
+        seq=2,
+        created_ms=created_ms - 60_000,
+        data={"model": model, "finish": "stop", "time": {"completed": created_ms - 30_000},
+              "tokens": {"input": 1_000_000, "output": 0}},
+    )
+    pool.harvest("a", now=reset - 1800)
+    row = pool.registry()["keys"]["a"]
+    assert pool.cycle_spend("a", row, reset - 1800)["spentUsd"] == pytest.approx(3.3)
+
+    # The request finishes after the reset, then fails on a 402 in a later turn.
+    completed_ms = int((reset + 3600) * 1000)
+    conn = sqlite3.connect(str(db))
+    conn.execute(
+        "UPDATE session_message SET data = ? WHERE id = 'span'",
+        (json.dumps({"model": model, "finish": "stop", "time": {"created": created_ms, "completed": completed_ms},
+                     "tokens": {"input": 1_000_000, "output": 0}}),),
+    )
+    conn.commit()
+    conn.close()
+    _insert_message(
+        db,
+        msg_id="err",
+        seq=3,
+        created_ms=created_ms + 1000,
+        data={"model": model, "finish": "error", "time": {"completed": completed_ms + 1000},
+              "error": {"message": "Your prepayment credits are depleted. Please go to AI Studio"}},
+    )
+    pool.harvest("a", now=reset + 7200)
+    assert pool.cycle_spend("a", row, reset + 7200)["spentUsd"] == pytest.approx(3.0)
+    assert pool.cycle_spend("a", row, reset - 1800)["spentUsd"] == pytest.approx(3.0)  # only "old"
+    assert sorted(e["id"] for e in pool.read_ledger("a")["entries"]) == ["oc:old", "oc:span"]
+    assert gc._parse_iso(pool.read_state("a")["depletedAt"]) == pytest.approx(completed_ms / 1000 + 1)
+
+
+def test_watchdog_harvests_once_after_a_short_run_exits(temp_home, tmp_path, monkeypatch):
+    monkeypatch.setattr(gc, "WATCH_INTERVAL_S", 60.0)
+    sw = _switcher(FakeProber((200, OK_200)))
+    _enroll(sw, tmp_path, "a", KEY_A)
+    pool = sw.credit_keys
+    pool.probe("a")
+    message = {"model": {"providerID": "gemini-credits", "id": "gemini-4-neon"}, "finish": "stop",
+               "tokens": {"input": 1_000_000, "output": 0}}
+    body = f"""
+    import json, os, sqlite3, time
+    from pathlib import Path
+    db = Path(os.environ["XDG_DATA_HOME"]) / "opencode" / "opencode.db"
+    db.parent.mkdir(parents=True, exist_ok=True)
+    conn = sqlite3.connect(str(db))
+    conn.execute("CREATE TABLE IF NOT EXISTS session_message (id TEXT PRIMARY KEY, session_id TEXT, seq INTEGER, type TEXT, time_created INTEGER, time_updated INTEGER, data TEXT)")
+    now = int(time.time() * 1000)
+    data = json.loads({json.dumps(json.dumps(message))})
+    data["time"] = {{"completed": now}}
+    conn.execute("INSERT INTO session_message VALUES ('m1', 's1', 1, 'assistant', ?, ?, ?)", (now, now, json.dumps(data)))
+    conn.commit(); conn.close()
+    """
+    quick = tmp_path / "bin" / "quick"
+    quick.parent.mkdir(parents=True, exist_ok=True)
+    quick.write_text(f"#!{sys.executable}\n{textwrap.dedent(body)}", encoding="utf-8")
+    quick.chmod(0o755)
+    started = time.monotonic()
+    assert pool.run("a", str(quick), ["run", "hi"], quiet=True) == 0
+    assert time.monotonic() - started < 30  # exited well before the first periodic check
+    ids = [e["id"] for e in pool.read_ledger("a")["entries"]]
+    assert "oc:m1" in ids

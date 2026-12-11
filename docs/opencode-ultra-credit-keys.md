@@ -76,6 +76,15 @@ ccswap stays the parent process on a key (it does not `exec`), copies the
 session's usage into the key's ledger every 15 seconds with the same scanner
 the Ultra slots use, and stops OpenCode when the key reaches its ceiling or
 Google answers 402.
+When OpenCode exits, ccswap copies its usage once more before releasing the
+key, so a run shorter than 15 seconds, and the tail of a longer one, are in the
+ledger as soon as `run` returns.
+
+Each OpenCode message is one ledger entry, dated by when it completed, so a
+request that starts before the reset day and finishes after it is charged to
+the new cycle. ccswap looks back one day before the cycle start for such
+requests. A charge read while a message is still streaming is replaced by its
+final charge, never the other way round, even when two scans race.
 
 ## Known limits
 
@@ -91,5 +100,7 @@ Google answers 402.
 `keys record-spend ID --model M --input N --cached N --output N [--cost USD]`
 and `keys record-status ID depleted|free-tier|ok` let another tool that uses the
 same key record its spend and Google's answers into ccswap's ledger. `--cost`
-must be a positive, finite USD amount; anything else is an error. `keys list
---json` gives it the current status.
+must be a positive, finite USD amount; anything else is an error. A status
+report older than one of the same kind already on record is ignored, so a late
+report cannot put a key back into rotation. `keys list --json` gives it the
+current status.

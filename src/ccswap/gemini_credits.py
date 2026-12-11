@@ -76,6 +76,10 @@ WATCH_INTERVAL_S = 15.0
 WATCH_KILL_GRACE_S = 10.0
 WATCH_MAX_STATUS_FAILURES = 3
 _LOCK_TIMEOUT_S = 30.0
+# How far before the cycle start a harvest looks for requests that began in the
+# previous cycle and finished in this one. Such a request is charged to the cycle
+# it completed in.
+HARVEST_LOOKBACK_S = 86400.0
 _LEDGER_KEEP_DAYS = 400
 
 STATUS_OK = "ok"
@@ -216,6 +220,15 @@ def _row_usd(row: Mapping[str, Any], key: str, default: float) -> float:
     if isinstance(value, bool) or not isinstance(value, (int, float)) or not math.isfinite(value) or value <= 0:
         return default
     return float(value)
+
+
+def _entry_progress(entry: Mapping[str, Any]) -> tuple[bool, float, int]:
+    """How far along a ledger charge is: a finished message, then cost, then tokens.
+
+    A scan can only ever see a message's counts grow, so a lower value is an older read.
+    """
+    tokens = sum(int(entry.get(k) or 0) for k in ("inputTokens", "cachedTokens", "outputTokens"))
+    return bool(entry.get("final")), float(entry.get("costUsd") or 0.0), tokens
 
 
 def read_key_file(path: Path) -> str:
@@ -603,8 +616,10 @@ class GeminiCreditKeys:
         """Append ledger entries deduplicated by ``id``.
 
         ``replace_ids`` (or every id, with ``upsert``) overwrite an existing
-        entry when its content changed, so a message whose token counts grow
-        after the first scan is charged at its final cost.
+        entry when the new one is further along, so a message whose token counts
+        grow after the first scan is charged at its final cost. A charge never
+        moves backward: a scan that read a message before it finished cannot
+        overwrite the final charge another scan already saved.
         """
         replace = set(replace_ids)
         changed = False
@@ -621,7 +636,8 @@ class GeminiCreditKeys:
                     continue
                 if entry["id"] in by_id:
                     idx = by_id[entry["id"]]
-                    if (upsert or entry["id"] in replace) and doc["entries"][idx] != entry:
+                    old = doc["entries"][idx]
+                    if (upsert or entry["id"] in replace) and _entry_progress(entry) > _entry_progress(old):
                         doc["entries"][idx] = entry
                         changed = True
                     continue
@@ -664,6 +680,8 @@ class GeminiCreditKeys:
         }
         if raw.get("estimated"):
             out["estimated"] = True
+        if raw.get("final"):
+            out["final"] = True
         return out
 
     def cycle_spend(self, key_id: str, row: Mapping[str, Any], now: float) -> dict[str, Any]:
@@ -774,20 +792,29 @@ class GeminiCreditKeys:
         when = self._clock() if at is None else at
         msg = redact(message or "")[:300] or None
         if kind == "ok":
-            state = self.read_state(key_id)
-            prior_ok = _parse_iso(state.get("okAt")) or 0.0
-            return self._update_state(key_id, {"okAt": _iso(max(prior_ok, when))})
-        if kind == "depleted":
+            stamp, updates = "okAt", {"okAt": _iso(when)}
+        elif kind == "depleted":
             _, nxt = billing_cycle(when, int(row.get("resetDay") or DEFAULT_RESET_DAY))
-            return self._update_state(
-                key_id,
-                {"depletedAt": _iso(when), "depletedUntil": _iso(nxt), "depletedMessage": msg},
-            )
-        if kind == "free-tier":
-            return self._update_state(key_id, {"freeTierAt": _iso(when), "freeTierMessage": msg})
-        if kind == "invalid-key":
-            return self._update_state(key_id, {"invalidKeyAt": _iso(when), "invalidKeyMessage": msg})
-        raise GeminiCreditError(f"Unknown evidence kind {kind!r}")
+            stamp = "depletedAt"
+            updates = {"depletedAt": _iso(when), "depletedUntil": _iso(nxt), "depletedMessage": msg}
+        elif kind == "free-tier":
+            stamp, updates = "freeTierAt", {"freeTierAt": _iso(when), "freeTierMessage": msg}
+        elif kind == "invalid-key":
+            stamp, updates = "invalidKeyAt", {"invalidKeyAt": _iso(when), "invalidKeyMessage": msg}
+        else:
+            raise GeminiCreditError(f"Unknown evidence kind {kind!r}")
+        with self._key_lock(key_id):
+            # Compare under the key lock: a report that arrives late must not replace
+            # newer evidence of the same kind, or an older failure could fall behind a
+            # success and put the key back into rotation.
+            state = self.read_state(key_id)
+            prior = _parse_iso(state.get(stamp))
+            if prior is not None and prior >= when:
+                return state
+            state.update(updates)
+            state = {k: v for k, v in state.items() if v is not None}
+            self._write_json(self.state_path(key_id), state)
+            return state
 
     @staticmethod
     def _status_from(state: Mapping[str, Any], spent: float, ceiling: float, now: float) -> tuple[str, str | None]:
@@ -925,11 +952,20 @@ class GeminiCreditKeys:
         row = reg["keys"][key_id]
         start, _ = billing_cycle(now, int(row.get("resetDay") or DEFAULT_RESET_DAY))
         db_path = self.xdg_dir(key_id) / "data" / "opencode" / "opencode.db"
-        scan = self._owner._scan_db_messages(db_path, since_s=start, provider_ids=(CREDIT_PROVIDER_ID,))
+        # Look back past the cycle start so a request created before the reset and
+        # finished after it is still read. A message is dated by its completion time,
+        # so its final charge lands in the cycle it completed in; the entry id is the
+        # message id, so a partial charge saved earlier is moved, not counted twice.
+        scan = self._owner._scan_db_messages(
+            db_path, since_s=start - HARVEST_LOOKBACK_S, provider_ids=(CREDIT_PROVIDER_ID,)
+        )
         if scan.get("scan_failed"):
             raise GeminiCreditError(f"Cannot read OpenCode history for credit key {key_id}")
         entries = []
         for mid, msg in scan["messages"].items():
+            if msg["ts_s"] < start and msg.get("final"):
+                # Finished in an earlier cycle; earlier harvests already charged it.
+                continue
             tokens = msg.get("tokens") if isinstance(msg.get("tokens"), Mapping) else {}
             cache = tokens.get("cache") if isinstance(tokens.get("cache"), Mapping) else {}
             cost = _price_tokens(msg.get("model") or "", tokens)
@@ -945,6 +981,7 @@ class GeminiCreditKeys:
                     "outputTokens": int(tokens.get("output") or 0) + int(tokens.get("reasoning") or 0),
                     "costUsd": cost,
                     "source": "opencode",
+                    "final": bool(msg.get("final")),
                 }
             )
         # Upsert: a message scanned mid-stream is charged again once its final counts land.
@@ -953,7 +990,7 @@ class GeminiCreditKeys:
         # about whether the current credential works.
         epoch = _parse_iso(row.get("enrolledAt"))
         success_ts = scan.get("latest_success_ts")
-        if epoch is not None and success_ts is not None and success_ts < epoch:
+        if success_ts is not None and (success_ts < start or (epoch is not None and success_ts < epoch)):
             success_ts = None
         if success_ts is not None:
             state = self.read_state(key_id)
@@ -966,7 +1003,7 @@ class GeminiCreditKeys:
         for err_ts, err_msg in sorted(scan.get("errors") or (), reverse=True):
             if success_ts is not None and err_ts <= success_ts:
                 break
-            if epoch is not None and err_ts < epoch:
+            if err_ts < start or (epoch is not None and err_ts < epoch):
                 break
             kind = classify_api_error(None, err_msg)
             if kind not in markers:
@@ -1167,38 +1204,46 @@ class GeminiCreditKeys:
         for sig in (signal.SIGTERM, signal.SIGINT, signal.SIGHUP):
             with contextlib.suppress(ValueError, OSError):
                 previous[sig] = signal.signal(sig, _forward)
-        status_failures = 0
         try:
-            while True:
-                try:
-                    return child.wait(timeout=WATCH_INTERVAL_S)
-                except subprocess.TimeoutExpired:
-                    pass
-                try:
-                    row = self.key_status(key_id)
-                except Exception:  # noqa: BLE001 - counted below; the ceiling cannot be enforced blind
-                    status_failures += 1
-                    if status_failures >= WATCH_MAX_STATUS_FAILURES:
-                        print(
-                            f"ccswap opencode-ultra run: stopping, cannot read the status of credit key {key_id}",
-                            file=sys.stderr,
-                        )
-                        self._stop(child)
-                        return 3
-                    continue
-                status_failures = 0
-                if row["status"] in UNAVAILABLE_STATUSES:
-                    print(
-                        f"ccswap opencode-ultra run: stopping, credit key {key_id} is {row['status']}"
-                        f" (spent ${row['spentUsd'] or 0:.2f} of ${row['ceilingUsd']:.2f} ceiling)",
-                        file=sys.stderr,
-                    )
-                    self._stop(child)
-                    return 3
+            return self._watch_loop(key_id, child)
         finally:
             for sig, handler in previous.items():
                 with contextlib.suppress(ValueError, OSError, TypeError):
                     signal.signal(sig, handler)
+            if child.poll() is not None:
+                # Fold in what the session spent since the last check (or all of it, for a
+                # run shorter than one interval) while the live lock is still held.
+                with contextlib.suppress(Exception):
+                    self.harvest(key_id)
+
+    def _watch_loop(self, key_id: str, child: subprocess.Popen) -> int:
+        status_failures = 0
+        while True:
+            try:
+                return child.wait(timeout=WATCH_INTERVAL_S)
+            except subprocess.TimeoutExpired:
+                pass
+            try:
+                row = self.key_status(key_id)
+            except Exception:  # noqa: BLE001 - counted below; the ceiling cannot be enforced blind
+                status_failures += 1
+                if status_failures >= WATCH_MAX_STATUS_FAILURES:
+                    print(
+                        f"ccswap opencode-ultra run: stopping, cannot read the status of credit key {key_id}",
+                        file=sys.stderr,
+                    )
+                    self._stop(child)
+                    return 3
+                continue
+            status_failures = 0
+            if row["status"] in UNAVAILABLE_STATUSES:
+                print(
+                    f"ccswap opencode-ultra run: stopping, credit key {key_id} is {row['status']}"
+                    f" (spent ${row['spentUsd'] or 0:.2f} of ${row['ceilingUsd']:.2f} ceiling)",
+                    file=sys.stderr,
+                )
+                self._stop(child)
+                return 3
 
     @staticmethod
     def _stop(child: subprocess.Popen) -> None:
