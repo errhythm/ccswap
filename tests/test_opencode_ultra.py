@@ -1544,17 +1544,21 @@ def test_exec_run_selects_and_locks_under_roster_lock(temp_home, tmp_path, monke
     class Execd(Exception):
         pass
 
-    def fake_execv(path, argv):
+    def fake_execve(path, argv, env):
         seen["live_locked"] = switcher.is_live_locked("1")
+        seen["env_xdg"] = env.get("XDG_DATA_HOME")
         raise Execd
 
     monkeypatch.setattr(OpenCodeUltraAccountSwitcher, "auto_pick_account", checking_pick)
-    monkeypatch.setattr(mod.os, "execv", fake_execv)
-    monkeypatch.setattr(mod.os.environ, "clear", lambda: None)
+    monkeypatch.setattr(mod.os, "execve", fake_execve)
+    parent_xdg = os.environ.get("XDG_DATA_HOME")
     with pytest.raises(Execd):
         switcher.exec_run(["run", "hi"], auto_pick=True)
     assert seen["roster_lock_free"] is False
     assert seen["live_locked"] is True
+    # The child gets the slot's XDG tree; this process keeps its own environment.
+    assert seen["env_xdg"] == str(switcher.account_xdg_dir("1") / "data")
+    assert os.environ.get("XDG_DATA_HOME") == parent_xdg
     # The live lock is released when exec fails.
     assert switcher.is_live_locked("1") is False
 
@@ -1788,11 +1792,10 @@ def test_run_path_persists_a_new_402(temp_home, tmp_path, monkeypatch):
     class Execd(Exception):
         pass
 
-    def fake_execv(path, argv):
+    def fake_execve(path, argv, env):
         raise Execd
 
-    monkeypatch.setattr(mod.os, "execv", fake_execv)
-    monkeypatch.setattr(mod.os.environ, "clear", lambda: None)
+    monkeypatch.setattr(mod.os, "execve", fake_execve)
     with pytest.raises(Execd):
         switcher.exec_run(["run", "hi"], auto_pick=True)
     stored = json.loads(switcher.usage_state_path("1").read_text(encoding="utf-8"))

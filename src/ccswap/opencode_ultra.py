@@ -2120,9 +2120,9 @@ class OpenCodeUltraAccountSwitcher:
             for rel in ("data", "config/opencode", "cache", "state"):
                 self._ensure_private_dir(meta_root / rel)
             env = build_isolated_env(meta_root)
-            os.environ.clear()
-            os.environ.update(env)
-            os.execv(opencode_bin, [opencode_bin, *opencode_args])
+            # Pass the env to exec rather than rewriting os.environ: if exec fails, this
+            # process (and ccswap's own XDG data path) keeps its environment.
+            os.execve(opencode_bin, [opencode_bin, *opencode_args], env)
             return
 
         # Select the slot and take its shared live lock while holding the roster lock, so two
@@ -2186,9 +2186,7 @@ class OpenCodeUltraAccountSwitcher:
                 )
             os.set_inheritable(fd, True)
             env = build_isolated_env(xdg_root)
-            os.environ.clear()
-            os.environ.update(env)
-            os.execv(opencode_bin, [opencode_bin, *opencode_args])
+            os.execve(opencode_bin, [opencode_bin, *opencode_args], env)
         except BaseException:
             with contextlib.suppress(OSError):
                 fcntl.flock(fd, fcntl.LOCK_UN)
