@@ -1569,6 +1569,86 @@ class TestAutoCommand:
         _, agy_engines = self._run_with_agy(["--once", "--no-antigravity"], temp_home)
         assert agy_engines == []
 
+    def _run_with_side_engines(self, argv, temp_home):
+        from ccswap.autoswitch import NoSwitchEvent
+
+        class FakeAgyEngine(self.FakeEngine):
+            instances: list = []
+
+        class FakeCodexEngine(self.FakeEngine):
+            instances: list = []
+
+            def tick(self):
+                self.on_event(NoSwitchEvent(reason="below-threshold"))
+                return super().tick()
+
+        with patch("ccswap.agy_autoswitch.AgyAutoSwitchEngine", FakeAgyEngine), \
+             patch("ccswap.codex_autoswitch.CodexAutoSwitchEngine", FakeCodexEngine):
+            code = self._run(argv, temp_home)
+        return code, FakeAgyEngine.instances, FakeCodexEngine.instances
+
+    def test_codex_is_off_by_default(self, temp_home):
+        _, _, codex_engines = self._run_with_side_engines(["--once"], temp_home)
+        assert codex_engines == []
+
+    def test_codex_once_ticks_it_and_keeps_claude_exit_code(self, temp_home, capsys):
+        from ccswap.autoswitch import TickOutcome
+
+        self.FakeEngine.tick_outcome = TickOutcome.SWITCHED
+        code, agy, codex_engines = self._run_with_side_engines(
+            ["--once", "--codex", "--dry-run"], temp_home
+        )
+        assert code == 0
+        assert agy == []
+        assert len(codex_engines) == 1
+        assert codex_engines[0].dry_run is True
+        assert codex_engines[0].settings is self.FakeEngine.instances[0].settings
+        assert "Codex: no switch: below-threshold" in capsys.readouterr().out
+
+    def test_codex_setting_enables_it_beside_antigravity_and_tags_json(
+        self, temp_home, capsys
+    ):
+        from ccswap.paths import get_backup_root
+
+        backup = get_backup_root()
+        backup.mkdir(parents=True, exist_ok=True)
+        (backup / "settings.json").write_text(json.dumps({
+            "schemaVersion": 1,
+            "autoswitch": {"codex": True, "antigravity": True},
+        }))
+        _, agy, codex_engines = self._run_with_side_engines(["--once", "--json"], temp_home)
+        assert len(agy) == 1
+        assert len(codex_engines) == 1
+        payloads = [json.loads(ln) for ln in capsys.readouterr().out.strip().splitlines()]
+        assert {"provider": "codex", "event": "no-switch"}.items() <= payloads[-1].items()
+        _, _, codex_engines = self._run_with_side_engines(["--once", "--no-codex"], temp_home)
+        assert codex_engines == []
+
+    def test_codex_loop_runs_in_its_own_thread_and_stops_with_claude(
+        self, temp_home, monkeypatch, capsys
+    ):
+        import threading
+
+        seen: dict = {}
+
+        class CodexEngine(self.FakeEngine):
+            def run_loop(self):
+                seen["thread"] = threading.current_thread().name
+                return 0
+
+            def stop(self):
+                seen["stopped"] = True
+
+        monkeypatch.setattr("ccswap.autoswitch.AutoSwitchEngine", self.FakeEngine)
+        monkeypatch.setattr("ccswap.codex_autoswitch.CodexAutoSwitchEngine", CodexEngine)
+        monkeypatch.setattr(os, "geteuid", lambda: 1000, raising=False)
+        monkeypatch.setattr(sys, "argv", ["ccswap", "auto", "--codex"])
+        with pytest.raises(SystemExit) as exited:
+            cli.main()
+        assert exited.value.code == 0
+        assert seen == {"thread": "ccswap-codex-auto", "stopped": True}
+        assert "Codex on" in capsys.readouterr().out
+
     @pytest.mark.parametrize(("flag", "saved", "expected", "label"), [
         ("--remaining", "used", "12%", "left"),
         ("--used", "remaining", "88%", "used"),
@@ -1708,7 +1788,7 @@ class TestAutoCommand:
     def test_shutdown_says_it_is_waiting_on_a_slow_antigravity_tick(
         self, temp_home, capsys, monkeypatch
     ):
-        monkeypatch.setattr(cli, "_AGY_STOP_GRACE_S", 0.0)
+        monkeypatch.setattr(cli, "_SIDE_STOP_GRACE_S", 0.0)
         code, tick_done = self._run_with_slow_agy_tick(temp_home, lambda: 0)
         assert code == 0
         assert tick_done
