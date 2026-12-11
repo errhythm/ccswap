@@ -35,6 +35,10 @@ token, and a Google account that is already enrolled are rejected. If the
 canary comes back with the monthly-allowance 402, the account is still enrolled
 and marked exhausted until its reset time.
 
+`login` needs a terminal for the sign-in, so the dashboard and the menu bar do
+not start it. Their add action tells you to run `ccswap opencode-ultra login`
+instead.
+
 `login --reauth NUM|EMAIL` refreshes a slot's credential in place and refuses if
 the new login is a different Google account or the slot has a live session.
 
@@ -43,7 +47,8 @@ the new login is a different Google account or the slot has a live session.
 ccswap reads each slot's `opencode.db` read-only (WAL-safe) and prices every
 assistant message from its token counts with a fixed per-model rate table. Forked
 sessions are followed through `session_v2` so a fork does not count its parent's
-messages twice. `list` and `usage` show the 30-day spend.
+messages twice, including when a fork's copy of a message also shows up in the
+usage sidecar. `list` and `usage` show the 30-day spend.
 
 When a message fails with "reached your monthly Google AI Ultra allowance", the
 slot is marked exhausted. The reset time comes from "It resets in 4d 3h" when
@@ -82,10 +87,12 @@ Without an account, `run` picks one:
 
 - `lowest-spend` (default) takes the healthy slot with the lowest 30-day spend
   and skips slots with a live session.
-- `sticky` stays on the first healthy slot in slot order, even while it has a
-  live session, and moves on only when that slot hits a 402, is disabled, or
-  expires. Use it when one long-lived client keeps restarting OpenCode and
-  should resume its sessions on the same account.
+- `sticky` starts on the first healthy slot in slot order and then keeps the
+  slot it last launched on (saved in `sticky.json`), even while that slot has a
+  live session. It moves to the first healthy slot only when the current one
+  hits a 402, is disabled, expires, or is removed, and it does not move back
+  when an earlier slot recovers. Use it when one long-lived client keeps
+  restarting OpenCode and should resume its sessions on the same account.
 
 A slot whose OpenCode database is missing, or whose database, state file or
 usage sidecar can't be read, is skipped, since its allowance is unknown. Launches
@@ -122,6 +129,8 @@ carries a plugin, that nothing is symlinked into `~/.local`, and that no Google
 account is enrolled twice. With `--client-settings`, it also reads a client
 settings JSON file that lists `providerInstances` and checks each instance
 whose id or `binaryPath` mentions `opencode-ultra`: the `environment` must be an
-array of `{name, value}` entries and the wrapper must be executable, call
-`opencode-ultra run ... -- "$@"`, and pass `--fail-closed`. A settings path
-that does not exist is a failure. `doctor` exits non-zero when any check fails.
+array of `{name, value}` entries, `config` must be an object, and the wrapper
+must be executable, call `opencode-ultra run ... -- "$@"` with `"$@"` as the
+last argument so every argument the client passes is forwarded, and pass
+`--fail-closed`. A settings path that does not exist, or a settings file that
+is not a JSON object, is a failure. `doctor` exits non-zero when any check fails.

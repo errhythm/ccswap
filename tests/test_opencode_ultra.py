@@ -2004,3 +2004,207 @@ def test_login_rolls_back_the_promoted_directory_when_the_roster_save_fails(temp
     result = switcher.login()
     assert result["number"] == 1
     assert switcher.account_xdg_dir("1").is_dir()
+
+
+# ----------------------------------------------------------------------
+# Review regressions: removed-slot state, sticky persistence, fork copies
+# in the sidecar, doctor wrapper and settings shape, dashboard enrollment
+# ----------------------------------------------------------------------
+
+
+def test_scan_does_not_recreate_state_for_a_slot_removed_mid_scan(temp_home, monkeypatch):
+    switcher = OpenCodeUltraAccountSwitcher()
+    db_path = _seed_enrolled_account(switcher, "1", "user1@gmail.com", "sub-1")
+    now_ms = int(time.time() * 1000)
+    _insert_message(db_path, msg_id="m-402", created_ms=now_ms, data=_ultra_402_data(now_ms))
+    acct = switcher._roster()["accounts"]["1"]
+    real_read = OpenCodeUltraAccountSwitcher._read_usage_state_safe
+    fired = {"done": False}
+
+    def remove_then_read(self, number):
+        if not fired["done"]:
+            fired["done"] = True
+            # remove finishes after the scan read the database and before it saves.
+            self.remove_account(number, assume_yes=True)
+        return real_read(self, number)
+
+    monkeypatch.setattr(OpenCodeUltraAccountSwitcher, "_read_usage_state_safe", remove_then_read)
+    switcher._scan_account_usage("1", acct, persist_updates=True)
+    assert fired["done"]
+    assert not switcher.usage_state_path("1").exists()
+
+
+def test_scan_does_not_save_state_onto_a_slot_now_owned_by_another_account(temp_home, monkeypatch):
+    switcher = OpenCodeUltraAccountSwitcher()
+    db_path = _seed_enrolled_account(switcher, "1", "user1@gmail.com", "sub-1")
+    now_ms = int(time.time() * 1000)
+    _insert_message(db_path, msg_id="m-402", created_ms=now_ms, data=_ultra_402_data(now_ms))
+    stale_acct = switcher._roster()["accounts"]["1"]
+    real_read = OpenCodeUltraAccountSwitcher._read_usage_state_safe
+    fired = {"done": False}
+
+    def reenroll_then_read(self, number):
+        if not fired["done"]:
+            fired["done"] = True
+            self.remove_account(number, assume_yes=True)
+            _seed_enrolled_account(self, number, "user2@gmail.com", "sub-2")
+        return real_read(self, number)
+
+    monkeypatch.setattr(OpenCodeUltraAccountSwitcher, "_read_usage_state_safe", reenroll_then_read)
+    # The old account's scan result must not land on the new owner of slot 1.
+    switcher._scan_account_usage("1", stale_acct, persist_updates=True)
+    assert fired["done"]
+    assert not switcher.usage_state_path("1").exists()
+
+
+def test_sticky_choice_survives_the_previous_slot_recovering(temp_home):
+    switcher = OpenCodeUltraAccountSwitcher()
+    _seed_enrolled_account(switcher, "1", "user1@gmail.com", "sub-1")
+    _seed_enrolled_account(switcher, "2", "user2@gmail.com", "sub-2")
+
+    assert switcher.auto_pick_account(strategy="sticky", persist_updates=True) == "1"
+    switcher.record_402("1", resets_at="2099-01-05T00:00:00Z")
+    assert switcher.auto_pick_account(strategy="sticky", persist_updates=True) == "2"
+    # Slot 1 resets; the next launch stays on the healthy slot 2.
+    switcher.clear_exhausted("1")
+    assert switcher.auto_pick_account(strategy="sticky", persist_updates=True) == "2"
+    assert switcher.auto_pick_account(strategy="sticky", persist_updates=True) == "2"
+    # Slot 2 becomes unavailable: move, and then stay put when it comes back.
+    switcher.set_account_disabled("2", True)
+    assert switcher.auto_pick_account(strategy="sticky", persist_updates=True) == "1"
+    switcher.set_account_disabled("2", False)
+    assert switcher.auto_pick_account(strategy="sticky", persist_updates=True) == "1"
+    # A slot number reused by a different account does not inherit the pin.
+    switcher.remove_account("1", assume_yes=True)
+    assert switcher.auto_pick_account(strategy="sticky", persist_updates=True) == "2"
+    _seed_enrolled_account(switcher, "1", "user3@gmail.com", "sub-3")
+    assert switcher.auto_pick_account(strategy="sticky", persist_updates=True) == "2"
+
+
+def test_sidecar_copy_of_a_fork_message_is_not_counted_twice(temp_home):
+    switcher = OpenCodeUltraAccountSwitcher()
+    db_path = _seed_enrolled_account(switcher, "1", "user1@gmail.com", "sub-1")
+    now = time.time()
+    t1_ms = int((now - 3600) * 1000)
+    fork_created_ms = int((now - 900) * 1000)
+    neon_data = {
+        "role": "assistant",
+        "model": {"providerID": "google-ai-plan", "modelID": "gemini-4-neon"},
+        "tokens": {"input": 1_000_000, "output": 0, "reasoning": 0, "cache": {"read": 0, "write": 0}},
+        "time": {"created": t1_ms, "completed": t1_ms + 500},
+        "finish": "stop",
+    }
+    _insert_message(db_path, msg_id="m-parent-1", session_id="s-parent", seq=1, created_ms=t1_ms, data=neon_data)
+    conn = sqlite3.connect(str(db_path))
+    conn.execute(
+        "INSERT INTO session_v2 (id, fork_session_id, fork_boundary, time_created) VALUES (?, ?, ?, ?)",
+        ("s-fork", "s-parent", json.dumps({"type": "through", "messageID": "m-parent-1"}), fork_created_ms),
+    )
+    conn.commit()
+    conn.close()
+    _insert_message(db_path, msg_id="m-fork-copy-1", session_id="s-fork", seq=1, created_ms=t1_ms, data=neon_data)
+    switcher.record_usage(
+        "1",
+        [{"id": "m-fork-copy-1", "session_id": "s-fork", "type": "assistant", "time_created": t1_ms, "data": neon_data}],
+    )
+
+    acct = switcher.list_payload()["accounts"][0]
+    neon_in = MODEL_RATES_PER_1M["gemini-4-neon"][0]
+    assert acct["usage"]["spend"]["used"] == pytest.approx(neon_in, rel=1e-4)
+    assert acct["tokens30d"]["input"] == 1_000_000
+
+
+def _client_settings_for(path: Path, wrapper: Path) -> Path:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(
+        json.dumps(
+            {
+                "providerInstances": [
+                    {"instanceId": "opencode-ultra-one", "config": {"binaryPath": str(wrapper)}}
+                ]
+            }
+        ),
+        encoding="utf-8",
+    )
+    return path
+
+
+@pytest.mark.parametrize(
+    ("body", "ok"),
+    [
+        ('exec ccswap opencode-ultra run --fail-closed -- "$@"\n', True),
+        ('exec ccswap opencode-ultra run --auto-pick \\\n  --fail-closed --quiet -- "$@"  # forward\n', True),
+        ("exec ccswap opencode-ultra run --fail-closed -- run hello\n", False),
+        ('exec ccswap opencode-ultra run --fail-closed -- run "$@"\n', False),
+        ('exec ccswap opencode-ultra run --fail-closed -- "$@" extra\n', False),
+        ("exec ccswap opencode-ultra run --fail-closed -- $*\n", False),
+    ],
+)
+def test_doctor_requires_the_wrapper_to_forward_its_arguments(temp_home, body, ok):
+    switcher = OpenCodeUltraAccountSwitcher()
+    _seed_enrolled_account(switcher, "1", "user1@gmail.com", "sub-1")
+    wrapper = temp_home / "wrappers" / "opencode-ultra"
+    wrapper.parent.mkdir(parents=True, exist_ok=True)
+    wrapper.write_text("#!/bin/sh\n" + body, encoding="utf-8")
+    wrapper.chmod(0o755)
+    settings = _client_settings_for(temp_home / "client" / "settings.json", wrapper)
+
+    report = switcher.doctor(client_settings_path=settings)
+    check = next(chk for chk in report["checks"] if chk["name"] == "wrapper-scripts")
+    assert check["ok"] is ok, check
+
+
+@pytest.mark.parametrize(
+    ("doc", "ok"),
+    [
+        ([], False),
+        ("settings", False),
+        ({"providerInstances": [{"instanceId": "opencode-ultra-one", "config": "bad"}]}, False),
+        ({"providerInstances": {"opencode-ultra-one": {"config": ["bad"]}}}, False),
+        # Not an Ultra instance, so it is not audited, but its shape must not crash the filter.
+        ({"providerInstances": [{"instanceId": "other-client", "config": "bad"}]}, True),
+    ],
+)
+def test_doctor_reports_badly_shaped_client_settings_as_json(temp_home, capsys, doc, ok):
+    switcher = OpenCodeUltraAccountSwitcher()
+    _seed_enrolled_account(switcher, "1", "user1@gmail.com", "sub-1")
+    settings = temp_home / "client" / "settings.json"
+    settings.parent.mkdir(parents=True, exist_ok=True)
+    settings.write_text(json.dumps(doc), encoding="utf-8")
+
+    report = switcher.doctor(client_settings_path=settings)
+    client = next(chk for chk in report["checks"] if chk["name"] == "client-settings")
+    assert client["ok"] is ok
+    assert report["ok"] is ok
+
+    if ok:
+        cli._opencode_ultra_command(["doctor", "--json", "--client-settings", str(settings)])
+    else:
+        with pytest.raises(SystemExit) as exc:
+            cli._opencode_ultra_command(["doctor", "--json", "--client-settings", str(settings)])
+        assert exc.value.code == 1
+    assert json.loads(capsys.readouterr().out)["ok"] is ok
+
+
+def test_dashboard_add_sends_opencode_ultra_to_the_cli_login(temp_home):
+    from types import SimpleNamespace
+
+    from ccswap.tui.app import CswapApp
+
+    assert providers.get("opencode-ultra").capabilities.interactive_add is True
+    notes: list[tuple[str, dict]] = []
+    screens: list[object] = []
+    fake_app = SimpleNamespace(
+        gettext=lambda text: text,
+        notify=lambda message, **kw: notes.append((message, kw)),
+        push_screen=lambda *a, **kw: screens.append(a),
+        _on_add_confirm=lambda *a: None,
+    )
+    # No confirm dialog and no background action: the sign-in never starts under the dashboard.
+    CswapApp.do_add_current(fake_app, "opencode-ultra")
+    assert screens == []
+    assert len(notes) == 1 and "ccswap opencode-ultra login" in notes[0][0]
+    assert notes[0][1].get("severity") == "warning"
+
+    CswapApp.do_add_current(fake_app, "codex")
+    assert len(screens) == 1

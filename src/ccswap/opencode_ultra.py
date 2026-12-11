@@ -25,7 +25,7 @@ from pathlib import Path
 from typing import Any
 
 from ccswap import paths
-from ccswap.exceptions import ClaudeSwitchError
+from ccswap.exceptions import ClaudeSwitchError, LockError
 from ccswap.fsutil import atomic_write_text
 from ccswap.json_output import (
     SCHEMA_VERSION,
@@ -56,6 +56,8 @@ _DB_BUSY_READ_MS = 1000
 _DB_BUSY_WRITE_MS = 5000
 _CANARY_TIMEOUT_S = 60.0
 _LOCK_TIMEOUT_S = 30.0
+# A client wrapper must hand every argument it receives to the runner after ``--``.
+_WRAPPER_FORWARDS_ARGS_RE = re.compile(r'opencode-ultra\s+run\b[^\n]*\s--\s+"\$@"[ \t]*(?:#[^\n]*)?$', re.M)
 
 CLEAN_OPENCODE_CONFIG = {
     "$schema": "https://opencode.ai/config.json",
@@ -531,6 +533,10 @@ class OpenCodeUltraAccountSwitcher:
 
     def sidecar_usage_path(self, number: str) -> Path:
         return self.backup_dir / f"usage-sidecar-{number}.jsonl"
+
+    @property
+    def sticky_file(self) -> Path:
+        return self.backup_dir / "sticky.json"
 
     def _ensure_private_dir(self, path: Path) -> None:
         _refuse_real_home_write(path)
@@ -1067,6 +1073,9 @@ class OpenCodeUltraAccountSwitcher:
     def _scan_db_messages(self, db_path: Path, *, since_s: float) -> dict[str, Any]:
         """Read-only WAL-safe scan of session_message rows for google-ai-plan."""
         messages: dict[str, dict[str, Any]] = {}
+        # Ids of fork copies dropped in favor of their origin, so a sidecar copy of the same
+        # row is not counted as a new message either.
+        fork_copy_ids: set[str] = set()
         latest_success_ts: float | None = None
         latest_402: tuple[float, str | None, str] | None = None
         latest_ineligible: tuple[float, str] | None = None
@@ -1074,6 +1083,7 @@ class OpenCodeUltraAccountSwitcher:
         def _empty(scan_error: str | None = None) -> dict[str, Any]:
             return {
                 "messages": messages,
+                "fork_copy_ids": fork_copy_ids,
                 "latest_success_ts": latest_success_ts,
                 "latest_402": latest_402,
                 "latest_ineligible": latest_ineligible,
@@ -1179,6 +1189,8 @@ class OpenCodeUltraAccountSwitcher:
             origin = _origin_key(str(session_id or ""), seq if isinstance(seq, int) else None, ts_s)
             if origin is not None:
                 if origin in seen_origins:
+                    if msg_id is not None:
+                        fork_copy_ids.add(str(msg_id))
                     continue
                 seen_origins.add(origin)
 
@@ -1216,6 +1228,7 @@ class OpenCodeUltraAccountSwitcher:
 
         return {
             "messages": messages,
+            "fork_copy_ids": fork_copy_ids,
             "latest_success_ts": latest_success_ts,
             "latest_402": latest_402,
             "latest_ineligible": latest_ineligible,
@@ -1325,12 +1338,18 @@ class OpenCodeUltraAccountSwitcher:
         *,
         now: float | None = None,
         persist_updates: bool = True,
+        roster_locked: bool = False,
     ) -> dict[str, Any]:
+        """Scan one slot's 30-day usage and, with ``persist_updates``, save state transitions.
+
+        Pass ``roster_locked=True`` only when the caller already holds the roster lock.
+        """
         now = time.time() if now is None else now
         since_s = now - WINDOW_30D_S
         db_path = self.account_db_path(number, {"accounts": {number: dict(acct)}})
         scan = self._scan_db_messages(db_path, since_s=since_s)
         messages: dict[str, dict[str, Any]] = dict(scan["messages"])
+        fork_copy_ids: set[str] = scan.get("fork_copy_ids") or set()
         latest_success_ts: float | None = scan["latest_success_ts"]
         latest_402 = scan["latest_402"]
         latest_ineligible = scan["latest_ineligible"]
@@ -1344,7 +1363,7 @@ class OpenCodeUltraAccountSwitcher:
             sidecar_error = str(exc)
         for row in sidecar_rows:
             mid = row.get("id")
-            if not isinstance(mid, str) or not mid:
+            if not isinstance(mid, str) or not mid or mid in fork_copy_ids:
                 continue
             if str(row.get("type") or "assistant") != "assistant":
                 continue
@@ -1492,8 +1511,16 @@ class OpenCodeUltraAccountSwitcher:
                 # Commit against the state as it is under the lock (clear-exhausted may have run
                 # since the first read), and notify only for a transition that was committed.
                 should_notify_402 = False
-                with contextlib.suppress(OpenCodeUltraError):
-                    with self._account_lock(number):
+                with contextlib.suppress(OpenCodeUltraError, LockError), contextlib.ExitStack() as stack:
+                    # Take the roster lock before the slot lock, in the order remove uses, and
+                    # save only while the same account still owns the slot. A remove that finished
+                    # after the scan began must not get its state file back, or a later enrollment
+                    # reusing the number would inherit the removed account's exhaustion.
+                    if not roster_locked:
+                        stack.enter_context(self._lock())
+                    owner = self._roster()["accounts"].get(number)
+                    if owner is not None and owner.get("sub") == acct.get("sub"):
+                        stack.enter_context(self._account_lock(number))
                         fresh, fresh_err = self._read_usage_state_safe(number)
                         if fresh_err is None:
                             fresh_updates, should_notify_402 = _transitions(fresh)
@@ -2034,10 +2061,13 @@ class OpenCodeUltraAccountSwitcher:
         *,
         check_live_lock: bool,
         persist_updates: bool = False,
+        roster_locked: bool = False,
     ) -> str | None:
         if acct.get("disabled"):
             return f"account {number} ({acct['email']}) is disabled"
-        scanned = self._scan_account_usage(number, acct, persist_updates=persist_updates)
+        scanned = self._scan_account_usage(
+            number, acct, persist_updates=persist_updates, roster_locked=roster_locked
+        )
         if scanned["pilot_expired"]:
             return f"account {number} ({acct['email']}) pilot has expired"
         if scanned["refresh_conflict"]:
@@ -2057,14 +2087,16 @@ class OpenCodeUltraAccountSwitcher:
         *,
         persist_updates: bool = False,
         strategy: str = "lowest-spend",
+        roster_locked: bool = False,
     ) -> str | None:
         """Pick an available account.
 
         - ``lowest-spend`` (default): lowest 30d USD spend, skipping live-locked accounts.
-        - ``sticky``: stay on the first healthy non-standby slot by slot order (ignoring
-          live-session locks so a single client instance reliably resumes sessions across idle
-          restarts) and rotate to the next healthy slot only when the current one hits 402,
-          is disabled, or expires.
+        - ``sticky``: keep the slot the last sticky launch used (ignoring live-session locks so
+          a single client instance reliably resumes sessions across idle restarts) for as long
+          as it stays healthy, and move to the first healthy slot in slot order only when it
+          hits 402, is disabled, expires, or is removed. With ``persist_updates`` the choice
+          is saved so a slot that recovers later does not pull launches back to it.
         """
         data = self._roster()
         accounts = data["accounts"]
@@ -2078,7 +2110,9 @@ class OpenCodeUltraAccountSwitcher:
             acct = accounts[number]
             if acct.get("disabled"):
                 continue
-            scanned = self._scan_account_usage(number, acct, now=now, persist_updates=persist_updates)
+            scanned = self._scan_account_usage(
+                number, acct, now=now, persist_updates=persist_updates, roster_locked=roster_locked
+            )
             if (
                 scanned["pilot_expired"]
                 or scanned["refresh_conflict"]
@@ -2097,7 +2131,30 @@ class OpenCodeUltraAccountSwitcher:
         if not pool:
             return None
         pool.sort()
-        return pool[0][2]
+        if not sticky:
+            return pool[0][2]
+        pinned = self._read_sticky_choice()
+        for _key, _num, number in pool:
+            if pinned is not None and pinned == (number, accounts[number].get("sub")):
+                return number
+        choice = pool[0][2]
+        if persist_updates:
+            with contextlib.suppress(OpenCodeUltraError):
+                self._write_json(self.sticky_file, {"number": choice, "sub": accounts[choice].get("sub")})
+        return choice
+
+    def _read_sticky_choice(self) -> tuple[str, str] | None:
+        """The slot the last sticky launch used, as ``(number, sub)``; None when unset or unreadable."""
+        if not self.sticky_file.exists() and not self.sticky_file.is_symlink():
+            return None
+        try:
+            doc = self._read_json(self.sticky_file)
+        except OpenCodeUltraError:
+            return None
+        number, sub = doc.get("number"), doc.get("sub")
+        if isinstance(number, str) and isinstance(sub, str):
+            return number, sub
+        return None
 
     def exec_run(
         self,
@@ -2142,12 +2199,16 @@ class OpenCodeUltraAccountSwitcher:
                     # Persist what the scan finds (a new 402, an expired plan) so a client that
                     # only ever launches through the runner still records caps and gets notified.
                     reason = self._account_unavailability_reason(
-                        selected, data["accounts"][selected], check_live_lock=False, persist_updates=True
+                        selected,
+                        data["accounts"][selected],
+                        check_live_lock=False,
+                        persist_updates=True,
+                        roster_locked=True,
                     )
             else:
                 # Default to auto-pick when no explicit --account is given.
                 del auto_pick
-                selected = self.auto_pick_account(strategy=strategy, persist_updates=True)
+                selected = self.auto_pick_account(strategy=strategy, persist_updates=True, roster_locked=True)
                 if selected is None:
                     reason = "no available OpenCode Ultra account"
 
@@ -2325,8 +2386,14 @@ class OpenCodeUltraAccountSwitcher:
             except (OSError, ValueError) as exc:
                 _record("client-settings", False, f"cannot parse {settings_path}: {exc}")
             else:
-                instances = client_doc.get("providerInstances")
-                if instances is None:
+                instances = client_doc.get("providerInstances") if isinstance(client_doc, dict) else None
+                if not isinstance(client_doc, dict):
+                    _record(
+                        "client-settings",
+                        False,
+                        f"{settings_path} must hold a JSON object, not {type(client_doc).__name__}",
+                    )
+                elif instances is None:
                     _record("client-settings", True, "no providerInstances configured yet")
                 elif not isinstance(instances, (dict, list)):
                     _record("client-settings", False, "providerInstances must be a JSON object or array")
@@ -2344,7 +2411,10 @@ class OpenCodeUltraAccountSwitcher:
                         for inst in normalized_instances
                         if (
                             "opencode-ultra" in str(inst.get("instanceId") or "").lower()
-                            or "opencode-ultra" in str((inst.get("config") or {}).get("binaryPath") or "").lower()
+                            or (
+                                isinstance(inst.get("config"), dict)
+                                and "opencode-ultra" in str(inst["config"].get("binaryPath") or "").lower()
+                            )
                         )
                     ]
                     client_issues: list[str] = []
@@ -2363,7 +2433,11 @@ class OpenCodeUltraAccountSwitcher:
                                         client_issues.append(f"{iid}: malformed environment entry {item!r}")
                         cfg_obj = inst.get("config")
                         bin_path = cfg_obj.get("binaryPath") if isinstance(cfg_obj, dict) else None
-                        if not isinstance(bin_path, str) or not bin_path.strip():
+                        if cfg_obj is not None and not isinstance(cfg_obj, dict):
+                            client_issues.append(
+                                f"{iid}: config must be a JSON object, not {type(cfg_obj).__name__}"
+                            )
+                        elif not isinstance(bin_path, str) or not bin_path.strip():
                             client_issues.append(f"{iid}: config.binaryPath is missing")
                         else:
                             expanded = Path(os.path.expanduser(bin_path))
@@ -2371,7 +2445,7 @@ class OpenCodeUltraAccountSwitcher:
                                 wrapper_issues.append(f"{iid}: wrapper not executable at {expanded}")
                             else:
                                 body = expanded.read_text(encoding="utf-8", errors="replace")
-                                if "opencode-ultra run" not in body or " -- " not in body:
+                                if not _WRAPPER_FORWARDS_ARGS_RE.search(body.replace("\\\n", " ")):
                                     wrapper_issues.append(
                                         f"{iid}: wrapper {expanded} must invoke 'opencode-ultra run ... -- \"$@\"'"
                                     )

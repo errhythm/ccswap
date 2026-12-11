@@ -617,6 +617,16 @@ class CswapApp(App):
             )
 
     def do_add_current(self, provider: str) -> None:
+        if capabilities(provider).interactive_add:
+            # Enrollment runs the provider's own sign-in, which needs the terminal the
+            # dashboard is drawing on; send the user to the CLI instead of fighting over it.
+            self.notify(
+                self.gettext(
+                    "{provider} accounts are added with an interactive sign-in. Run '{command}' in a terminal."
+                ).format(provider=PROVIDER_LABELS[provider], command=f"ccswap {provider} login"),
+                severity="warning",
+            )
+            return
         self.push_screen(
             ConfirmModal(
                 self.gettext(

@@ -54,6 +54,9 @@ class Capabilities:
     warmup: bool = False
     plans: bool = False  # refresh_subscription_plans
     add_token: bool = False
+    # Adding an account runs an interactive sign-in instead of saving the current login, so
+    # it needs a real terminal: the dashboard and menu bar point to the CLI command instead.
+    interactive_add: bool = False
 
 
 @dataclass(frozen=True)
@@ -143,7 +146,7 @@ PROVIDERS: dict[str, ProviderSpec] = {
     "opencode-ultra": ProviderSpec(
         "opencode-ultra",
         "OpenCode Ultra",
-        Capabilities(switch=False, disable=True, standby=True, session_mode=True),
+        Capabilities(switch=False, disable=True, standby=True, session_mode=True, interactive_add=True),
         _opencode_ultra,
         _opencode_ultra_cli,
     ),

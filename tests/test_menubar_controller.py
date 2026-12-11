@@ -767,3 +767,14 @@ def test_opencode_ultra_provider_works_dynamically_in_menubar(tmp_path):
     assert entry["accounts"][0]["windows"][0]["durationS"] == 30 * 86400
     assert ctl.switch_to("opencode-ultra", 1) is False
     assert ctl.set_disabled("opencode-ultra", 1, True) is True
+
+
+def test_add_login_refuses_a_provider_whose_add_needs_a_terminal(env):
+    ctl = refreshed(env)
+    spec = ctl.providers["codex"]
+    ctl.providers["codex"] = replace(spec, capabilities=replace(spec.capabilities, interactive_add=True))
+    called = []
+    env.sw["codex"].add_account = lambda: called.append(True)
+    assert ctl.add_login("codex") is False
+    assert called == []
+    assert "ccswap codex login" in env.alerts[-1][1]
