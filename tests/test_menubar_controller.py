@@ -739,3 +739,31 @@ def test_window_past_its_reset_has_no_figure_in_the_payload():
     assert seven["pct"] is None and not set(seven) & set(mc._PACE_FIELDS)
     assert fable["pct"] == 22.0 and fable["expectedPct"] == 30.0
     assert bare["pct"] == 0.0
+
+
+def test_opencode_ultra_provider_works_dynamically_in_menubar(tmp_path):
+    claude = FakeSwitcher(snap((1, "a@x.com", usage())), config_path=tmp_path / "c.json")
+    ultra_usage = {
+        "spend": {"used": 50.0, "limit": 200.0, "pct": 25.0, "currency": "USD"},
+        "scoped": [{"name": "30d Ultra", "window": "30d", "pct": 25.0}],
+    }
+    ultra = FakeSwitcher(snap((1, "user1@gmail.com", ultra_usage), active=None))
+    providers_map = {
+        "claude": PROVIDERS["claude"],
+        "opencode-ultra": replace(PROVIDERS["opencode-ultra"], factory=lambda: ultra),
+    }
+    ctl = mc.MenuBarController(
+        claude, tmp_path, tmp_path / "l.log", notify=lambda *a: None,
+        alert=lambda *a: None, providers=providers_map,
+    )
+    ctl._spawn = lambda fn, *a: fn(*a)
+    ctl.refresh()
+    ctl.tick()
+    entry = {p["id"]: p for p in ctl.payload()["providers"]}["opencode-ultra"]
+    assert entry["label"] == "OpenCode Ultra"
+    assert entry["autoSwitch"] is None
+    assert entry["capabilities"]["switch"] is False
+    assert entry["capabilities"]["disable"] is True
+    assert entry["accounts"][0]["windows"][0]["durationS"] == 30 * 86400
+    assert ctl.switch_to("opencode-ultra", 1) is False
+    assert ctl.set_disabled("opencode-ultra", 1, True) is True

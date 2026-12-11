@@ -1155,7 +1155,14 @@ class TestDashboard:
             await pilot.press("down", "down", "down", "enter")
             await pilot.pause()
             ids = [item.action_id for item in menu.query(MenuItem)]
-            assert ids == ["add-login:claude", "add-token", "add-login:codex", "add-login:agy", "back"]
+            assert ids == [
+                "add-login:claude",
+                "add-token",
+                "add-login:codex",
+                "add-login:agy",
+                "add-login:opencode-ultra",
+                "back",
+            ]
             await pilot.press("escape")
             await pilot.pause()
             ids = [item.action_id for item in menu.query(MenuItem)]
@@ -1947,10 +1954,11 @@ class TestDashboard:
     @pytest.mark.parametrize(
         "view, shown",
         [
-            ("combined", ["Claude Code", "Codex", "Antigravity"]),
+            ("combined", ["Claude Code", "Codex", "Antigravity", "OpenCode Ultra"]),
             ("claude", ["Claude Code"]),
             ("codex", ["Codex"]),
             ("agy", ["Antigravity"]),
+            ("opencode-ultra", ["OpenCode Ultra"]),
         ],
     )
     async def test_empty_state_lists_the_view_providers_commands(self, tmp_path, view, shown):
@@ -1966,8 +1974,12 @@ class TestDashboard:
             assert lines[0] == "No accounts yet. Sign in to a tool, then save that login:"
             listed = [line.split()[0] for line in lines if line.startswith("  ")]
             assert listed == [name.split()[0] for name in shown]
-            commands = {"Claude Code": "ccswap add", "Codex": "ccswap codex add",
-                        "Antigravity": "ccswap agy add"}
+            commands = {
+                "Claude Code": "ccswap add",
+                "Codex": "ccswap codex add",
+                "Antigravity": "ccswap agy add",
+                "OpenCode Ultra": "ccswap opencode-ultra add",
+            }
             for name in shown:
                 assert any(l.strip().startswith(name) and l.endswith(commands[name]) for l in lines)
             assert lines[-1] == "Or pick Add account… in the menu below."
@@ -2451,7 +2463,12 @@ class TestAutoScreen:
             codex.fetch_sets.clear()
             await pilot.press("g")  # hidden binding uses remembered Claude default
             await settle(pilot)
-            assert app._store_only == {"claude": True, "codex": False, "agy": False}
+            assert app._store_only == {
+                "claude": True,
+                "codex": False,
+                "agy": False,
+                "opencode-ultra": False,
+            }
             assert claude.fetch_sets and claude.fetch_sets[-1] == set()
             assert codex.fetch_sets and codex.fetch_sets[-1] is None
 
@@ -3204,7 +3221,7 @@ class TestSettingsScreen:
             ("setting:theme", "ui.theme", "dark", "enter"),
             ("setting:theme", "ui.theme", "light", "left"),
             ("setting:view", "ui.view", "claude", "right"),
-            ("setting:view", "ui.view", "agy", "left"),
+            ("setting:view", "ui.view", "opencode-ultra", "left"),
             ("setting:mask", "ui.mask", "on", "enter"),
             ("setting:quota", "ui.quotaDisplay", "remaining", "enter"),
             ("setting:threshold", "autoswitch.threshold", "95.0", "enter"),
@@ -3582,8 +3599,8 @@ def test_view_help_names_all_four_views():
     from ccswap.tui.option_help import option_help
 
     text = option_help("setting:view")
-    assert len(tabs()) == 4
-    assert all(word in text for word in ("all providers", "Claude Code", "Codex", "Antigravity"))
+    assert len(tabs()) == 5
+    assert all(word in text for word in ("all providers", "Claude Code", "Codex", "Antigravity", "OpenCode Ultra"))
 
 
 def test_top_level_help_lists_agy():
