@@ -36,11 +36,18 @@ def _no_claude_plugin_list():
 
 @pytest.fixture
 def frozen(monkeypatch):
-    """One clock for every view, in UTC."""
+    """One clock for every view, in UTC, scoped to the three snapshot providers."""
+    from ccswap import providers as registry
+
     if not hasattr(time, "tzset"):
         pytest.skip("POSIX timezone selection")
     monkeypatch.setenv("TZ", "UTC")
     time.tzset()
+    monkeypatch.setattr(
+        registry,
+        "PROVIDERS",
+        {pid: registry.PROVIDERS[pid] for pid in ("claude", "codex", "agy")},
+    )
     monkeypatch.setattr(overview, "clock", lambda: FROZEN)
     monkeypatch.setattr("ccswap.tui.app.time", SimpleNamespace(time=lambda: FROZEN))
     yield
@@ -443,3 +450,29 @@ def test_usage_detail_markers(monkeypatch):
     text = _full(_plan_acc(None, early_resets=early))
     assert f"Early 5h reset early, was due {oauth.format_reset(due)[1]}" in text
     assert "Early" not in _full(_plan_acc(None, early_resets=[{"window": 1}, "x"]))
+
+
+@pytest.mark.asyncio
+async def test_opencode_ultra_renders_dynamically_in_tui(tmp_path, monkeypatch, provider_factory):
+    from ccswap.tui.data import PROVIDERS
+
+    ultra_usage = {
+        "spend": {"used": 42.5, "limit": 180.0, "pct": 23.6, "currency": "USD"},
+        "scoped": [{"name": "30d Ultra", "window": "30d", "pct": 23.6}],
+    }
+    ultra = FakeSwitcher(
+        [_acc(1, "user1@gmail.com", _entry(**ultra_usage), active=False, org="OpenCode Ultra")],
+        tmp_path,
+    )
+    ultra.accounts_snapshot = _frozen_snapshot(ultra)
+    provider_factory("opencode-ultra", lambda debug=False: ultra)
+    monkeypatch.setattr(overview, "clock", lambda: FROZEN)
+    monkeypatch.setattr("ccswap.tui.app.time", SimpleNamespace(time=lambda: FROZEN))
+
+    app = _app(tmp_path)
+    async with app.run_test(size=(132, 40)) as pilot:
+        await settle(pilot)
+        assert "opencode-ultra" in list(PROVIDERS)
+        assert _panels(app) == list(PROVIDERS)
+        drawn = _drawn(app.screen.query_one("#panel-opencode-ultra"))
+        assert "user1@gmail.com" in drawn

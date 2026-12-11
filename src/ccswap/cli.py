@@ -11,6 +11,7 @@ import math
 import os
 import sys
 import threading
+from pathlib import Path
 
 import ccswap
 from ccswap import paths, printer
@@ -1557,6 +1558,331 @@ def _codex_command(argv: list[str]) -> None:
             raise
         error("Cannot initialize the Codex run; no new session writer started.")
         sys.exit(1)
+
+
+class _OpenCodeUltraRunParser(argparse.ArgumentParser):
+    """Keep wrapper diagnostics on stderr so stdout stays clean for opencode."""
+
+    def _print_message(self, message, file=None) -> None:
+        super()._print_message(message, sys.stderr)
+
+
+def _read_json_input(file_path: str | None) -> object:
+    if file_path and file_path != "-":
+        try:
+            with open(file_path, encoding="utf-8") as fh:
+                raw = fh.read()
+        except OSError as exc:
+            raise ClaudeSwitchError(f"Cannot read JSON input file {file_path}: {exc}") from None
+    else:
+        raw = sys.stdin.read()
+    try:
+        return json.loads(raw)
+    except ValueError as exc:
+        raise ClaudeSwitchError(f"Invalid JSON input: {exc}") from None
+
+
+def _opencode_ultra_command(argv: list[str]) -> None:
+    """Handle ``ccswap opencode-ultra`` custody, metering, and isolated runner commands."""
+    from ccswap.opencode_ultra import OpenCodeUltraAccountSwitcher
+
+    is_run = next((arg for arg in argv if not arg.startswith("-")), None) == "run"
+    boundary = argv.index("--") if "--" in argv else len(argv)
+    parse_argv = argv[:boundary] if is_run else argv
+    opencode_args = argv[boundary + 1 :] if is_run else []
+
+    parser_cls = _OpenCodeUltraRunParser if is_run else argparse.ArgumentParser
+    parser = parser_cls(
+        prog=f"{_prog_name()} opencode-ultra",
+        description="Manage isolated per-account OpenCode Google AI Ultra accounts.",
+    )
+    parser.add_argument("--debug", action="store_true", help="Enable debug logging")
+    sub = parser.add_subparsers(dest="action", required=True)
+
+    login = sub.add_parser("login", aliases=["add"], help="Enroll a personal @gmail.com Google AI Ultra account")
+    login.add_argument("--reauth", metavar="NUM|EMAIL", help="Re-authenticate an existing slot in place")
+    login.add_argument("--json", action="store_true")
+
+    for name, help_text in (
+        ("list", "List enrolled OpenCode Ultra accounts and 30d spend"),
+        ("status", "Show OpenCode Ultra pool and live session status"),
+        ("usage", "Show 30d spend and exhaustion status"),
+    ):
+        sub.add_parser(name, help=help_text).add_argument("--json", action="store_true")
+
+    run = sub.add_parser("run", help="Exec opencode under isolated XDG custody", allow_abbrev=False)
+    run.add_argument("account_pos", nargs="?", metavar="NUM|EMAIL")
+    run.add_argument("--account", dest="account_opt", metavar="NUM|EMAIL")
+    run.add_argument("--auto-pick", action="store_true")
+    run.add_argument("--strategy", choices=("lowest-spend", "sticky"), default="lowest-spend")
+    run.add_argument("--fail-closed", action="store_true")
+    run.add_argument("--quiet", action="store_true")
+    run.add_argument(
+        "--credit-key", metavar="ID", default=None, help="Run on a Gemini API credit key instead of an Ultra slot"
+    )
+    run.add_argument(
+        "--no-credit-fallback",
+        action="store_true",
+        help="Do not fall back to Gemini API credit keys when no Ultra slot is available",
+    )
+
+    keys = sub.add_parser("keys", help="Gemini API prepaid credit keys (fallback after Ultra slots)")
+    keys_sub = keys.add_subparsers(dest="keys_action", required=True)
+    keys_sub.add_parser("list", help="List credit keys, cycle spend, and status").add_argument(
+        "--json", action="store_true"
+    )
+    k_add = keys_sub.add_parser("add", help="Enroll a key from a key FILE (never a pasted value)")
+    k_add.add_argument("id", metavar="ID")
+    k_add.add_argument("--key-file", required=True, metavar="PATH")
+    # None means: keep the current value on --replace, else the default (day 1, $95, $100).
+    k_add.add_argument("--reset-day", type=int, default=None, help="Day the credits renew (default 1)")
+    k_add.add_argument("--ceiling", type=float, default=None, metavar="USD", help="Cycle spend ceiling (default 95)")
+    k_add.add_argument("--grant", type=float, default=None, metavar="USD", help="Monthly grant (default 100)")
+    k_add.add_argument("--replace", action="store_true", help="Rotate the key stored under ID")
+    k_add.add_argument("--json", action="store_true")
+    k_set = keys_sub.add_parser("set", help="Change a key's reset day, ceiling, or grant")
+    k_set.add_argument("id", metavar="ID")
+    k_set.add_argument("--reset-day", type=int, default=None)
+    k_set.add_argument("--ceiling", type=float, default=None, metavar="USD")
+    k_set.add_argument("--grant", type=float, default=None, metavar="USD")
+    k_probe = keys_sub.add_parser("probe", help="Probe keys (at most once per key every 6h)")
+    k_probe.add_argument("id", nargs="?", metavar="ID")
+    k_probe.add_argument("--force", action="store_true", help="Ignore the 6h rate limit for this key")
+    k_probe.add_argument("--json", action="store_true")
+    k_rec = keys_sub.add_parser("record-spend", help="Record spend made on a key outside ccswap")
+    k_rec.add_argument("id", metavar="ID")
+    k_rec.add_argument("--model", required=True)
+    k_rec.add_argument("--input", type=int, default=0)
+    k_rec.add_argument("--cached", type=int, default=0)
+    k_rec.add_argument("--output", type=int, default=0)
+    k_rec.add_argument("--cost", type=float, default=None, metavar="USD")
+    k_rec.add_argument("--entry-id", default=None)
+    k_rec.add_argument("--at", default=None, metavar="ISO")
+    k_rec.add_argument("--source", default="external")
+    k_mark = keys_sub.add_parser("record-status", help="Record Google's verdict for a key seen elsewhere")
+    k_mark.add_argument("id", metavar="ID")
+    k_mark.add_argument("kind", choices=("depleted", "free-tier", "ok"))
+    k_mark.add_argument("--at", default=None, metavar="ISO")
+    for verb in ("disable", "enable"):
+        keys_sub.add_parser(verb, help=f"{verb.capitalize()} a credit key for fallback").add_argument("id")
+    k_rm = keys_sub.add_parser("remove", help="Remove a key from custody (its ledger is kept)")
+    k_rm.add_argument("id", metavar="ID")
+    k_rm.add_argument("--yes", action="store_true")
+
+    sub.add_parser("export-cred", help="Export an idle slot's google-ai-plan credential JSON").add_argument(
+        "account", metavar="NUM|EMAIL"
+    )
+
+    reconcile = sub.add_parser(
+        "reconcile-cred", help="Three-way reconcile a shadow credential back into canonical custody"
+    )
+    reconcile.add_argument("account", metavar="NUM|EMAIL")
+    reconcile.add_argument("--file", metavar="PATH", help="Read JSON payload from file instead of stdin")
+
+    rec_usage = sub.add_parser(
+        "record-usage", help="Append externally captured session_message rows to usage-sidecar-<slot>.jsonl"
+    )
+    rec_usage.add_argument("account", metavar="NUM|EMAIL")
+    rec_usage.add_argument("--file", metavar="PATH", help="Read JSON array from file instead of stdin")
+
+    rec_402 = sub.add_parser("record-402", help="Record monthly HTTP 402 exhaustion for a slot")
+    rec_402.add_argument("account", metavar="NUM|EMAIL")
+    rec_402.add_argument("--resets-at", required=True, metavar="ISO")
+    rec_402.add_argument("--message", default=None)
+    rec_402.add_argument("--at", default=None, metavar="ISO")
+
+    rec_inel = sub.add_parser("record-ineligible", help="Mark a slot as pilot_expired / ineligible")
+    rec_inel.add_argument("account", metavar="NUM|EMAIL")
+    rec_inel.add_argument("--message", default=None)
+
+    clr_exh = sub.add_parser("clear-exhausted", help="Clear stored 402 exhaustion state for a slot")
+    clr_exh.add_argument("account", metavar="NUM|EMAIL")
+
+    standby = sub.add_parser("standby", help="Mark a slot as standby or list standby slots")
+    standby.add_argument("account", nargs="?", metavar="NUM|EMAIL")
+    standby.add_argument("--unset", action="store_true")
+
+    for verb, help_text in (
+        ("disable", "Disable a slot from auto-pick"),
+        ("enable", "Re-enable a disabled slot"),
+    ):
+        sub.add_parser(verb, help=help_text).add_argument("account", metavar="NUM|EMAIL")
+
+    remove = sub.add_parser("remove", help="Remove an enrolled OpenCode Ultra account")
+    remove.add_argument("account", metavar="NUM|EMAIL")
+    remove.add_argument("--yes", action="store_true")
+
+    doctor = sub.add_parser("doctor", help="Audit custody permissions, configs, client settings, and wrappers")
+    doctor.add_argument("--json", action="store_true")
+    doctor.add_argument(
+        "--client-settings",
+        metavar="PATH",
+        type=Path,
+        help="Also audit a client settings JSON file that lists providerInstances",
+    )
+
+    args = parser.parse_args(parse_argv)
+    if args.action == "standby" and args.unset and args.account is None:
+        parser.error("NUM|EMAIL is required with --unset")
+
+    switcher = OpenCodeUltraAccountSwitcher(debug=args.debug)
+    try:
+        if args.action == "run":
+            account = args.account_opt if args.account_opt is not None else args.account_pos
+            if account is not None and args.auto_pick:
+                parser.error("--account and --auto-pick cannot be combined")
+            switcher.exec_run(
+                opencode_args,
+                account=account,
+                auto_pick=args.auto_pick,
+                strategy=args.strategy,
+                fail_closed=args.fail_closed,
+                quiet=args.quiet,
+                credit_key=args.credit_key,
+                credit_fallback=not args.no_credit_fallback,
+            )
+            return
+        if args.action == "keys":
+            _opencode_ultra_keys(switcher, args)
+            return
+        if args.action in ("login", "add"):
+            result = switcher.login(reauth=args.reauth)
+            if args.json:
+                print(json.dumps(result, indent=2))
+            elif result.get("reauthenticated"):
+                print(f"Re-authenticated OpenCode Ultra account {result['number']}: {result['email']}")
+            else:
+                suffix = f" (exhausted until {result['resetsAt']})" if result.get("exhausted") else ""
+                print(f"Enrolled OpenCode Ultra account {result['number']}: {result['email']}{suffix}")
+        elif args.action == "list":
+            switcher.list_accounts(json_output=args.json)
+        elif args.action == "status":
+            switcher.status(json_output=args.json)
+        elif args.action == "usage":
+            switcher.usage_status(json_output=args.json)
+        elif args.action == "export-cred":
+            print(json.dumps(switcher.export_cred(args.account)))
+        elif args.action == "reconcile-cred":
+            payload = _read_json_input(args.file)
+            print(json.dumps(switcher.reconcile_cred(args.account, payload)))
+        elif args.action == "record-usage":
+            rows = _read_json_input(args.file)
+            print(json.dumps(switcher.record_usage(args.account, rows)))
+        elif args.action == "record-402":
+            state = switcher.record_402(
+                args.account, resets_at=args.resets_at, message=args.message, at_ts=args.at
+            )
+            print(json.dumps(state))
+        elif args.action == "record-ineligible":
+            state = switcher.record_ineligible(args.account, message=args.message)
+            print(json.dumps(state))
+        elif args.action == "clear-exhausted":
+            state = switcher.clear_exhausted(args.account)
+            print(json.dumps(state))
+        elif args.action == "standby":
+            _run_standby(switcher, "OpenCode Ultra", args.account, args.unset)
+        elif args.action in ("disable", "enable"):
+            switcher.set_account_disabled(args.account, args.action == "disable")
+        elif args.action == "remove":
+            switcher.remove_account(args.account, assume_yes=args.yes)
+        elif args.action == "doctor":
+            report = switcher.doctor(client_settings_path=args.client_settings)
+            if args.json:
+                print(json.dumps(report, indent=2))
+            else:
+                for chk in report["checks"]:
+                    mark = "OK" if chk["ok"] else "FAIL"
+                    print(f"[{mark}] {chk['name']}: {chk['detail']}")
+            if not report["ok"]:
+                sys.exit(1)
+    except ClaudeSwitchError as exc:
+        if args.action == "run" and getattr(args, "fail_closed", False):
+            print(f"ccswap opencode-ultra run: {exc}", file=sys.stderr)
+            sys.exit(3)
+        if getattr(args, "json", False):
+            print(json.dumps(error_envelope(exc)))
+        else:
+            error(f"Error: {exc}")
+        sys.exit(1)
+    except KeyboardInterrupt:
+        print(f"\n{dimmed('Operation cancelled')}", file=sys.stderr)
+        sys.exit(130)
+
+
+def _opencode_ultra_keys(switcher, args) -> None:
+    """``ccswap opencode-ultra keys ...``: Gemini API credit-key custody and ledgers."""
+    from pathlib import Path
+
+    from ccswap.gemini_credits import _parse_iso
+
+    pool = switcher.credit_keys
+    act = args.keys_action
+    as_json = getattr(args, "json", False)
+    if act == "list":
+        rows = pool.list_status()
+        if as_json:
+            print(json.dumps({"schemaVersion": 1, "creditKeys": rows}, indent=2))
+        elif not rows:
+            print("No Gemini API credit keys enrolled")
+        else:
+            switcher._print_credit_rows(rows)
+    elif act == "add":
+        result = pool.enroll(
+            args.id,
+            Path(args.key_file),
+            reset_day=args.reset_day,
+            ceiling_usd=args.ceiling,
+            grant_usd=args.grant,
+            replace=args.replace,
+        )
+        if as_json:
+            print(json.dumps(result, indent=2))
+        else:
+            verb = "Enrolled" if result["created"] else "Updated"
+            print(f"{verb} Gemini API credit key {result['id']} (#{result['number']})")
+    elif act == "set":
+        print(json.dumps(pool.update_settings(
+            args.id, reset_day=args.reset_day, ceiling_usd=args.ceiling, grant_usd=args.grant
+        )))
+    elif act == "probe":
+        ids = [pool.resolve(args.id)] if args.id else pool.ordered_ids()
+        results = [pool.probe(k, force=args.force) for k in ids]
+        if as_json:
+            print(json.dumps({"probes": results}, indent=2))
+        else:
+            for r in results:
+                if r.get("probed"):
+                    print(f"key {r['id']}: HTTP {r['httpStatus']} -> {r['result']}")
+                else:
+                    nxt = f", next {r['nextProbeAt']}" if r.get("nextProbeAt") else ""
+                    print(f"key {r['id']}: not probed ({r['reason']}{nxt})")
+    elif act == "record-spend":
+        print(json.dumps(pool.record_spend(
+            args.id,
+            model=args.model,
+            input_tokens=args.input,
+            cached_tokens=args.cached,
+            output_tokens=args.output,
+            cost_usd=args.cost,
+            entry_id=args.entry_id,
+            at=args.at,
+            source=args.source,
+        )))
+    elif act == "record-status":
+        at = _parse_iso(args.at) if args.at else None
+        if args.at and at is None:
+            raise ClaudeSwitchError(f"Invalid --at timestamp: {args.at!r}")
+        state = pool.mark(args.id, args.kind, at=at)
+        print(json.dumps({"id": pool.resolve(args.id), **state}))
+    elif act in ("disable", "enable"):
+        row = pool.update_settings(args.id, disabled=act == "disable")
+        print(f"{'Disabled' if act == 'disable' else 'Enabled'} Gemini API credit key {row['id']}")
+    elif act == "remove":
+        key_id = pool.resolve(args.id)
+        if not args.yes and input(f"Remove Gemini API credit key {key_id}? [y/N] ").lower() != "y":
+            return
+        pool.remove(key_id)
+        print(f"Removed Gemini API credit key {key_id} (spend ledger kept)")
 
 
 def _list_dispatch(claude_switcher: "ClaudeAccountSwitcher", args) -> dict | None:

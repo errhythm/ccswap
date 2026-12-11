@@ -78,7 +78,12 @@ _TITLES = {
     "codex-credit-override": "Credit guard overridden",
 }
 
-_PROVIDER_NAMES = {"claude": "Claude Code", "codex": "Codex", "agy": "Antigravity"}
+_PROVIDER_NAMES = {
+    "claude": "Claude Code",
+    "codex": "Codex",
+    "agy": "Antigravity",
+    "opencode-ultra": "OpenCode Ultra",
+}
 
 
 def parse_event_kinds(value: str | None) -> frozenset[str]:

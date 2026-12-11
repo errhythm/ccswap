@@ -814,6 +814,15 @@ class MenuBarController:
         sw = self._usable(provider_id)
         if sw is None:
             return False
+        spec = self.providers[provider_id]
+        if spec.capabilities.interactive_add:
+            # The sign-in needs a terminal, which a menu bar does not have.
+            self.alert(
+                APP,
+                f"{spec.label} accounts are added with an interactive sign-in. "
+                f"Run 'ccswap {provider_id} login' in a terminal.",
+            )
+            return False
         before = self._accounts_now(sw)
         if not self._guard(sw.add_account):
             return False
