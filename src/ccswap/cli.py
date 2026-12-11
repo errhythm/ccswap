@@ -1617,6 +1617,57 @@ def _opencode_ultra_command(argv: list[str]) -> None:
     run.add_argument("--strategy", choices=("lowest-spend", "sticky"), default="lowest-spend")
     run.add_argument("--fail-closed", action="store_true")
     run.add_argument("--quiet", action="store_true")
+    run.add_argument(
+        "--credit-key", metavar="ID", default=None, help="Run on a Gemini API credit key instead of an Ultra slot"
+    )
+    run.add_argument(
+        "--no-credit-fallback",
+        action="store_true",
+        help="Do not fall back to Gemini API credit keys when no Ultra slot is available",
+    )
+
+    keys = sub.add_parser("keys", help="Gemini API prepaid credit keys (fallback after Ultra slots)")
+    keys_sub = keys.add_subparsers(dest="keys_action", required=True)
+    keys_sub.add_parser("list", help="List credit keys, cycle spend, and status").add_argument(
+        "--json", action="store_true"
+    )
+    k_add = keys_sub.add_parser("add", help="Enroll a key from a key FILE (never a pasted value)")
+    k_add.add_argument("id", metavar="ID")
+    k_add.add_argument("--key-file", required=True, metavar="PATH")
+    # None means: keep the current value on --replace, else the default (day 1, $95, $100).
+    k_add.add_argument("--reset-day", type=int, default=None, help="Day the credits renew (default 1)")
+    k_add.add_argument("--ceiling", type=float, default=None, metavar="USD", help="Cycle spend ceiling (default 95)")
+    k_add.add_argument("--grant", type=float, default=None, metavar="USD", help="Monthly grant (default 100)")
+    k_add.add_argument("--replace", action="store_true", help="Rotate the key stored under ID")
+    k_add.add_argument("--json", action="store_true")
+    k_set = keys_sub.add_parser("set", help="Change a key's reset day, ceiling, or grant")
+    k_set.add_argument("id", metavar="ID")
+    k_set.add_argument("--reset-day", type=int, default=None)
+    k_set.add_argument("--ceiling", type=float, default=None, metavar="USD")
+    k_set.add_argument("--grant", type=float, default=None, metavar="USD")
+    k_probe = keys_sub.add_parser("probe", help="Probe keys (at most once per key every 6h)")
+    k_probe.add_argument("id", nargs="?", metavar="ID")
+    k_probe.add_argument("--force", action="store_true", help="Ignore the 6h rate limit for this key")
+    k_probe.add_argument("--json", action="store_true")
+    k_rec = keys_sub.add_parser("record-spend", help="Record spend made on a key outside ccswap")
+    k_rec.add_argument("id", metavar="ID")
+    k_rec.add_argument("--model", required=True)
+    k_rec.add_argument("--input", type=int, default=0)
+    k_rec.add_argument("--cached", type=int, default=0)
+    k_rec.add_argument("--output", type=int, default=0)
+    k_rec.add_argument("--cost", type=float, default=None, metavar="USD")
+    k_rec.add_argument("--entry-id", default=None)
+    k_rec.add_argument("--at", default=None, metavar="ISO")
+    k_rec.add_argument("--source", default="external")
+    k_mark = keys_sub.add_parser("record-status", help="Record Google's verdict for a key seen elsewhere")
+    k_mark.add_argument("id", metavar="ID")
+    k_mark.add_argument("kind", choices=("depleted", "free-tier", "ok"))
+    k_mark.add_argument("--at", default=None, metavar="ISO")
+    for verb in ("disable", "enable"):
+        keys_sub.add_parser(verb, help=f"{verb.capitalize()} a credit key for fallback").add_argument("id")
+    k_rm = keys_sub.add_parser("remove", help="Remove a key from custody (its ledger is kept)")
+    k_rm.add_argument("id", metavar="ID")
+    k_rm.add_argument("--yes", action="store_true")
 
     sub.add_parser("export-cred", help="Export an idle slot's google-ai-plan credential JSON").add_argument(
         "account", metavar="NUM|EMAIL"
@@ -1687,7 +1738,12 @@ def _opencode_ultra_command(argv: list[str]) -> None:
                 strategy=args.strategy,
                 fail_closed=args.fail_closed,
                 quiet=args.quiet,
+                credit_key=args.credit_key,
+                credit_fallback=not args.no_credit_fallback,
             )
+            return
+        if args.action == "keys":
+            _opencode_ultra_keys(switcher, args)
             return
         if args.action in ("login", "add"):
             result = switcher.login(reauth=args.reauth)
@@ -1751,6 +1807,82 @@ def _opencode_ultra_command(argv: list[str]) -> None:
     except KeyboardInterrupt:
         print(f"\n{dimmed('Operation cancelled')}", file=sys.stderr)
         sys.exit(130)
+
+
+def _opencode_ultra_keys(switcher, args) -> None:
+    """``ccswap opencode-ultra keys ...``: Gemini API credit-key custody and ledgers."""
+    from pathlib import Path
+
+    from ccswap.gemini_credits import _parse_iso
+
+    pool = switcher.credit_keys
+    act = args.keys_action
+    as_json = getattr(args, "json", False)
+    if act == "list":
+        rows = pool.list_status()
+        if as_json:
+            print(json.dumps({"schemaVersion": 1, "creditKeys": rows}, indent=2))
+        elif not rows:
+            print("No Gemini API credit keys enrolled")
+        else:
+            switcher._print_credit_rows(rows)
+    elif act == "add":
+        result = pool.enroll(
+            args.id,
+            Path(args.key_file),
+            reset_day=args.reset_day,
+            ceiling_usd=args.ceiling,
+            grant_usd=args.grant,
+            replace=args.replace,
+        )
+        if as_json:
+            print(json.dumps(result, indent=2))
+        else:
+            verb = "Enrolled" if result["created"] else "Updated"
+            print(f"{verb} Gemini API credit key {result['id']} (#{result['number']})")
+    elif act == "set":
+        print(json.dumps(pool.update_settings(
+            args.id, reset_day=args.reset_day, ceiling_usd=args.ceiling, grant_usd=args.grant
+        )))
+    elif act == "probe":
+        ids = [pool.resolve(args.id)] if args.id else pool.ordered_ids()
+        results = [pool.probe(k, force=args.force) for k in ids]
+        if as_json:
+            print(json.dumps({"probes": results}, indent=2))
+        else:
+            for r in results:
+                if r.get("probed"):
+                    print(f"key {r['id']}: HTTP {r['httpStatus']} -> {r['result']}")
+                else:
+                    nxt = f", next {r['nextProbeAt']}" if r.get("nextProbeAt") else ""
+                    print(f"key {r['id']}: not probed ({r['reason']}{nxt})")
+    elif act == "record-spend":
+        print(json.dumps(pool.record_spend(
+            args.id,
+            model=args.model,
+            input_tokens=args.input,
+            cached_tokens=args.cached,
+            output_tokens=args.output,
+            cost_usd=args.cost,
+            entry_id=args.entry_id,
+            at=args.at,
+            source=args.source,
+        )))
+    elif act == "record-status":
+        at = _parse_iso(args.at) if args.at else None
+        if args.at and at is None:
+            raise ClaudeSwitchError(f"Invalid --at timestamp: {args.at!r}")
+        state = pool.mark(args.id, args.kind, at=at)
+        print(json.dumps({"id": pool.resolve(args.id), **state}))
+    elif act in ("disable", "enable"):
+        row = pool.update_settings(args.id, disabled=act == "disable")
+        print(f"{'Disabled' if act == 'disable' else 'Enabled'} Gemini API credit key {row['id']}")
+    elif act == "remove":
+        key_id = pool.resolve(args.id)
+        if not args.yes and input(f"Remove Gemini API credit key {key_id}? [y/N] ").lower() != "y":
+            return
+        pool.remove(key_id)
+        print(f"Removed Gemini API credit key {key_id} (spend ledger kept)")
 
 
 def _list_dispatch(claude_switcher: "ClaudeAccountSwitcher", args) -> dict | None:

@@ -1303,6 +1303,7 @@ class TestJsonOutputCli:
                 "provider": "opencode-ultra",
                 "activeAccountNumber": None,
                 "accounts": [],
+                "creditKeys": [],
             },
         }
 

@@ -25,6 +25,9 @@ ccswap opencode-ultra doctor
 Google treats Ultra access from third-party tools under its Unpaid Services
 terms. Read them before you rely on this for anything important.
 
+When every Ultra slot is out, `run --auto-pick` can fall back to Gemini API
+prepaid credit keys; see [Gemini API credit keys](opencode-ultra-credit-keys.md).
+
 ## Enrolling
 
 `login` runs `opencode auth login google-ai-plan` in a staging directory, then
