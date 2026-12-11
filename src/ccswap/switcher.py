@@ -8743,6 +8743,7 @@ class ClaudeAccountSwitcher:
             account_num, email
         )
         if creds:
+            self._refuse_lapsed_login(account_num, email, creds)
             return creds
         if unreadable:
             # The backup may exist but the Keychain cannot be read right now
@@ -8756,6 +8757,26 @@ class ClaudeAccountSwitcher:
         raise SwitchError(
             f"Account-{account_num} has no stored credentials. "
             f"Re-add with: ccswap --add-account --slot {account_num}"
+        )
+
+    def _refuse_lapsed_login(self, account_num: str, email: str, creds: str) -> None:
+        """Refuse to activate a stored login whose ``refreshTokenExpiresAt`` is past.
+
+        Once that stamp passes, the login cannot be renewed: every Claude Code
+        on the machine would be signed out at its next request, while the
+        switch reports success. `list` already shows such a slot as
+        "re-login needed"; this makes the switch agree with it. Applies under
+        --force too, since no rewrite can make a lapsed login sign in. Logins
+        without the stamp (older Claude Code) are let through, as unknown.
+        """
+        expires_at = oauth.login_expires_at_epoch(creds)
+        if expires_at is None or expires_at > time.time():
+            return
+        raise SwitchError(
+            f"Account-{account_num} ({email}): its saved login expired "
+            f"{oauth.login_expiry_clock(expires_at)}, so switching to it would "
+            f"sign Claude Code out. Renew it first with: "
+            f"ccswap relogin {account_num}"
         )
 
     def _refuse_session_shell(self) -> None:

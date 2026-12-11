@@ -7308,6 +7308,64 @@ class TestSwitchSkipsBrokenSlots:
         with pytest.raises(ConfigError, match="No accounts remain in rotation"):
             s.switch()
 
+    # A saved login whose refreshTokenExpiresAt is past cannot sign in again:
+    # activating it signs Claude Code out while the switch reports success.
+
+    def _stamp(
+        self, s: ClaudeAccountSwitcher, num: int, email: str,
+        expires_at: float | None,
+    ) -> None:
+        login: dict = {"accessToken": f"sk-{num}", "refreshToken": f"rt-{num}"}
+        if expires_at is not None:
+            login["refreshTokenExpiresAt"] = int(expires_at * 1000)
+        s._write_account_credentials(
+            str(num), email, json.dumps({"claudeAiOauth": login})
+        )
+
+    def _live_on_account_one(self, temp_home: Path) -> str:
+        live_creds = json.dumps({
+            "claudeAiOauth": {"accessToken": "sk-live-1", "refreshToken": "rt-live-1"},
+        })
+        (temp_home / ".claude" / ".credentials.json").write_text(live_creds)
+        (temp_home / ".claude.json").write_text(json.dumps({
+            "oauthAccount": {"emailAddress": "a@example.com", "accountUuid": "uuid-1"},
+        }))
+        return live_creds
+
+    @pytest.mark.parametrize("force", [False, True], ids=["switch-to", "force"])
+    def test_switch_to_refuses_a_lapsed_login(self, temp_home: Path, force: bool):
+        s = self._setup(temp_home)
+        self._seed(s, 1, "a@example.com")
+        self._seed(s, 2, "b@example.com")
+        self._stamp(s, 2, "b@example.com", time.time() - 86400)
+        live_creds = self._live_on_account_one(temp_home)
+
+        with pytest.raises(SwitchError, match="ccswap relogin 2"):
+            s.switch_to("2", force=force)
+
+        live = temp_home / ".claude" / ".credentials.json"
+        assert live.read_text() == live_creds
+
+    @pytest.mark.parametrize(
+        "expires_in", [None, 86400], ids=["no-stamp", "future-stamp"]
+    )
+    def test_switch_to_lets_an_unexpired_login_through(
+        self, temp_home: Path, expires_in: float | None
+    ):
+        s = self._setup(temp_home)
+        self._seed(s, 1, "a@example.com")
+        self._seed(s, 2, "b@example.com")
+        self._stamp(
+            s, 2, "b@example.com",
+            None if expires_in is None else time.time() + expires_in,
+        )
+        self._live_on_account_one(temp_home)
+
+        with patch.object(s, "list_accounts"):
+            s.switch_to("2")
+
+        assert s._get_sequence_data()["activeAccountNumber"] == 2
+
 
 class TestUsageAwareSwitch:
     """--switch --strategy best / next-available pick targets by remaining 5h/7d
