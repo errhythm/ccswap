@@ -11,14 +11,17 @@ from concurrent.futures import ThreadPoolExecutor
 
 from ccswap import codex_gate
 from ccswap.codex_binary import resolve_codex_binary
+from ccswap.codex_session import child_env
+from ccswap.exceptions import SessionError
 from ccswap.settings import load_settings
 
 
-def _probe(command: list[str], requested: dict[str, str]) -> dict:
+def _probe(command: list[str], requested: dict[str, str], env: dict[str, str]) -> dict:
     with tempfile.TemporaryDirectory() as cwd:
         proc = subprocess.run(
             command,
             cwd=cwd,
+            env=env,
             stdin=subprocess.DEVNULL,
             capture_output=True,
             encoding="utf-8",
@@ -37,10 +40,12 @@ def _probe(command: list[str], requested: dict[str, str]) -> dict:
     return {"status": "ok" if reported == requested else "drift", "reported": reported}
 
 
-def _timed_probe(command: list[str], requested: dict[str, str]) -> dict:
+def _timed_probe(
+    command: list[str], requested: dict[str, str], env: dict[str, str]
+) -> dict:
     started = time.monotonic()
     try:
-        result = _probe(command, requested)
+        result = _probe(command, requested, env)
     except subprocess.TimeoutExpired:
         result = {"status": "timeout"}
     except OSError:
@@ -51,6 +56,7 @@ def _timed_probe(command: list[str], requested: dict[str, str]) -> dict:
 def run(switcher, args: argparse.Namespace) -> int:
     requested = {"model": args.model, "effort": args.effort}
     settings = load_settings(switcher.backup_dir)
+    env, _ = child_env(dict(os.environ), switcher.codex_home)
     results = []
     code = 0
     started = time.monotonic()
@@ -60,8 +66,20 @@ def run(switcher, args: argparse.Namespace) -> int:
             if not decision.allowed:
                 code = decision.code
                 break
+            resolving = time.monotonic()
+            try:
+                prefix = resolve_codex_binary(env)
+            except SessionError:
+                results.append(
+                    {
+                        "status": "unavailable",
+                        "seconds": round(time.monotonic() - resolving, 3),
+                    }
+                )
+                code = 1
+                break
             command = [
-                *resolve_codex_binary(os.environ),
+                *prefix,
                 "exec",
                 "--ephemeral",
                 "--sandbox",
@@ -76,7 +94,7 @@ def run(switcher, args: argparse.Namespace) -> int:
             ]
             count = min(args.parallel, args.runs - len(results))
             batch = [
-                pool.submit(_timed_probe, command, requested) for _ in range(count)
+                pool.submit(_timed_probe, command, requested, env) for _ in range(count)
             ]
             results.extend(job.result() for job in batch)
             if any(result["status"] != "ok" for result in results):
