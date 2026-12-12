@@ -30,7 +30,8 @@ import shutil
 import stat
 from pathlib import Path
 
-from ccswap.exceptions import MigrationError
+from ccswap.exceptions import LockError, MigrationError
+from ccswap.locking import FileLock
 from ccswap.models import Platform
 
 LEGACY_BACKUP_DIRNAME = ".claude-swap-backup"
@@ -217,6 +218,21 @@ def migrate_legacy_backup_dir(target: Path) -> bool:
         return False
 
     flag = migration_flag_for(target)
+    if not legacy.exists() and not flag.exists():
+        return False
+
+    # All callers must agree that a flag means an interrupted move only
+    # after the active mover has released this sibling lock. A lock inside
+    # the target would itself cause a collision or be removed by recovery.
+    try:
+        with FileLock(flag.with_name(flag.name + ".lock")):
+            return _migrate_locked(legacy, target, flag)
+    except (LockError, OSError) as exc:
+        raise MigrationError(f"Cannot lock migration to {target}: {exc}") from exc
+
+
+def _migrate_locked(legacy: Path, target: Path, flag: Path) -> bool:
+    # Another caller may have finished the move while we waited.
 
     if not legacy.exists():
         # Successful prior run that died before unlinking the flag.

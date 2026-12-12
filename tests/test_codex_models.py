@@ -1,8 +1,11 @@
 import json
+from concurrent.futures import ThreadPoolExecutor
+from threading import Barrier
 
 import pytest
 
 from ccswap import cli, paths
+from ccswap.locking import FileLock
 
 
 @pytest.fixture
@@ -41,6 +44,43 @@ def test_migrate_before_first_preference_lock(run, roots):
     assert (target / "accounts.json").read_text() == "original"
     assert run("get")["model"] == "gpt-a"
     assert paths.migrate_legacy_backup_dir(target) is False
+
+
+def test_active_migration_is_not_treated_as_interrupted(roots, monkeypatch):
+    legacy, target = roots
+    target.mkdir(parents=True)
+    partial = target / "in-progress"
+    partial.write_text("keep")
+    flag = paths.migration_flag_for(target)
+    flag.touch()
+    acquire = FileLock.acquire
+    with FileLock(flag.with_name(flag.name + ".lock")):
+        monkeypatch.setattr(FileLock, "acquire", lambda self: acquire(self, timeout=0))
+        with pytest.raises(SystemExit) as error:
+            cli._codex_command(["model", "set", "review", "gpt-a", "medium"])
+        assert error.value.code == 2
+        assert partial.read_text() == "keep"
+        assert flag.exists()
+        assert (legacy / "accounts.json").read_text() == "original"
+
+
+def test_concurrent_first_saves_preserve_backup_and_both_workloads(roots):
+    legacy, target = roots
+    start = Barrier(2, timeout=10)
+
+    def save(name):
+        start.wait()
+        cli._codex_command(["model", "set", name, "gpt-a", "medium"])
+
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        list(pool.map(save, ["build", "review"]))
+    assert not legacy.exists()
+    assert (target / "accounts.json").read_text() == "original"
+    assert set(json.loads((target / "codex-models.json").read_text())) == {
+        "build",
+        "review",
+    }
+    assert not paths.migration_flag_for(target).exists()
 
 
 @pytest.mark.parametrize(
