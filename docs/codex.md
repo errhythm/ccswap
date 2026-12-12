@@ -57,6 +57,28 @@ The check uses the active account's snapshot (below) when it is younger than `au
 
 With `autoswitch.codex` on, `ccswap auto` also watches each account's credit balance and sends `codex-credits-spent` when it goes down, at most once an hour per account. A top-up raises the baseline without a notification. The baseline is kept in `codex_autoswitch_state.json`, so a restart neither misses a drop nor repeats an old one.
 
+## Measure a Codex launch
+
+This command makes live requests on the active account and consumes quota.
+It runs one request by default. For two batches of two concurrent requests, use
+
+```bash
+ccswap codex bench --model gpt-5.4 --effort medium --runs 4 --parallel 2
+```
+
+Each job runs an ephemeral, read-only Codex session in a separate temporary
+directory with user configuration disabled. It asks for a fixed OK response.
+The JSON report includes the model and effort from the CLI header, elapsed
+time per job and successful launches per minute. The header describes the
+client's settings. It cannot verify backend routing or answer quality.
+
+The limit is 12 requests and four concurrent jobs. Before each batch the
+credit guard checks the active account. A refusal stops further requests
+with exit 69 or 75. A check cannot reserve quota for concurrent jobs.
+Run from the default Codex home with `CODEX_HOME` unset and keep the same
+account active. A timeout after 90 seconds, failed reply, missing header or
+settings mismatch stops the run after the current batch and returns exit 1.
+
 ## Usage snapshots on disk
 
 After a Codex quota fetch, ccswap saves a sanitized snapshot to `<backup>/codex/usage-N.json`, where `N` is the saved account number. This follows Antigravity's per-slot `usage-N.json` convention and keeps the file beside Codex's `sequence.json`. A dashboard that only reads files can read these snapshots without opening credentials or calling an API. See [storage locations](how-it-works.md#where-ccswap-stores-data) for `<backup>` on each platform.
