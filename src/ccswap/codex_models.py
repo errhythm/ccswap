@@ -6,7 +6,7 @@ import re
 from pathlib import Path
 
 from ccswap import paths
-from ccswap.exceptions import LockError
+from ccswap.exceptions import LockError, MigrationError
 from ccswap.fsutil import atomic_write_text
 from ccswap.locking import FileLock
 
@@ -67,12 +67,15 @@ def execute(args: argparse.Namespace, parser: argparse.ArgumentParser) -> None:
     try:
         if args.operation != "list":
             _validate_name(args.workload)
+        if args.operation == "set":
+            entry = {"model": args.model, "effort": args.effort}
+            _validate_entry(entry)
         if args.operation in ("set", "unset"):
+            # Even the lock file makes an empty target look like an existing backup.
+            paths.migrate_legacy_backup_dir(path.parent)
             with FileLock(path.with_suffix(".lock")):
                 data = _load(path)
                 if args.operation == "set":
-                    entry = {"model": args.model, "effort": args.effort}
-                    _validate_entry(entry)
                     data[args.workload] = entry
                 elif args.workload in data:
                     del data[args.workload]
@@ -93,5 +96,5 @@ def execute(args: argparse.Namespace, parser: argparse.ArgumentParser) -> None:
                 return
             data = dict(entry, source=source)
         print(json.dumps(data, sort_keys=True))
-    except (ValueError, TypeError, OSError, LockError) as exc:
+    except (ValueError, TypeError, OSError, LockError, MigrationError) as exc:
         parser.error(str(exc))

@@ -8,6 +8,7 @@ from ccswap import cli, paths
 @pytest.fixture
 def run(tmp_path, monkeypatch, capsys):
     monkeypatch.setattr(paths, "get_backup_root", lambda: tmp_path)
+    monkeypatch.setattr(paths, "get_legacy_backup_root", lambda: tmp_path)
     monkeypatch.setattr(
         cli, "CodexAccountSwitcher", lambda **kw: pytest.fail("opened account")
     )
@@ -18,6 +19,43 @@ def run(tmp_path, monkeypatch, capsys):
         return out.strip() if "--plain" in args else json.loads(out)
 
     return invoke
+
+
+@pytest.fixture
+def roots(run, tmp_path, monkeypatch):
+    legacy = tmp_path / "legacy"
+    target = tmp_path / "xdg" / "backup"
+    legacy.mkdir()
+    (legacy / "accounts.json").write_text("original")
+    monkeypatch.setattr(paths, "get_backup_root", lambda: target)
+    monkeypatch.setattr(paths, "get_legacy_backup_root", lambda: legacy)
+    return legacy, target
+
+
+def test_migrate_before_first_preference_lock(run, roots):
+    legacy, target = roots
+    assert run("list") == {}
+    assert not target.exists()
+    run("set", "default", "gpt-a", "medium")
+    assert not legacy.exists()
+    assert (target / "accounts.json").read_text() == "original"
+    assert run("get")["model"] == "gpt-a"
+    assert paths.migrate_legacy_backup_dir(target) is False
+
+
+@pytest.mark.parametrize(
+    "args", [("set", "review", "gpt-a", "low"), ("unset", "review")]
+)
+def test_collision_does_not_create_lock_or_overwrite_accounts(run, roots, args):
+    legacy, target = roots
+    target.mkdir(parents=True)
+    (target / "accounts.json").write_text("existing")
+    with pytest.raises(SystemExit) as error:
+        run(*args)
+    assert error.value.code == 2
+    assert (legacy / "accounts.json").read_text() == "original"
+    assert (target / "accounts.json").read_text() == "existing"
+    assert not list(target.glob("codex-models.*"))
 
 
 def test_workload_override_and_fallback(run):
