@@ -1392,6 +1392,15 @@ def _codex_command(argv: list[str]) -> None:
         "--override", action="store_true",
         help="Record a deliberate launch past a refusal (logs and notifies; the exit code is unchanged)",
     )
+    bench = subcommands.add_parser(
+        "bench", help="Measure live Codex launches on the active account (uses quota)",
+        allow_abbrev=False,
+    )
+    bench.add_argument("--model", required=True)
+    bench.add_argument("--effort", required=True,
+                       choices=("minimal", "low", "medium", "high", "xhigh", "max", "ultra"))
+    bench.add_argument("--runs", type=int, choices=range(1, 13), default=1)
+    bench.add_argument("--parallel", type=int, choices=range(1, 5), default=1)
     run = subcommands.add_parser("run", help="Run Codex as a saved account", allow_abbrev=False)
     run.add_argument("account", nargs="?", metavar="NUM|EMAIL")
     run.add_argument("--require-session", action="store_true",
@@ -1469,6 +1478,12 @@ def _codex_command(argv: list[str]) -> None:
             sys.exit(run_session(switcher, args.account, require_session=args.require_session,
                                  shared=args.shared, codex_args=codex_args,
                                  env=os.environ, cwd=Path.cwd()))
+        if args.action == "bench":
+            from ccswap.codex_bench import run as run_bench
+            from ccswap.codex_session import refuse_inherited_home
+
+            refuse_inherited_home(os.environ)
+            sys.exit(run_bench(CodexAccountSwitcher(debug=args.debug), args))
         switcher = CodexAccountSwitcher(debug=args.debug)
         if args.action == "check":
             from ccswap import codex_gate
