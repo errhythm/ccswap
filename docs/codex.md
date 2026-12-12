@@ -1,5 +1,29 @@
 # Codex CLI accounts
 
+## Model preferences for launchers
+
+Save a default model and reasoning effort, then override them for a named workload.
+
+```bash
+ccswap codex model set default gpt-5.4 medium
+ccswap codex model set review gpt-5.4 high
+ccswap codex model get review
+ccswap codex model list
+ccswap codex model unset review
+```
+
+The first lookup prints `{"effort": "high", "model": "gpt-5.4", "source": "review"}`.
+After you remove the override, the same lookup returns the default. If neither
+entry exists, the command exits with status 2. Use `get review --plain` to
+read the model and effort as two space-separated fields.
+
+These preferences live in `codex-models.json` under the ccswap backup root
+and apply across accounts. Launchers opt in by reading the settings before
+each job. Saved preferences leave Codex configuration and existing sessions
+alone. Choose a model and effort your account supports.
+
+## Save and switch accounts
+
 `ccswap` can also save and switch Codex CLI logins. Log into each account with `codex login`, then save it before logging into the next one:
 
 ```bash
