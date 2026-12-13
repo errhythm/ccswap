@@ -1359,6 +1359,8 @@ def _provider_command(spec, argv: list[str]) -> None:
 
 def _codex_command(argv: list[str]) -> None:
     """Handle ``cswap codex`` account management commands."""
+    from ccswap import codex_models
+
     is_run = next((arg for arg in argv if not arg.startswith("-")), None) == "run"
     parser_type = _CodexRunParser if is_run else argparse.ArgumentParser
     parser = parser_type(
@@ -1370,6 +1372,7 @@ def _codex_command(argv: list[str]) -> None:
     )
     parser.add_argument("--debug", action="store_true", help="Enable debug logging")
     subcommands = parser.add_subparsers(dest="action", required=True)
+    codex_models.add_parser(subcommands)
     for name, help_text in (
         ("list", "List managed Codex accounts"),
         ("status", "Show active Codex account"),
@@ -1457,6 +1460,10 @@ def _codex_command(argv: list[str]) -> None:
 
     if args.action == "redeem-reset" and args.json and not args.yes:
         parser.error("--json requires --yes")
+
+    if args.action == "model":
+        codex_models.execute(args, parser)
+        return
 
     try:
         if args.action == "run":
