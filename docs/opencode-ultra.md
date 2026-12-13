@@ -73,13 +73,15 @@ directory), feed its results back in:
 - `clear-exhausted NUM|EMAIL` clears the stored 402. That 402 is not picked up
   again on the next scan; a later one still is.
 
-When a scan first marks a slot exhausted, ccswap sends the `all-exhausted` notify event for it.
+When a scan first marks a slot exhausted, ccswap sends the `account-exhausted` notify event for it.
 
 ## Running OpenCode
 
 `run [NUM|EMAIL] [--auto-pick] [--strategy lowest-spend|sticky] [--fail-closed] [--quiet] -- <opencode args>`
 execs OpenCode with the slot's XDG directories, autoupdate off, Claude Code
-import off, project config off, and no `OPENCODE_CONFIG`. It holds a shared
+import off, project config off, no `OPENCODE_CONFIG`, and any `plugin`/`provider`
+overrides stripped from `OPENCODE_CONFIG_CONTENT` (preserving unrelated settings
+and dropping malformed content). It holds a shared
 lock on `locks/live-<slot>.lock` for the life of the process, which is how
 other ccswap commands know the slot is in use.
 

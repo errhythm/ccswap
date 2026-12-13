@@ -119,7 +119,7 @@ class OpenCodeUltraExhaustedEvent:
     sub_hash: str
     resets_at: str | None
     learned_cap_usd: float | None
-    kind: str = "all-exhausted"
+    kind: str = "account-exhausted"
     dry_run: bool = False
 
     @property
@@ -451,17 +451,38 @@ def _extract_message_ts_s(data: Mapping[str, Any], fallback_created: object) -> 
     return None
 
 
-def _is_empty_config_content(val: str | None) -> bool:
+_FORBIDDEN_CONFIG_CONTENT_KEYS = frozenset({"plugin", "plugins", "provider", "providers"})
+
+
+def _reject_json_constant(token: str) -> Any:
+    raise ValueError(f"Invalid JSON constant: {token}")
+
+
+def _sanitize_config_content(val: str | None) -> str | None:
+    """Return a clean JSON object string for OPENCODE_CONFIG_CONTENT, or None to omit it.
+
+    Omits plugin and provider override keys, preserves safe unrelated settings,
+    and drops empty or malformed content safely.
+    """
     if val is None:
-        return False
+        return None
     stripped = val.strip()
-    if not stripped or stripped == "{}":
-        return True
+    if not stripped:
+        return None
     try:
-        parsed = json.loads(stripped)
-        return isinstance(parsed, dict) and len(parsed) == 0
+        parsed = json.loads(stripped, parse_constant=_reject_json_constant)
     except ValueError:
-        return False
+        return None
+    if not isinstance(parsed, dict):
+        return None
+    cleaned = {
+        k: v
+        for k, v in parsed.items()
+        if not isinstance(k, str) or k.lower() not in _FORBIDDEN_CONFIG_CONTENT_KEYS
+    }
+    if not cleaned:
+        return None
+    return json.dumps(cleaned, separators=(",", ":"))
 
 
 def build_isolated_env(
@@ -475,8 +496,12 @@ def build_isolated_env(
     env.pop("OPENCODE_CONFIG", None)
     if strip_all_config_content:
         env.pop("OPENCODE_CONFIG_CONTENT", None)
-    elif _is_empty_config_content(env.get("OPENCODE_CONFIG_CONTENT")):
-        env.pop("OPENCODE_CONFIG_CONTENT", None)
+    else:
+        sanitized = _sanitize_config_content(env.get("OPENCODE_CONFIG_CONTENT"))
+        if sanitized is None:
+            env.pop("OPENCODE_CONFIG_CONTENT", None)
+        else:
+            env["OPENCODE_CONFIG_CONTENT"] = sanitized
     env.update(
         {
             "XDG_DATA_HOME": str(xdg_root / "data"),
@@ -497,6 +522,7 @@ class OpenCodeUltraAccountSwitcher:
         del debug
         self._injected_notifier = notifier
         self._cached_notifier: EventNotifier | None = None
+        self._migrated_backup_root: Path | None = None
 
     @property
     def backup_dir(self) -> Path:
@@ -538,8 +564,30 @@ class OpenCodeUltraAccountSwitcher:
     def sticky_file(self) -> Path:
         return self.backup_dir / "sticky.json"
 
+    def _ensure_legacy_backup_migrated(self, target_path: Path) -> None:
+        backup_root = paths.get_backup_root()
+        if self._migrated_backup_root == backup_root:
+            return
+        try:
+            abs_target = target_path.resolve()
+            abs_root = backup_root.resolve()
+        except OSError:
+            abs_target = Path(os.path.abspath(str(target_path)))
+            abs_root = Path(os.path.abspath(str(backup_root)))
+        if abs_target != abs_root and abs_root not in abs_target.parents:
+            return
+        _refuse_real_home_write(backup_root)
+        if paths.migrate_legacy_backup_dir(backup_root):
+            legacy = paths.get_legacy_backup_root()
+            print(
+                f"ccswap: migrated data from {legacy} to {backup_root}",
+                file=sys.stderr,
+            )
+        self._migrated_backup_root = backup_root
+
     def _ensure_private_dir(self, path: Path) -> None:
         _refuse_real_home_write(path)
+        self._ensure_legacy_backup_migrated(path)
         missing = []
         current = path
         while not current.exists():
@@ -2428,9 +2476,9 @@ class OpenCodeUltraAccountSwitcher:
                                     f"{iid}: environment must be a JSON array of {{name, value}}, not {type(env_field).__name__}"
                                 )
                             else:
-                                for item in env_field:
+                                for idx, item in enumerate(env_field):
                                     if not isinstance(item, dict) or not isinstance(item.get("name"), str) or "value" not in item:
-                                        client_issues.append(f"{iid}: malformed environment entry {item!r}")
+                                        client_issues.append(f"{iid}: malformed environment entry at index {idx}")
                         cfg_obj = inst.get("config")
                         bin_path = cfg_obj.get("binaryPath") if isinstance(cfg_obj, dict) else None
                         if cfg_obj is not None and not isinstance(cfg_obj, dict):
