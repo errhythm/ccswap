@@ -5,6 +5,7 @@ from __future__ import annotations
 import contextlib
 import json
 import os
+import signal
 import sqlite3
 import stat
 import subprocess
@@ -281,7 +282,7 @@ def test_harvested_402_and_free_tier_rows_mark_the_key(temp_home, tmp_path):
 # ----------------------------------------------------------------------
 
 
-def test_model_mapping_rewrites_google_ai_plan_flags_only_before_double_dash():
+def test_model_mapping_rewrites_google_ai_plan_flags_only_before_double_dash(tmp_path):
     extra: set[str] = set()
     args = map_model_args(
         ["run", "--model", "google-ai-plan/gemini-4-neon", "-m=google-ai-plan/gemini-4-carbon", "--", "--model", "google-ai-plan/x"],
@@ -300,12 +301,14 @@ def test_model_mapping_rewrites_google_ai_plan_flags_only_before_double_dash():
     assert map_model_args(["serve", "--port=0"]) == ["serve", "--port=0"]
     assert map_model_args(["--model", "other-proxy/x"]) == ["--model", "other-proxy/x"]
 
-    cfg = credit_opencode_config(["gemini-9-new"])
+    key_file = tmp_path / "a.key"
+    cfg = credit_opencode_config(["gemini-9-new"], key_file=key_file)
     provider = cfg["provider"]["gemini-credits"]
     assert cfg["model"] == "gemini-credits/gemini-4-neon"
     assert cfg["enabled_providers"] == ["gemini-credits"]
     assert provider["npm"] == "@ai-sdk/google"
-    assert provider["options"] == {"apiKey": "{env:GEMINI_CREDIT_KEY}"}
+    assert provider["options"] == {"apiKey": "{file:" + str(key_file) + "}"}
+    assert "{env:" not in json.dumps(cfg)
     assert "gemini-9-new" in provider["models"] and "gemini-4-hydrogen" in provider["models"]
 
 
@@ -412,8 +415,19 @@ def _dump_opencode(tmp_path: Path, dump: Path) -> Path:
                 "argv": sys.argv[1:],
                 "xdg": os.environ.get("XDG_DATA_HOME"),
                 "has_credit_key": bool(os.environ.get("GEMINI_CREDIT_KEY")),
-                "credit_key_matches_b": os.environ.get("GEMINI_CREDIT_KEY") == {KEY_B!r},
-                "leaked_env": [n for n in ("GEMINI_API_KEY", "GOOGLE_GENERATIVE_AI_API_KEY") if n in os.environ],
+                "any_secret_in_env": any(v in val for val in os.environ.values() for v in ({KEY_A!r}, {KEY_B!r})),
+                "leaked_env": [
+                    n
+                    for n in (
+                        "GEMINI_CREDIT_KEY",
+                        "GEMINI_API_KEY",
+                        "GOOGLE_API_KEY",
+                        "GOOGLE_GENERATIVE_AI_API_KEY",
+                        "ANTHROPIC_API_KEY",
+                        "OPENAI_API_KEY",
+                    )
+                    if n in os.environ
+                ],
                 "config": json.loads(cfg.read_text()) if cfg.exists() else None,
             }}))
             """
@@ -430,6 +444,8 @@ def _run_cli(temp_home: Path, fake_bin: Path, *extra: str) -> subprocess.Complet
     env["PYTHONPATH"] = str(Path(__file__).resolve().parents[1] / "src")
     env["OPENCODE_BIN"] = str(fake_bin)
     env["GEMINI_API_KEY"] = "should-not-leak-into-child-0000000000"
+    env["ANTHROPIC_API_KEY"] = "sk-ant-should-not-leak-0000000000000"
+    env["OPENAI_API_KEY"] = "sk-openai-should-not-leak-0000000000"
     return subprocess.run(
         [sys.executable, "-m", "ccswap", "opencode-ultra", "run", "--auto-pick", "--strategy", "sticky",
          "--fail-closed", "--quiet", *extra, "--", "run", "--model", "google-ai-plan/gemini-4-neon", "hi"],
@@ -465,11 +481,14 @@ def test_fallback_order_ultra_then_ok_key_then_fail_closed(temp_home, tmp_path):
     proc = _run_cli(temp_home, fake)
     assert proc.returncode == 0, proc.stderr
     second = json.loads(dump.read_text())
-    assert second["credit_key_matches_b"] is True
+    assert second["has_credit_key"] is False
+    assert second["any_secret_in_env"] is False
     assert second["argv"][:3] == ["run", "--model", "gemini-credits/gemini-4-neon"]
     assert second["xdg"] == str(sw.credit_keys.xdg_dir("b") / "data")
     assert second["leaked_env"] == []
-    assert second["config"]["provider"]["gemini-credits"]["options"]["apiKey"] == "{env:GEMINI_CREDIT_KEY}"
+    assert second["config"]["provider"]["gemini-credits"]["options"]["apiKey"] == (
+        "{file:" + str(sw.credit_keys.key_path("b").resolve()) + "}"
+    )
     assert proc.stdout == ""
     assert KEY_A not in proc.stderr + proc.stdout and KEY_B not in proc.stderr + proc.stdout
 
@@ -694,12 +713,15 @@ def test_invalid_key_answer_stops_selection_until_a_later_success(temp_home, tmp
 
 def test_invalid_key_from_a_real_request_marks_the_key(temp_home, tmp_path):
     sw = _switcher(FakeProber((200, OK_200)))
-    _enroll(sw, tmp_path, "a", KEY_A)
     pool = sw.credit_keys
+    now = [1_796_930_000.0]
+    pool._clock = lambda: now[0]
+    _enroll(sw, tmp_path, "a", KEY_A)
     pool.probe("a")
     db = pool.xdg_dir("a") / "data" / "opencode" / "opencode.db"
     _init_opencode_db(db)
-    now_ms = int(time.time() * 1000) + 5_000
+    now[0] += 5
+    now_ms = int(now[0] * 1000)
     _insert_message(
         db, msg_id="bad", created_ms=now_ms,
         data=_credit_msg(finish="error", error="API key expired. Please renew the API key.", completed_ms=now_ms),
@@ -733,19 +755,24 @@ def test_free_tier_needs_a_zero_limit():
 
 def test_a_later_unrelated_error_does_not_hide_a_402(temp_home, tmp_path):
     sw = _switcher(FakeProber((200, OK_200)))
-    _enroll(sw, tmp_path, "a", KEY_A)
     pool = sw.credit_keys
+    now = [1_796_930_000.0]
+    pool._clock = lambda: now[0]
+    _enroll(sw, tmp_path, "a", KEY_A)
     pool.probe("a")
     db = pool.xdg_dir("a") / "data" / "opencode" / "opencode.db"
     _init_opencode_db(db)
-    now_ms = int(time.time() * 1000) + 5_000
+    now[0] += 5
+    dep_ms = int(now[0] * 1000)
     _insert_message(
-        db, msg_id="dep", created_ms=now_ms,
-        data=_credit_msg(finish="error", error="Your prepayment credits are depleted.", completed_ms=now_ms),
+        db, msg_id="dep", created_ms=dep_ms,
+        data=_credit_msg(finish="error", error="Your prepayment credits are depleted.", completed_ms=dep_ms),
     )
+    now[0] += 1
+    timeout_ms = int(now[0] * 1000)
     _insert_message(
-        db, msg_id="timeout", seq=2, created_ms=now_ms + 1_000,
-        data=_credit_msg(finish="error", error="request timed out", completed_ms=now_ms + 1_000),
+        db, msg_id="timeout", seq=2, created_ms=timeout_ms,
+        data=_credit_msg(finish="error", error="request timed out", completed_ms=timeout_ms),
     )
     assert pool.key_status("a")["status"] == STATUS_DEPLETED
 
@@ -817,7 +844,8 @@ def test_rotated_or_reenrolled_key_ignores_previous_credentials_evidence(temp_ho
     assert row["spentUsd"] == pytest.approx(spent_before)
 
     # Remove and re-enroll: old depletion evidence does not carry over either.
-    pool.mark("a", "depleted", at=now[0] + 1)
+    now[0] += 1
+    pool.mark("a", "depleted", at=now[0])
     now[0] += 60
     pool.remove("a")
     now[0] += 60
@@ -862,7 +890,7 @@ def test_remove_refuses_while_run_holds_the_live_lock(temp_home, tmp_path, monke
     sw = _switcher()
     _enroll(sw, tmp_path, "a", KEY_A)
     pool = sw.credit_keys
-    pool.mark("a", "ok", at=time.time() + 1)  # run only launches a usable key
+    pool.mark("a", "ok")  # run only launches a usable key
     seen = {}
 
     def fake_watch(key_id, child):
@@ -879,17 +907,21 @@ def test_remove_refuses_while_run_holds_the_live_lock(temp_home, tmp_path, monke
 
 def test_evidence_keeps_subsecond_order(temp_home, tmp_path):
     sw = _switcher()
-    _enroll(sw, tmp_path, "a", KEY_A)
     pool = sw.credit_keys
+    now = [1_796_930_000.0]
+    pool._clock = lambda: now[0]
+    _enroll(sw, tmp_path, "a", KEY_A)
     db = pool.xdg_dir("a") / "data" / "opencode" / "opencode.db"
     _init_opencode_db(db)
     # Both turns land in the same second, after the enrollment.
-    base_ms = (int(time.time()) + 2) * 1000
+    base_ms = int((now[0] + 2) * 1000)
+    now[0] = (base_ms + 100) / 1000.0
     _insert_message(
         db, msg_id="bad", seq=1, created_ms=base_ms + 100,
         data=_credit_msg(finish="error", error="API key not valid. Please pass a valid API key.", completed_ms=base_ms + 100),
     )
     assert pool.key_status("a")["status"] == STATUS_INVALID
+    now[0] = (base_ms + 900) / 1000.0
     _insert_message(
         db, msg_id="good", seq=2, created_ms=base_ms + 900,
         data=_credit_msg(tokens={"input": 10}, completed_ms=base_ms + 900),
@@ -921,7 +953,7 @@ def test_replace_refuses_to_rotate_a_key_while_run_holds_the_live_lock(temp_home
     sw = _switcher()
     _enroll(sw, tmp_path, "a", KEY_A)
     pool = sw.credit_keys
-    pool.mark("a", "ok", at=time.time() + 1)  # run only launches a usable key
+    pool.mark("a", "ok")  # run only launches a usable key
     seen = {}
 
     def fake_watch(key_id, child):
@@ -950,7 +982,9 @@ def test_credit_run_env_strips_inherited_inline_opencode_config(temp_home, tmp_p
     inline = json.dumps({"provider": {"other": {"options": {"baseURL": "https://example.invalid"}}}})
     env = pool.build_env("a", root, {"PATH": "/usr/bin", "OPENCODE_CONFIG_CONTENT": inline})
     assert "OPENCODE_CONFIG_CONTENT" not in env
-    assert env[gc.CREDIT_KEY_ENV] == KEY_A
+    assert gc.CREDIT_KEY_ENV not in env
+    assert KEY_A not in json.dumps(env)
+    assert env["OPENCODE_CONFIG_DIR"] == str(root / "config" / "opencode")
 
 
 def test_all_digit_key_ids_are_rejected_so_numbers_mean_display_numbers(temp_home, tmp_path):
@@ -979,17 +1013,22 @@ def test_record_spend_rejects_negative_zero_and_nonfinite_cost(temp_home, tmp_pa
 
 def test_successful_probe_keeps_a_failure_recorded_while_it_was_in_flight(temp_home, tmp_path):
     pool_box = {}
+    now = [1_796_930_000.0]
 
     def prober(key):
         # A live session hits a 402 while the probe request is still out.
-        pool_box["pool"].mark("a", "depleted", at=time.time() + 5, message="credits depleted")
+        now[0] += 5
+        pool_box["pool"].mark("a", "depleted", at=now[0], message="credits depleted")
         return 200, OK_200
 
     sw = _switcher(prober)
-    _enroll(sw, tmp_path, "a", KEY_A)
     pool = sw.credit_keys
+    pool._clock = lambda: now[0]
+    _enroll(sw, tmp_path, "a", KEY_A)
     pool_box["pool"] = pool
-    pool.mark("a", "free-tier", at=time.time() - 60, message="old free tier")
+    now[0] += 10
+    pool.mark("a", "free-tier", at=now[0], message="old free tier")
+    now[0] += 60
     assert pool.probe("a", force=True)["result"] == "ok"
     state = pool.read_state("a")
     assert "freeTierAt" not in state  # older than the probe: cleared
@@ -1004,10 +1043,13 @@ def test_successful_probe_keeps_a_failure_recorded_while_it_was_in_flight(temp_h
 
 def test_late_failure_report_does_not_replace_newer_evidence_of_the_same_kind(temp_home, tmp_path):
     sw = _switcher()
-    _enroll(sw, tmp_path, "a", KEY_A)
     pool = sw.credit_keys
-    base = time.time() + 60  # evidence must postdate enrollment
+    now = [1_796_930_000.0]
+    pool._clock = lambda: now[0]
+    _enroll(sw, tmp_path, "a", KEY_A)
+    base = now[0] + 60  # evidence must postdate enrollment
     t1, t2, t3 = base, base + 60, base + 120
+    now[0] = t3
     pool.mark("a", "free-tier", at=t3, message="newest free tier")
     pool.mark("a", "ok", at=t2)
     assert pool.key_status("a", harvest=False)["status"] == STATUS_FREE_TIER
@@ -1161,9 +1203,9 @@ def test_missing_history_after_use_reads_as_spend_unreadable(temp_home, tmp_path
     _enroll(sw, tmp_path, "b", KEY_B)
     pool = sw.credit_keys
     # A key that has never run has no history and that is fine.
-    pool.mark("b", "ok", at=time.time() + 1)
+    pool.mark("b", "ok")
     assert pool.key_status("b")["status"] == STATUS_OK
-    pool.mark("a", "ok", at=time.time() + 1)
+    pool.mark("a", "ok")
     db = pool.xdg_dir("a") / "data" / "opencode" / "opencode.db"
     _init_opencode_db(db)
     _neon_success(db, "m1", int(time.time() * 1000))
@@ -1187,12 +1229,16 @@ def test_missing_history_after_use_reads_as_spend_unreadable(temp_home, tmp_path
 
 def test_older_harvest_cannot_move_ok_backward_and_revive_a_cleared_failure(temp_home, tmp_path, monkeypatch):
     sw = _switcher()
-    _enroll(sw, tmp_path, "a", KEY_A)
     pool = sw.credit_keys
-    base = time.time() + 10  # evidence must postdate enrollment
+    now = [1_796_930_000.0]
+    pool._clock = lambda: now[0]
+    _enroll(sw, tmp_path, "a", KEY_A)
+    base = now[0] + 10  # evidence must postdate enrollment
+    now[0] = base
     pool.mark("a", "invalid-key", at=base)
     db = pool.xdg_dir("a") / "data" / "opencode" / "opencode.db"
     _init_opencode_db(db)
+    now[0] = base + 10
     _neon_success(db, "m1", int((base + 10) * 1000))
 
     # Another process records a newer failure and a newer success that clears it, just
@@ -1208,6 +1254,7 @@ def test_older_harvest_cannot_move_ok_backward_and_revive_a_cleared_failure(temp
     def key_lock(key_id):
         if armed["on"]:
             armed["on"] = False
+            now[0] = base + 30
             pool.mark("a", "invalid-key", at=base + 20)
             pool.mark("a", "ok", at=base + 30)
         return real_key_lock(key_id)
@@ -1223,7 +1270,7 @@ def test_run_rechecks_the_key_under_its_launch_lock(temp_home, tmp_path, monkeyp
     sw = _switcher()
     _enroll(sw, tmp_path, "a", KEY_A)
     pool = sw.credit_keys
-    pool.mark("a", "ok", at=time.time() + 1)
+    pool.mark("a", "ok")
     assert pool.key_status("a")["usable"] is True
     launched = []
     monkeypatch.setattr(gc.subprocess, "Popen", lambda *a, **k: launched.append(a) or object())
@@ -1243,3 +1290,467 @@ def test_run_rechecks_the_key_under_its_launch_lock(temp_home, tmp_path, monkeyp
     with pytest.raises(gc.ClaudeSwitchError, match="unknown"):
         sw._run_on_credit_key("a", sys.executable, [], fail_closed=False, quiet=True)
     assert launched == []
+
+
+# ----------------------------------------------------------------------
+# Defensive safeguards regressions
+# ----------------------------------------------------------------------
+
+
+def test_credit_run_env_allowlist_drops_sensitive_vars_and_never_exposes_key(temp_home, tmp_path):
+    sw = _switcher()
+    _enroll(sw, tmp_path, "a", KEY_A)
+    _enroll(sw, tmp_path, "b", KEY_B)
+    pool = sw.credit_keys
+    root = pool.prepare_xdg("a", ["gemini-4-neon"])
+    base_env = {
+        "PATH": "/usr/bin:/bin",
+        "HOME": str(temp_home),
+        "TERM": "xterm-256color",
+        "LANG": "en_US.UTF-8",
+        "LC_ALL": "C.UTF-8",
+        "TZ": "UTC",
+        "OPENCODE_SERVER_PASSWORD": "server-pw-dummy-123",
+        "HTTPS_PROXY": "http://127.0.0.1:8080",
+        "HTTP_PROXY": "http://user:secretpass@proxy.invalid:8080",
+        gc.CREDIT_KEY_ENV: KEY_A,
+        "GEMINI_API_KEY": "AIzaSyFAKE-parent-gemini-key-0000000000",
+        "GOOGLE_API_KEY": "AIzaSyFAKE-parent-google-key-0000000000",
+        "GOOGLE_GENERATIVE_AI_API_KEY": "AIzaSyFAKE-parent-gai-key-000000000000",
+        "ANTHROPIC_API_KEY": "sk-ant-dummy-0000000000000000000000000",
+        "OPENAI_API_KEY": "sk-openai-dummy-0000000000000000000000",
+        "CLAUDE_CODE_OAUTH_TOKEN": "oauth-dummy-token-00000000000000000000",
+        "AWS_ACCESS_KEY_ID": "AKIAIOSFODNN7EXAMPLE",
+        "AWS_SECRET_ACCESS_KEY": "wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY",
+        "GOOGLE_APPLICATION_CREDENTIALS": "/tmp/fake-sa.json",
+        "GITHUB_TOKEN": "ghp_dummy000000000000000000000000000000",
+        "OPENCODE_CONFIG": "/tmp/override.json",
+        "OPENCODE_CONFIG_CONTENT": '{"plugin":["rogue"]}',
+        "DYLD_INSERT_LIBRARIES": "/tmp/hook.dylib",
+        "LD_PRELOAD": "/tmp/hook.so",
+        "NODE_OPTIONS": "--require /tmp/hook.js",
+        "RANDOM_SECRET_HOLDER": KEY_B,
+    }
+    env = pool.build_env("a", root, base_env)
+
+    assert env["PATH"] == "/usr/bin:/bin"
+    assert env["TERM"] == "xterm-256color"
+    assert env["LC_ALL"] == "C.UTF-8"
+    assert env["OPENCODE_SERVER_PASSWORD"] == "server-pw-dummy-123"
+    assert env["HTTPS_PROXY"] == "http://127.0.0.1:8080"
+    assert env["OPENCODE_CONFIG_DIR"] == str(root / "config" / "opencode")
+    assert env["OPENCODE_DISABLE_PROJECT_CONFIG"] == "1"
+
+    for blocked in (
+        gc.CREDIT_KEY_ENV,
+        "GEMINI_API_KEY",
+        "GOOGLE_API_KEY",
+        "GOOGLE_GENERATIVE_AI_API_KEY",
+        "ANTHROPIC_API_KEY",
+        "OPENAI_API_KEY",
+        "CLAUDE_CODE_OAUTH_TOKEN",
+        "AWS_ACCESS_KEY_ID",
+        "AWS_SECRET_ACCESS_KEY",
+        "GOOGLE_APPLICATION_CREDENTIALS",
+        "GITHUB_TOKEN",
+        "OPENCODE_CONFIG",
+        "OPENCODE_CONFIG_CONTENT",
+        "DYLD_INSERT_LIBRARIES",
+        "LD_PRELOAD",
+        "NODE_OPTIONS",
+        "HTTP_PROXY",
+        "RANDOM_SECRET_HOLDER",
+    ):
+        assert blocked not in env, f"{blocked} leaked into child env"
+
+    serialized = json.dumps(env)
+    assert KEY_A not in serialized and KEY_B not in serialized
+    cfg_text = (root / "config" / "opencode" / "opencode.json").read_text(encoding="utf-8")
+    assert "{file:" + str(pool.key_path("a").resolve()) + "}" in cfg_text
+    assert "{env:" not in cfg_text
+    assert KEY_A not in cfg_text
+
+
+def test_credit_run_fails_closed_when_isolation_cannot_be_guaranteed(temp_home, tmp_path, monkeypatch):
+    sw = _switcher()
+    _enroll(sw, tmp_path, "a", KEY_A)
+    _enroll(sw, tmp_path, "b", KEY_B)
+    pool = sw.credit_keys
+    pool.mark("a", "ok")
+    root = pool.prepare_xdg("a", ["gemini-4-neon"])
+
+    # credit_opencode_config rejects relative or brace-bearing paths.
+    with pytest.raises(GeminiCreditError):
+        credit_opencode_config([], key_file="relative.key")
+    with pytest.raises(GeminiCreditError):
+        credit_opencode_config([], key_file="/tmp/bad}path.key")
+
+    # Allowlisted variable carrying a Google-key-shaped value or enrolled key fails closed.
+    with pytest.raises(GeminiCreditError, match="sensitive key material"):
+        pool.build_env("a", root, {"PATH": "/usr/bin", "OPENCODE_SERVER_PASSWORD": KEY_A})
+    with pytest.raises(GeminiCreditError, match="sensitive key material"):
+        pool.build_env("a", root, {"PATH": "/usr/bin", "OPENCODE_SERVER_PASSWORD": KEY_B})
+    with pytest.raises(GeminiCreditError, match="sensitive key material"):
+        pool.build_env("a", root, {"PATH": "/usr/bin", "TERM": "AIzaSyFAKE-other-google-key-99999999999"})
+
+    # Tampered opencode.json fails closed in build_env and is flagged by doctor.
+    cfg_path = root / "config" / "opencode" / "opencode.json"
+    bad_cfg = {
+        "$schema": "https://opencode.ai/config.json",
+        "model": "gemini-credits/gemini-4-neon",
+        "enabled_providers": ["gemini-credits"],
+        "provider": {
+            "gemini-credits": {
+                "npm": "@ai-sdk/google",
+                "options": {"apiKey": "{env:GEMINI_CREDIT_KEY}"},
+                "models": {"gemini-4-neon": {}},
+            }
+        },
+    }
+    cfg_path.write_text(json.dumps(bad_cfg), encoding="utf-8")
+    cfg_path.chmod(0o600)
+    with pytest.raises(GeminiCreditError, match="environment secrets"):
+        pool.build_env("a", root, {"PATH": "/usr/bin"})
+    doc_report = sw.doctor()
+    chk = {c["name"]: c for c in doc_report["checks"]}["credit-key-custody"]
+    assert not chk["ok"] and "environment secrets" in chk["detail"]
+
+    # Restore valid config, then test key custody mode / hard-link / fingerprint / symlink failures.
+    pool.prepare_xdg("a", ["gemini-4-neon"])
+    kp = pool.key_path("a")
+    launched = []
+    monkeypatch.setattr(gc.subprocess, "Popen", lambda *a, **k: launched.append(a))
+
+    # 1. Loose permissions on custody file fail closed (exit 3 under --fail-closed).
+    kp.chmod(0o644)
+    with pytest.raises(GeminiCreditError, match="0o600"):
+        pool.build_env("a", root, {"PATH": "/usr/bin"})
+    with pytest.raises(SystemExit) as exc:
+        sw._run_on_credit_key("a", sys.executable, [], fail_closed=True, quiet=True)
+    assert exc.value.code == 3
+    assert launched == []
+    kp.chmod(0o600)
+
+    # 2. Hard-linked custody file fails closed and is caught by doctor.
+    hardlink = tmp_path / "hardlink.key"
+    os.link(kp, hardlink)
+    try:
+        with pytest.raises(GeminiCreditError, match="hard-linked"):
+            pool.build_env("a", root, {"PATH": "/usr/bin"})
+        doc_report = sw.doctor()
+        chk = {c["name"]: c for c in doc_report["checks"]}["credit-key-custody"]
+        assert not chk["ok"] and "hard-linked" in chk["detail"]
+    finally:
+        hardlink.unlink(missing_ok=True)
+
+    # 3. Fingerprint mismatch (custody file swapped out of band) fails closed.
+    kp.write_text(KEY_B, encoding="utf-8")
+    kp.chmod(0o600)
+    with pytest.raises(GeminiCreditError, match="does not match registry"):
+        pool.build_env("a", root, {"PATH": "/usr/bin"})
+    kp.write_text(KEY_A, encoding="utf-8")
+    kp.chmod(0o600)
+
+    # 4. Symlinked opencode.json fails closed.
+    outside = tmp_path / "outside.json"
+    outside.write_text(cfg_path.read_text(encoding="utf-8"), encoding="utf-8")
+    outside.chmod(0o600)
+    cfg_path.unlink()
+    cfg_path.symlink_to(outside)
+    with pytest.raises(GeminiCreditError, match="unsafe"):
+        pool.build_env("a", root, {"PATH": "/usr/bin"})
+
+
+def test_read_key_file_rejects_unrelated_and_ambiguous_dotenv_input(temp_home, tmp_path):
+    unrelated_secret = "sk-ant-dummy-unrelated-secret-00000000000"
+    bad_cases = [
+        ("openai-var", f"OPENAI_API_KEY={unrelated_secret}"),
+        ("anthropic-var", f"ANTHROPIC_API_KEY={unrelated_secret}"),
+        ("db-url", "DATABASE_URL=postgres://user:pass@localhost:5432/mydb"),
+        ("generic-var", f"MY_RANDOM_KEY={KEY_A}"),
+        ("export-unrelated", f"export OPENAI_API_KEY={unrelated_secret}"),
+        ("mixed-other-first", f"OTHER_VAR=hello-world-value-12345\nGEMINI_API_KEY={KEY_A}"),
+        ("mixed-other-second", f"GEMINI_API_KEY={KEY_A}\nOTHER_VAR=hello-world-value-12345"),
+        ("two-gemini-vars", f"GEMINI_API_KEY={KEY_A}\nGOOGLE_API_KEY={KEY_B}"),
+        ("dup-gemini-vars", f"GEMINI_API_KEY={KEY_A}\nGEMINI_API_KEY={KEY_B}"),
+        ("two-bare-keys", f"{KEY_A}\n{KEY_B}"),
+        ("bad-lhs", f"gemini-api-key={KEY_A}"),
+        ("mismatched-quotes", f'GEMINI_API_KEY="{KEY_A}\''),
+        ("trailing-comment-quoted", f'GEMINI_API_KEY="{KEY_A}" # inline comment'),
+        ("trailing-comment-unquoted", f"GEMINI_API_KEY={KEY_A} # inline comment"),
+        ("empty-assignment", "GEMINI_API_KEY="),
+        ("bare-quoted", f'"{KEY_A}"'),
+    ]
+    for name, content in bad_cases:
+        src = _key_file(tmp_path, name, content)
+        with pytest.raises(GeminiCreditError) as exc:
+            gc.read_key_file(src)
+        err_text = str(exc.value)
+        assert KEY_A not in err_text
+        assert KEY_B not in err_text
+        assert unrelated_secret not in err_text
+
+    # Valid single-entry key files still parse cleanly.
+    valid_cases = [
+        ("bare", KEY_A),
+        ("with-comments", f"# comment line\n\nGEMINI_API_KEY={KEY_A}\n# trailing comment"),
+        ("double-quoted", f'GOOGLE_API_KEY="{KEY_A}"'),
+        ("export-single-quoted", f"export GEMINI_CREDIT_KEY='{KEY_A}'"),
+        ("gai-var", f"GOOGLE_GENERATIVE_AI_API_KEY={KEY_A}"),
+    ]
+    for name, content in valid_cases:
+        assert gc.read_key_file(_key_file(tmp_path, f"valid-{name}", content)) == KEY_A
+
+
+def test_future_dated_usage_and_status_events_are_rejected(temp_home, tmp_path):
+    sw = _switcher(FakeProber((200, OK_200), (200, OK_200)))
+    pool = sw.credit_keys
+    now = [1_796_930_000.0]
+    pool._clock = lambda: now[0]
+    _enroll(sw, tmp_path, "a", KEY_A)
+    _enroll(sw, tmp_path, "b", KEY_B)
+    pool.probe("a")
+    pool.probe("b")
+
+    future_iso = _iso(now[0] + 60)
+    far_future_iso = "2099-01-01T00:00:00Z"
+    before = list(pool.read_ledger("a")["entries"])
+
+    # 1. record_spend rejects future timestamps and leaves the ledger unchanged.
+    for ts in (future_iso, far_future_iso):
+        with pytest.raises(GeminiCreditError, match="future"):
+            pool.record_spend("a", model="gemini-4-neon", cost_usd=5.0, at=ts)
+    assert pool.read_ledger("a")["entries"] == before
+
+    # 2. add_entries rejects a batch containing any future-dated entry atomically.
+    with pytest.raises(GeminiCreditError, match="future"):
+        pool.add_entries(
+            "a",
+            [
+                {"id": "ok-1", "at": _iso(now[0] - 10), "model": "gemini-4-neon", "costUsd": 1.0},
+                {"id": "bad-future", "at": future_iso, "model": "gemini-4-neon", "costUsd": 50.0},
+            ],
+        )
+    assert pool.read_ledger("a")["entries"] == before
+
+    # 3. mark rejects future timestamps so status evidence cannot be poisoned into the future.
+    with pytest.raises(GeminiCreditError, match="future"):
+        pool.mark("a", "ok", at=now[0] + 60)
+    with pytest.raises(GeminiCreditError, match="future"):
+        pool.mark("a", "depleted", at=now[0] + 3600)
+
+    # 4. CLI record-spend and record-status reject future --at timestamps.
+    with pytest.raises(SystemExit) as exc:
+        cli._opencode_ultra_command(
+            ["keys", "record-spend", "a", "--model", "gemini-4-neon", "--cost", "5", "--at", far_future_iso]
+        )
+    assert exc.value.code != 0
+    with pytest.raises(SystemExit) as exc:
+        cli._opencode_ultra_command(["keys", "record-status", "a", "ok", "--at", far_future_iso])
+    assert exc.value.code != 0
+
+    # 5. Future-dated OpenCode DB history row fails harvest closed and pick skips the key.
+    db = pool.xdg_dir("a") / "data" / "opencode" / "opencode.db"
+    _init_opencode_db(db)
+    future_ms = int((now[0] + 3600) * 1000)
+    _neon_success(db, "future-msg", future_ms)
+    with pytest.raises(GeminiCreditError, match="future-dated"):
+        pool.harvest("a")
+    row_a = pool.key_status("a")
+    assert row_a["status"] == STATUS_SPEND_UNKNOWN
+    assert row_a["usable"] is False
+    assert pool.pick(probe=False)[0] == "b"
+
+    # 6. Tampered state-b.json with future okAt cannot clear a real failure or mark usable.
+    pool.mark("b", "invalid-key", at=now[0])
+    state_b = pool.read_state("b")
+    state_b["okAt"] = far_future_iso
+    pool._write_json(pool.state_path("b"), state_b)
+    assert pool.key_status("b", harvest=False)["status"] == STATUS_INVALID
+
+    # 7. Tampered ledger-b.json with future entry fails closed to spend-unreadable.
+    pool._write_json(
+        pool.ledger_path("b"),
+        {"version": 1, "entries": [{"id": "tampered", "at": far_future_iso, "costUsd": 1.0}]},
+    )
+    row_b = pool.key_status("b", harvest=False)
+    assert row_b["status"] == STATUS_SPEND_UNKNOWN and row_b["usable"] is False
+
+
+def test_watchdog_stops_child_on_future_event_disable_and_unexpected_exception(temp_home, tmp_path, monkeypatch):
+    monkeypatch.setattr(gc, "WATCH_INTERVAL_S", 0.15)
+    monkeypatch.setattr(gc, "WATCH_HEARTBEAT_S", 0.05)
+    monkeypatch.setattr(gc, "WATCH_KILL_GRACE_S", 1.0)
+    sw = _switcher(FakeProber((200, OK_200), (200, OK_200)))
+    _enroll(sw, tmp_path, "a", KEY_A)
+    _enroll(sw, tmp_path, "b", KEY_B)
+    pool = sw.credit_keys
+    pool.probe("a")
+    pool.probe("b")
+
+    # 1. Child writes a future-dated usage row -> watchdog fails closed and stops child.
+    future_writer = tmp_path / "bin" / "future-writer"
+    future_writer.parent.mkdir(parents=True, exist_ok=True)
+    future_writer.write_text(
+        f"#!{sys.executable}\n"
+        + textwrap.dedent(
+            """
+            import json, os, sqlite3, time
+            from pathlib import Path
+            db = Path(os.environ["XDG_DATA_HOME"]) / "opencode" / "opencode.db"
+            db.parent.mkdir(parents=True, exist_ok=True)
+            conn = sqlite3.connect(str(db))
+            conn.execute("CREATE TABLE IF NOT EXISTS session_message (id TEXT PRIMARY KEY, session_id TEXT, seq INTEGER, type TEXT, time_created INTEGER, time_updated INTEGER, data TEXT)")
+            future_ms = int((time.time() + 7200) * 1000)
+            data = {
+                "model": {"providerID": "gemini-credits", "id": "gemini-4-neon"},
+                "finish": "stop",
+                "time": {"completed": future_ms},
+                "tokens": {"input": 1000000, "output": 0},
+            }
+            conn.execute("INSERT INTO session_message VALUES ('mfut', 's1', 1, 'assistant', ?, ?, ?)", (future_ms, future_ms, json.dumps(data)))
+            conn.commit(); conn.close()
+            time.sleep(30)
+            """
+        ),
+        encoding="utf-8",
+    )
+    future_writer.chmod(0o755)
+    assert pool.run("a", str(future_writer), ["serve"], quiet=True) == 3
+    assert pool.key_status("a")["status"] == STATUS_SPEND_UNKNOWN
+
+    # 2. Key disabled mid-session -> watchdog stops child and exits 3.
+    real_status = pool.key_status
+    calls = {"n": 0}
+
+    def disable_on_second_check(key_id, **kw):
+        calls["n"] += 1
+        if calls["n"] >= 2:
+            pool.update_settings(key_id, disabled=True)
+        return real_status(key_id, **kw)
+
+    sleeper = tmp_path / "bin" / "sleeper"
+    sleeper.write_text(f"#!{sys.executable}\nimport time\ntime.sleep(30)\n", encoding="utf-8")
+    sleeper.chmod(0o755)
+    monkeypatch.setattr(pool, "key_status", disable_on_second_check)
+    assert pool.run("b", str(sleeper), ["serve"], quiet=True) == 3
+
+    # 3. Unexpected exception inside _watch_loop still stops the child in finally.
+    monkeypatch.setattr(pool, "_watch_loop", lambda *a, **k: (_ for _ in ()).throw(RuntimeError("boom")))
+    child = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(30)"])
+    try:
+        with pytest.raises(RuntimeError, match="boom"):
+            pool._watch("b", child)
+        assert child.poll() is not None
+    finally:
+        if child.poll() is None:
+            child.kill()
+            child.wait()
+
+
+def _pid_alive(pid: int) -> bool:
+    try:
+        os.kill(pid, 0)
+        return True
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+
+
+def _wait_pids_dead(pids: list[int], timeout_s: float = 10.0) -> bool:
+    deadline = time.monotonic() + timeout_s
+    while time.monotonic() < deadline:
+        if all(not _pid_alive(pid) for pid in pids):
+            return True
+        time.sleep(0.05)
+    return all(not _pid_alive(pid) for pid in pids)
+
+
+@pytest.mark.parametrize("stop_mode", ["sigterm", "sigtstp", "sigkill", "sigstop"])
+def test_stopped_supervisor_cannot_leave_stubborn_billable_jobs_running(temp_home, tmp_path, stop_mode):
+    sw = _switcher(FakeProber((200, OK_200)))
+    _enroll(sw, tmp_path, "a", KEY_A)
+    sw.credit_keys.probe("a")
+
+    pids_file = tmp_path / f"pids-{stop_mode}.json"
+    # Fake billable job that ignores SIGTERM and spawns a grandchild that also ignores SIGTERM.
+    stubborn = tmp_path / "bin" / f"stubborn-{stop_mode}"
+    stubborn.parent.mkdir(parents=True, exist_ok=True)
+    stubborn.write_text(
+        f"#!{sys.executable}\n"
+        + textwrap.dedent(
+            f"""
+            import json, os, signal, subprocess, sys, time
+            from pathlib import Path
+            signal.signal(signal.SIGTERM, signal.SIG_IGN)
+            grandchild = subprocess.Popen(
+                [sys.executable, "-c", "import signal, time; signal.signal(signal.SIGTERM, signal.SIG_IGN); time.sleep(60)"]
+            )
+            Path({str(pids_file)!r}).write_text(json.dumps({{"child": os.getpid(), "grandchild": grandchild.pid}}))
+            time.sleep(60)
+            """
+        ),
+        encoding="utf-8",
+    )
+    stubborn.chmod(0o755)
+
+    # Small supervisor harness with short grace/heartbeat timeouts so the test finishes quickly.
+    runner = tmp_path / f"sup-{stop_mode}.py"
+    runner.write_text(
+        textwrap.dedent(
+            f"""
+            import sys
+            from ccswap import gemini_credits as gc
+            from ccswap.opencode_ultra import OpenCodeUltraAccountSwitcher
+            gc.WATCH_INTERVAL_S = 0.2
+            gc.WATCH_HEARTBEAT_S = 0.08
+            gc.WATCH_HEARTBEAT_TIMEOUT_S = 0.45
+            gc.WATCH_KILL_GRACE_S = 0.4
+            sw = OpenCodeUltraAccountSwitcher()
+            sys.exit(sw.credit_keys.run("a", {str(stubborn)!r}, ["serve"], quiet=True))
+            """
+        ),
+        encoding="utf-8",
+    )
+
+    env = dict(os.environ)
+    env["HOME"] = str(temp_home)
+    env["PYTHONPATH"] = str(Path(__file__).resolve().parents[1] / "src")
+    sup = subprocess.Popen([sys.executable, str(runner)], env=env)
+    recorded_pids: list[int] = []
+    try:
+        deadline = time.monotonic() + 10.0
+        while not pids_file.exists() and time.monotonic() < deadline:
+            assert sup.poll() is None, f"supervisor exited early with {sup.returncode}"
+            time.sleep(0.05)
+        assert pids_file.exists(), "stubborn child did not start in time"
+        info = json.loads(pids_file.read_text(encoding="utf-8"))
+        recorded_pids = [int(info["child"]), int(info["grandchild"])]
+        assert all(_pid_alive(p) for p in recorded_pids)
+
+        if stop_mode == "sigterm":
+            sup.send_signal(signal.SIGTERM)
+            sup.wait(timeout=10)
+        elif stop_mode == "sigtstp":
+            sup.send_signal(signal.SIGTSTP)
+            sup.wait(timeout=10)
+        elif stop_mode == "sigkill":
+            sup.kill()
+            sup.wait(timeout=10)
+        elif stop_mode == "sigstop":
+            sup.send_signal(signal.SIGSTOP)
+
+        assert _wait_pids_dead(recorded_pids, timeout_s=10.0), (
+            f"billable process(es) survived supervisor {stop_mode}: "
+            f"{[p for p in recorded_pids if _pid_alive(p)]}"
+        )
+    finally:
+        if sup.poll() is None:
+            with contextlib.suppress(OSError):
+                sup.kill()
+            with contextlib.suppress(OSError):
+                sup.wait(timeout=5)
+        for p in recorded_pids:
+            with contextlib.suppress(OSError):
+                os.kill(p, signal.SIGKILL)

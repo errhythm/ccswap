@@ -2428,7 +2428,10 @@ class OpenCodeUltraAccountSwitcher:
 
         if fd is None:
             if account is None and credit_fallback:
-                key_id, key_reasons = self.credit_keys.pick(probe=True)
+                try:
+                    key_id, key_reasons = self.credit_keys.pick(probe=True)
+                except ClaudeSwitchError as exc:
+                    key_id, key_reasons = None, [str(exc)]
                 if key_id is not None:
                     self._run_on_credit_key(key_id, opencode_bin, opencode_args, fail_closed=fail_closed, quiet=quiet)
                     return
@@ -2633,20 +2636,31 @@ class OpenCodeUltraAccountSwitcher:
                 credit_issues.append(str(exc))
                 key_ids = []
             for key_id in key_ids:
-                _credit_mode(self.credit_keys.key_path(key_id), 0o600)
+                kp = self.credit_keys.key_path(key_id)
+                _credit_mode(kp, 0o600)
+                if kp.exists() and not kp.is_symlink() and kp.stat().st_nlink != 1:
+                    credit_issues.append(f"{kp} is hard-linked (nlink={kp.stat().st_nlink})")
                 _credit_mode(self.credit_keys.ledger_path(key_id), 0o600)
                 _credit_mode(self.credit_keys.state_path(key_id), 0o600)
                 try:
                     key_values.append(self.credit_keys.key_value(key_id))
                 except ClaudeSwitchError as exc:
                     credit_issues.append(str(exc))
-                cfg = self.credit_keys.xdg_dir(key_id) / "config" / "opencode" / "opencode.json"
-                if cfg.is_file() and not cfg.is_symlink():
+                xdg = self.credit_keys.xdg_dir(key_id)
+                if xdg.is_symlink():
+                    credit_issues.append(f"unexpected symlink: {xdg}")
+                cfg = xdg / "config" / "opencode" / "opencode.json"
+                if cfg.is_symlink():
+                    credit_issues.append(f"unexpected symlink: {cfg}")
+                elif cfg.is_file():
                     _credit_mode(cfg, 0o600)
-                    lowered = cfg.read_text(encoding="utf-8", errors="replace").lower()
+                    raw_cfg = cfg.read_text(encoding="utf-8", errors="replace")
+                    lowered = raw_cfg.lower()
                     for forbidden in _FORBIDDEN_CONFIG_TOKENS:
                         if forbidden in lowered:
                             credit_issues.append(f"credit key {key_id} opencode.json contains forbidden {forbidden!r}")
+                    if "{env:" in raw_cfg:
+                        credit_issues.append(f"credit key {key_id} opencode.json references environment secrets")
             for json_file in sorted(credit_root.glob("*.json")) + sorted(credit_root.glob("xdg/*/config/opencode/*.json")):
                 if json_file.is_symlink() or not json_file.is_file():
                     continue

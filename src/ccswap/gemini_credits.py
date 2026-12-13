@@ -29,6 +29,7 @@ import math
 import os
 import re
 import signal
+import stat
 import subprocess
 import sys
 import time
@@ -73,9 +74,13 @@ PROBE_TIMEOUT_S = 15.0
 # Refuse to start a session on a key with less than this left under its ceiling.
 MIN_HEADROOM_USD = 1.0
 WATCH_INTERVAL_S = 15.0
+WATCH_HEARTBEAT_S = 2.0
+WATCH_HEARTBEAT_TIMEOUT_S = 10.0
 WATCH_KILL_GRACE_S = 10.0
 WATCH_MAX_STATUS_FAILURES = 3
 _LOCK_TIMEOUT_S = 30.0
+_MAX_KEY_FILE_BYTES = 65536
+_TS_EPSILON_S = 1e-6
 # How far before the cycle start a harvest looks for requests that began in the
 # previous cycle and finished in this one. Such a request is charged to the cycle
 # it completed in.
@@ -96,6 +101,167 @@ PROBE_RECOVERABLE_STATUSES = (STATUS_UNKNOWN, STATUS_FREE_TIER, STATUS_DEPLETED,
 
 _KEY_ID_RE = re.compile(r"^[a-z0-9][a-z0-9_]{0,15}$")
 _KEY_VALUE_RE = re.compile(r"^[\x21-\x7e]{20,200}$")
+_ENV_NAME_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
+_EXPORT_PREFIX_RE = re.compile(r"^export\s+(.+)$")
+_LC_ENV_RE = re.compile(r"^LC_[A-Z0-9_]+$")
+_ALLOWED_KEY_ENV_NAMES = frozenset(
+    {"GEMINI_API_KEY", "GOOGLE_API_KEY", "GOOGLE_GENERATIVE_AI_API_KEY", CREDIT_KEY_ENV}
+)
+_PROXY_ENV_NAMES = frozenset(
+    {"HTTP_PROXY", "HTTPS_PROXY", "NO_PROXY", "ALL_PROXY", "http_proxy", "https_proxy", "no_proxy", "all_proxy"}
+)
+# Only non-secret runtime environment variables are forwarded to an isolated
+# credit-key OpenCode child. Any provider API key, token, secret, loader hook,
+# or config override is omitted by default.
+_SAFE_CHILD_ENV_EXACT = frozenset(
+    {
+        "PATH",
+        "HOME",
+        "USER",
+        "LOGNAME",
+        "SHELL",
+        "TERM",
+        "COLORTERM",
+        "NO_COLOR",
+        "FORCE_COLOR",
+        "CLICOLOR",
+        "CLICOLOR_FORCE",
+        "LANG",
+        "LANGUAGE",
+        "TZ",
+        "TMPDIR",
+        "TMP",
+        "TEMP",
+        "PWD",
+        "SHLVL",
+        "EDITOR",
+        "VISUAL",
+        "PAGER",
+        "SSL_CERT_FILE",
+        "SSL_CERT_DIR",
+        "REQUESTS_CA_BUNDLE",
+        "NODE_EXTRA_CA_CERTS",
+        "CURL_CA_BUNDLE",
+        *_PROXY_ENV_NAMES,
+        "OPENCODE_CLIENT",
+        "OPENCODE_SERVER_USERNAME",
+        "OPENCODE_SERVER_PASSWORD",
+    }
+)
+_FORBIDDEN_CHILD_ENV_NAMES = frozenset(
+    {
+        "OPENCODE_CONFIG",
+        "OPENCODE_CONFIG_CONTENT",
+        CREDIT_KEY_ENV,
+        "GEMINI_API_KEY",
+        "GOOGLE_API_KEY",
+        "GOOGLE_GENERATIVE_AI_API_KEY",
+    }
+)
+_CHILD_GUARDIAN_CODE = """
+import contextlib, os, select, signal, subprocess, sys, time
+
+read_fd = int(sys.argv[1])
+hb_timeout = max(0.05, float(sys.argv[2]))
+grace_s = max(0.05, float(sys.argv[3]))
+cmd = sys.argv[4:]
+
+stop_sig = [None]
+
+def _on_sig(signum, _frame):
+    if stop_sig[0] is None:
+        stop_sig[0] = signum
+
+for _s in (
+    signal.SIGTERM,
+    signal.SIGINT,
+    signal.SIGHUP,
+    getattr(signal, "SIGQUIT", None),
+    getattr(signal, "SIGTSTP", None),
+):
+    if _s is not None:
+        with contextlib.suppress(ValueError, OSError):
+            signal.signal(_s, _on_sig)
+
+try:
+    proc = subprocess.Popen(cmd, close_fds=True, process_group=0)
+except OSError as exc:
+    print(f"ccswap opencode-ultra run: cannot start {cmd[0]}: {exc}", file=sys.stderr)
+    sys.exit(127)
+
+pgid = proc.pid
+
+def _kill_group(sig):
+    if pgid > 0 and pgid != os.getpgrp():
+        with contextlib.suppress(ProcessLookupError, PermissionError, OSError):
+            os.killpg(pgid, sig)
+    else:
+        with contextlib.suppress(ProcessLookupError, PermissionError, OSError):
+            proc.send_signal(sig)
+
+def _pgid_alive():
+    if pgid <= 0 or pgid == os.getpgrp():
+        return False
+    try:
+        os.killpg(pgid, 0)
+        return True
+    except ProcessLookupError:
+        return False
+    except OSError:
+        return False
+
+def _terminate_tree(initial_sig):
+    sig = signal.SIGTERM if initial_sig in (None, getattr(signal, "SIGTSTP", None)) else initial_sig
+    _kill_group(sig)
+    deadline = time.monotonic() + grace_s
+    while proc.poll() is None and time.monotonic() < deadline:
+        time.sleep(0.02)
+    if proc.poll() is None:
+        _kill_group(signal.SIGKILL)
+        with contextlib.suppress(OSError):
+            proc.wait()
+    if _pgid_alive():
+        _kill_group(signal.SIGKILL)
+
+last_beat = time.monotonic()
+try:
+    while True:
+        rc = proc.poll()
+        if rc is not None:
+            if _pgid_alive():
+                _kill_group(signal.SIGTERM)
+                deadline = time.monotonic() + min(0.5, grace_s)
+                while _pgid_alive() and time.monotonic() < deadline:
+                    time.sleep(0.02)
+                if _pgid_alive():
+                    _kill_group(signal.SIGKILL)
+            sys.exit(rc if rc >= 0 else 128 + (-rc))
+        if stop_sig[0] is not None:
+            _terminate_tree(stop_sig[0])
+            sys.exit(128 + stop_sig[0])
+        remaining = hb_timeout - (time.monotonic() - last_beat)
+        if remaining <= 0:
+            _terminate_tree(signal.SIGTERM)
+            sys.exit(3)
+        try:
+            ready, _, _ = select.select([read_fd], [], [], min(0.05, remaining))
+        except (InterruptedError, OSError):
+            ready = []
+        if ready:
+            try:
+                chunk = os.read(read_fd, 4096)
+            except OSError:
+                chunk = b""
+            if not chunk:
+                _terminate_tree(signal.SIGTERM)
+                sys.exit(3)
+            last_beat = time.monotonic()
+finally:
+    with contextlib.suppress(OSError):
+        os.close(read_fd)
+    if proc.poll() is None:
+        _terminate_tree(signal.SIGTERM)
+""".strip()
 # Anything shaped like a Google API key, scrubbed from any text we keep.
 _GOOGLE_KEY_SHAPE_RE = re.compile(r"AIza[0-9A-Za-z_\-]{20,}")
 _DEPLETED_RE = re.compile(
@@ -114,6 +280,14 @@ Prober = Callable[[str], tuple[int, str]]
 
 class GeminiCreditError(ClaudeSwitchError):
     """Raised for credit-key custody problems. Never carries a key value."""
+
+
+class _SupervisorStop(BaseException):
+    """Internal control-flow signal raised when the watchdog supervisor is asked to stop."""
+
+    def __init__(self, signum: int) -> None:
+        super().__init__(signum)
+        self.signum = signum
 
 
 # ----------------------------------------------------------------------
@@ -232,26 +406,62 @@ def _entry_progress(entry: Mapping[str, Any]) -> tuple[bool, float, int]:
 
 
 def read_key_file(path: Path) -> str:
-    """Read one key from a key file (first non-comment line; ``NAME=value`` allowed)."""
+    """Read one Gemini API key from a single-entry key file.
+
+    Accepts either a bare key line or one supported Gemini dotenv assignment
+    (``GEMINI_API_KEY``, ``GOOGLE_API_KEY``, ``GOOGLE_GENERATIVE_AI_API_KEY``,
+    or ``GEMINI_CREDIT_KEY``, optionally prefixed with ``export``). Unrelated
+    dotenv variables and multi-entry files are rejected.
+    """
     try:
         if not path.is_file():
             raise GeminiCreditError(f"Key file not found: {path}")
-        raw = path.read_text(encoding="utf-8", errors="replace")
+        st = path.stat()
+        if not stat.S_ISREG(st.st_mode):
+            raise GeminiCreditError(f"Key file is not a regular file: {path}")
+        if st.st_size > _MAX_KEY_FILE_BYTES:
+            raise GeminiCreditError(f"Key file {path} is too large to be a single API key")
+        raw_bytes = path.read_bytes()
     except OSError as exc:
         raise GeminiCreditError(f"Cannot read key file {path}: {exc.strerror or type(exc).__name__}") from None
-    for line in raw.splitlines():
-        val = line.strip()
-        if not val or val.startswith("#"):
-            continue
-        if "=" in val:
-            name, _, rest = val.partition("=")
-            if name.strip().isidentifier():
-                val = rest.strip().strip("\"'")
-        if val:
-            if not _KEY_VALUE_RE.match(val):
-                raise GeminiCreditError(f"Key file {path} does not hold a plausible API key")
-            return val
-    raise GeminiCreditError(f"Key file {path} is empty")
+    if b"\x00" in raw_bytes:
+        raise GeminiCreditError(f"Key file {path} does not hold a plausible API key")
+    raw = raw_bytes.decode("utf-8", errors="replace")
+    entries = [line.strip() for line in raw.splitlines() if line.strip() and not line.strip().startswith("#")]
+    if not entries:
+        raise GeminiCreditError(f"Key file {path} is empty")
+    if len(entries) > 1:
+        raise GeminiCreditError(f"Key file {path} contains multiple entries; expected a single Gemini API key")
+    val = entries[0]
+    if "=" in val:
+        lhs, _, rhs = val.partition("=")
+        lhs_clean = lhs.strip()
+        export_match = _EXPORT_PREFIX_RE.match(lhs_clean)
+        var_name = export_match.group(1).strip() if export_match else lhs_clean
+        if not _ENV_NAME_RE.match(var_name):
+            raise GeminiCreditError(f"Key file {path} contains malformed or ambiguous assignment syntax")
+        if var_name not in _ALLOWED_KEY_ENV_NAMES:
+            raise GeminiCreditError(
+                f"Key file {path} sets unrelated variable {redact(var_name)!r}; "
+                "expected a bare key or a Gemini API key variable"
+            )
+        rhs_clean = rhs.strip()
+        if not rhs_clean:
+            raise GeminiCreditError(f"Key file {path} does not hold a plausible API key")
+        if rhs_clean[0] in ("'", '"') or rhs_clean[-1] in ("'", '"'):
+            if len(rhs_clean) < 2 or rhs_clean[0] != rhs_clean[-1]:
+                raise GeminiCreditError(f"Key file {path} has malformed or ambiguous quoting")
+            quote = rhs_clean[0]
+            val = rhs_clean[1:-1]
+            if quote in val:
+                raise GeminiCreditError(f"Key file {path} has malformed or ambiguous quoting")
+        else:
+            val = rhs_clean
+    elif val[0] in ("'", '"') or val[-1] in ("'", '"'):
+        raise GeminiCreditError(f"Key file {path} has malformed or ambiguous quoting")
+    if not _KEY_VALUE_RE.match(val):
+        raise GeminiCreditError(f"Key file {path} does not hold a plausible API key")
+    return val
 
 
 def key_fingerprint(key: str) -> str:
@@ -298,8 +508,19 @@ def map_model_args(args: list[str], extra_models: set[str] | None = None) -> lis
     return out
 
 
-def credit_opencode_config(models: Iterable[str] = (), *, default_model: str = DEFAULT_CREDIT_MODEL) -> dict[str, Any]:
-    """Isolated OpenCode config for a credit key: one custom provider, key from env only."""
+def credit_opencode_config(
+    models: Iterable[str] = (),
+    *,
+    key_file: Path | str,
+    default_model: str = DEFAULT_CREDIT_MODEL,
+) -> dict[str, Any]:
+    """Isolated OpenCode config for a credit key: one custom provider, key read from a 0600 file."""
+    key_path = Path(key_file) if isinstance(key_file, (Path, str)) else None
+    if key_path is None or not str(key_file).strip() or not key_path.is_absolute():
+        raise GeminiCreditError("Isolated credit config requires an absolute key file path")
+    key_file_str = str(key_path)
+    if any(ch in key_file_str for ch in ("{", "}", "\n", "\r", "\x00")):
+        raise GeminiCreditError("Isolated credit config key file path contains unsafe characters")
     names = list(dict.fromkeys([*CREDIT_MODELS, *models]))
     return {
         "$schema": "https://opencode.ai/config.json",
@@ -309,7 +530,7 @@ def credit_opencode_config(models: Iterable[str] = (), *, default_model: str = D
             CREDIT_PROVIDER_ID: {
                 "npm": "@ai-sdk/google",
                 "name": CREDIT_PROVIDER_NAME,
-                "options": {"apiKey": "{env:" + CREDIT_KEY_ENV + "}"},
+                "options": {"apiKey": "{file:" + key_file_str + "}"},
                 "models": {name: {} for name in names},
             }
         },
@@ -371,6 +592,7 @@ class GeminiCreditKeys:
         self._owner = owner
         self._prober = prober
         self._clock = clock
+        self._heartbeats: dict[int, int] = {}
 
     # -- paths ---------------------------------------------------------
 
@@ -516,7 +738,7 @@ class GeminiCreditKeys:
             if existing is not None and existing.get("fingerprint") != fp and self.is_live_locked(key_id):
                 raise GeminiCreditError(f"Credit key {key_id} has an active live session; stop it before rotating")
             self._owner._ensure_private_dir(self.keys_dir)
-            self._owner._write_text(self.key_path(key_id), value + "\n")
+            self._owner._write_text(self.key_path(key_id), value)
             number = (
                 existing.get("number")
                 if existing
@@ -612,6 +834,7 @@ class GeminiCreditKeys:
         *,
         replace_ids: Iterable[str] = (),
         upsert: bool = False,
+        now: float | None = None,
     ) -> int:
         """Append ledger entries deduplicated by ``id``.
 
@@ -619,8 +842,19 @@ class GeminiCreditKeys:
         entry when the new one is further along, so a message whose token counts
         grow after the first scan is charged at its final cost. A charge never
         moves backward: a scan that read a message before it finished cannot
-        overwrite the final charge another scan already saved.
+        overwrite the final charge another scan already saved. Future-dated
+        entries are rejected atomically before modifying the ledger.
         """
+        limit = self._clock() if now is None else now
+        cleaned: list[dict[str, Any]] = []
+        for raw in entries:
+            if isinstance(raw, Mapping):
+                raw_ts = _parse_iso(raw.get("at"))
+                if raw_ts is not None and raw_ts > limit + _TS_EPSILON_S:
+                    raise GeminiCreditError("Usage event timestamp cannot be in the future")
+            entry = self._clean_entry(raw)
+            if entry is not None:
+                cleaned.append(entry)
         replace = set(replace_ids)
         changed = False
         with self._key_lock(key_id):
@@ -630,10 +864,7 @@ class GeminiCreditKeys:
                 if isinstance(e, dict) and isinstance(e.get("id"), str):
                     by_id[e["id"]] = idx
             added = 0
-            for raw in entries:
-                entry = self._clean_entry(raw)
-                if entry is None:
-                    continue
+            for entry in cleaned:
                 if entry["id"] in by_id:
                     idx = by_id[entry["id"]]
                     old = doc["entries"][idx]
@@ -644,7 +875,7 @@ class GeminiCreditKeys:
                 by_id[entry["id"]] = len(doc["entries"])
                 doc["entries"].append(entry)
                 added += 1
-            cutoff = self._clock() - _LEDGER_KEEP_DAYS * 86400
+            cutoff = limit - _LEDGER_KEEP_DAYS * 86400
             doc["entries"] = [
                 e for e in doc["entries"] if isinstance(e, dict) and (_parse_iso(e.get("at")) or 0) >= cutoff
             ]
@@ -713,9 +944,12 @@ class GeminiCreditKeys:
         from ccswap.opencode_ultra import _price_tokens
 
         key_id = self.resolve(key_id)
-        at_ts = _parse_iso(at) if at else self._clock()
+        now = self._clock()
+        at_ts = _parse_iso(at) if at else now
         if at_ts is None:
             raise GeminiCreditError(f"Invalid --at timestamp: {at!r}")
+        if at_ts > now + _TS_EPSILON_S:
+            raise GeminiCreditError(f"Usage event timestamp cannot be in the future: {at!r}")
         if cost_usd is not None:
             try:
                 cost_usd = float(cost_usd)
@@ -748,6 +982,7 @@ class GeminiCreditKeys:
                     "source": source,
                 }
             ],
+            now=now,
         )
         return {"id": key_id, "entryId": eid, "added": added, "costUsd": round(float(cost_usd), 6)}
 
@@ -784,12 +1019,25 @@ class GeminiCreditKeys:
             self._write_json(self.state_path(key_id), state)
             return state
 
-    def mark(self, key_id: str, kind: str, *, at: float | None = None, message: str | None = None) -> dict[str, Any]:
+    def mark(
+        self,
+        key_id: str,
+        kind: str,
+        *,
+        at: float | None = None,
+        message: str | None = None,
+        now: float | None = None,
+    ) -> dict[str, Any]:
         """Apply evidence: ``ok``, ``depleted``, ``free-tier`` or ``invalid-key``."""
         reg = self.registry()
         key_id = self.resolve(key_id, reg)
         row = reg["keys"][key_id]
-        when = self._clock() if at is None else at
+        limit = self._clock() if now is None else now
+        when = limit if at is None else float(at)
+        if not math.isfinite(when):
+            raise GeminiCreditError("Invalid evidence timestamp")
+        if when > limit + _TS_EPSILON_S:
+            raise GeminiCreditError("Status evidence timestamp cannot be in the future")
         msg = redact(message or "")[:300] or None
         if kind == "ok":
             stamp, updates = "okAt", {"okAt": _iso(when)}
@@ -819,6 +1067,9 @@ class GeminiCreditKeys:
     @staticmethod
     def _status_from(state: Mapping[str, Any], spent: float, ceiling: float, now: float) -> tuple[str, str | None]:
         ok_at = _parse_iso(state.get("okAt"))
+        if ok_at is not None and ok_at > now + _TS_EPSILON_S:
+            # Never let a tampered future-dated okAt mark a key usable or hide failures.
+            ok_at = None
         depleted_at = _parse_iso(state.get("depletedAt"))
         depleted_until = _parse_iso(state.get("depletedUntil"))
         free_at = _parse_iso(state.get("freeTierAt"))
@@ -859,6 +1110,10 @@ class GeminiCreditKeys:
         if last is not None and now - last < PROBE_INTERVAL_S:
             return False
         try:
+            for e in self.read_ledger(key_id)["entries"]:
+                ts = _parse_iso(e.get("at")) if isinstance(e, dict) else None
+                if ts is not None and ts > now + _TS_EPSILON_S:
+                    return False
             spent = self.cycle_spend(key_id, row, now)["spentUsd"]
         except Exception:  # noqa: BLE001 - an unreadable ledger is not something a probe fixes
             return False
@@ -885,7 +1140,7 @@ class GeminiCreditKeys:
                 }
             state["lastProbeAt"] = _iso(now)
             self._write_json(self.state_path(key_id), state)
-        key = self.key_value(key_id)
+        _, key = self._verified_key_file(key_id, expected_fingerprint=reg["keys"][key_id].get("fingerprint"))
         prober = self._prober or default_prober
         try:
             code, text = prober(key)
@@ -899,6 +1154,8 @@ class GeminiCreditKeys:
                 state = self.read_state(key_id)
                 state.update(updates)
                 prior_ok = _parse_iso(state.get("okAt")) or 0.0
+                if prior_ok > now:
+                    prior_ok = 0.0
                 state["okAt"] = _iso(max(prior_ok, now))
                 # Only clear failures recorded before this probe started; a failure a live
                 # session recorded while the probe was in flight is newer evidence and stays.
@@ -912,7 +1169,7 @@ class GeminiCreditKeys:
         else:
             self._update_state(key_id, updates)
             if kind in ("depleted", "free-tier", "invalid-key"):
-                self.mark(key_id, kind, at=now, message=_error_message(text))
+                self.mark(key_id, kind, at=now, message=_error_message(text), now=now)
         return {"id": key_id, "probed": True, "httpStatus": int(code), "result": kind or "error"}
 
     def _record_probe_usage(self, key_id: str, text: str, now: float) -> None:
@@ -939,6 +1196,7 @@ class GeminiCreditKeys:
                         "source": "probe",
                     }
                 ],
+                now=now,
             )
 
     # -- harvest (shares the Ultra scanner) -----------------------------
@@ -947,6 +1205,7 @@ class GeminiCreditKeys:
         """Fold the key's isolated OpenCode history into its ledger and status evidence."""
         from ccswap.opencode_ultra import _price_tokens
 
+        explicit_now = now is not None
         now = self._clock() if now is None else now
         reg = self.registry()
         row = reg["keys"][key_id]
@@ -967,8 +1226,13 @@ class GeminiCreditKeys:
             # history has gone missing, and spend made since then cannot be counted.
             if db_path.is_symlink() or self._has_recent_opencode_usage(key_id, start):
                 raise GeminiCreditError(f"OpenCode history for credit key {key_id} is missing or unsafe")
+        # Messages written by a live child while scanning can land up to scan completion time;
+        # anything beyond that is future-dated and fails closed so spend cannot escape the cycle.
+        event_ceiling = now if explicit_now else max(now, self._clock())
         entries = []
         for mid, msg in scan["messages"].items():
+            if msg["ts_s"] > event_ceiling + _TS_EPSILON_S:
+                raise GeminiCreditError(f"OpenCode history for credit key {key_id} contains a future-dated usage event")
             if msg["ts_s"] < start and msg.get("final"):
                 # Finished in an earlier cycle; earlier harvests already charged it.
                 continue
@@ -990,23 +1254,29 @@ class GeminiCreditKeys:
                     "final": bool(msg.get("final")),
                 }
             )
+        success_ts = scan.get("latest_success_ts")
+        if success_ts is not None and success_ts > event_ceiling + _TS_EPSILON_S:
+            raise GeminiCreditError(f"OpenCode history for credit key {key_id} contains a future-dated usage event")
+        scan_errors = sorted(scan.get("errors") or (), reverse=True)
+        for err_ts, _err_msg in scan_errors:
+            if err_ts > event_ceiling + _TS_EPSILON_S:
+                raise GeminiCreditError(f"OpenCode history for credit key {key_id} contains a future-dated usage event")
         # Upsert: a message scanned mid-stream is charged again once its final counts land.
-        added = self.add_entries(key_id, entries, upsert=True) if entries else 0
+        added = self.add_entries(key_id, entries, upsert=True, now=event_ceiling) if entries else 0
         # Spend from every message counts, but only this enrollment's turns say anything
         # about whether the current credential works.
         epoch = _parse_iso(row.get("enrolledAt"))
-        success_ts = scan.get("latest_success_ts")
         if success_ts is not None and (success_ts < start or (epoch is not None and success_ts < epoch)):
             success_ts = None
         if success_ts is not None:
             # mark compares with the saved okAt under the key lock, so an older scan cannot
             # move okAt backward past a newer success and revive a cleared failure.
-            self.mark(key_id, "ok", at=success_ts)
+            self.mark(key_id, "ok", at=success_ts, now=event_ceiling)
         # Look at every error after the last success, newest first, and act on the
         # newest one that says something about the key. A timeout after a 402
         # must not hide the 402.
         markers = {"depleted": "depletedAt", "free-tier": "freeTierAt", "invalid-key": "invalidKeyAt"}
-        for err_ts, err_msg in sorted(scan.get("errors") or (), reverse=True):
+        for err_ts, err_msg in scan_errors:
             if success_ts is not None and err_ts <= success_ts:
                 break
             if err_ts < start or (epoch is not None and err_ts < epoch):
@@ -1017,7 +1287,7 @@ class GeminiCreditKeys:
             state = self.read_state(key_id)
             newest_known = max(_parse_iso(state.get(markers[kind])) or 0.0, _parse_iso(state.get("okAt")) or 0.0)
             if newest_known < err_ts:
-                self.mark(key_id, kind, at=err_ts, message=err_msg)
+                self.mark(key_id, kind, at=err_ts, message=err_msg, now=event_ceiling)
             break
         return {"id": key_id, "added": added}
 
@@ -1051,6 +1321,7 @@ class GeminiCreditKeys:
             os.close(fd)
 
     def key_status(self, key_id: str, *, now: float | None = None, harvest: bool = True) -> dict[str, Any]:
+        explicit_now = now is not None
         now = self._clock() if now is None else now
         reg = self.registry()
         row = reg["keys"][key_id]
@@ -1058,27 +1329,33 @@ class GeminiCreditKeys:
         harvest_error = None
         if harvest:
             try:
-                self.harvest(key_id, now=now)
+                self.harvest(key_id, now=now if explicit_now else None)
             except Exception as exc:  # noqa: BLE001 - uncounted spend fails closed below
                 harvest_error = redact(str(exc))[:300] or type(exc).__name__
+        check_now = now if explicit_now else max(now, self._clock())
         try:
-            spend = self.cycle_spend(key_id, row, now)
+            ledger_doc = self.read_ledger(key_id)
+            for e in ledger_doc["entries"]:
+                ts = _parse_iso(e.get("at")) if isinstance(e, dict) else None
+                if ts is not None and ts > check_now + _TS_EPSILON_S:
+                    raise GeminiCreditError(f"Spend ledger for credit key {key_id} contains a future-dated usage event")
+            spend = self.cycle_spend(key_id, row, check_now)
         except Exception as exc:  # noqa: BLE001 - a broken ledger fails closed
             ledger_error = str(exc)
-            start, nxt = billing_cycle(now, int(row.get("resetDay") or DEFAULT_RESET_DAY))
+            start, nxt = billing_cycle(check_now, int(row.get("resetDay") or DEFAULT_RESET_DAY))
             spend = {"cycleStart": _iso(start), "resetsAt": _iso(nxt), "spentUsd": None, "entries": 0}
         ceiling = _row_usd(row, "ceilingUsd", DEFAULT_CEILING_USD)
         state = self.read_state(key_id)
         spent = spend["spentUsd"]
         if spent is None:
-            status, detail = STATUS_SPEND_UNKNOWN, "ledger unreadable"
+            status, detail = STATUS_SPEND_UNKNOWN, ledger_error or "ledger unreadable"
             spent_val = ceiling
         elif harvest_error is not None:
             # New spend could not be counted, so the ledger total cannot be trusted.
             status, detail = STATUS_SPEND_UNKNOWN, f"spend could not be harvested: {harvest_error}"
             spent_val = spent
         else:
-            status, detail = self._status_from(state, spent, ceiling, now)
+            status, detail = self._status_from(state, spent, ceiling, check_now)
             spent_val = spent
         last_probe = _parse_iso(state.get("lastProbeAt"))
         out = {
@@ -1147,22 +1424,164 @@ class GeminiCreditKeys:
 
     # -- runner --------------------------------------------------------
 
+    @staticmethod
+    def _assert_private_dir(path: Path, label: str) -> None:
+        try:
+            st = os.lstat(path)
+        except OSError:
+            raise GeminiCreditError(f"{label} is missing or unreadable") from None
+        if stat.S_ISLNK(st.st_mode) or not stat.S_ISDIR(st.st_mode):
+            raise GeminiCreditError(f"{label} is unsafe")
+        if stat.S_IMODE(st.st_mode) != 0o700:
+            raise GeminiCreditError(f"{label} must have mode 0o700")
+        if hasattr(os, "getuid") and st.st_uid != os.getuid():
+            raise GeminiCreditError(f"{label} has unexpected owner")
+
+    @staticmethod
+    def _assert_private_file(path: Path, label: str) -> None:
+        try:
+            st = os.lstat(path)
+        except OSError:
+            raise GeminiCreditError(f"{label} is missing or unreadable") from None
+        if stat.S_ISLNK(st.st_mode) or not stat.S_ISREG(st.st_mode):
+            raise GeminiCreditError(f"{label} is unsafe")
+        if stat.S_IMODE(st.st_mode) != 0o600:
+            raise GeminiCreditError(f"{label} must have mode 0o600")
+        if st.st_nlink != 1:
+            raise GeminiCreditError(f"{label} must not be hard-linked")
+        if hasattr(os, "getuid") and st.st_uid != os.getuid():
+            raise GeminiCreditError(f"{label} has unexpected owner")
+
+    def _verified_key_file(self, key_id: str, *, expected_fingerprint: str | None = None) -> tuple[Path, str]:
+        self._assert_private_dir(self.root, f"Credit key {key_id} storage directory")
+        self._assert_private_dir(self.keys_dir, f"Credit key {key_id} custody directory")
+        path = self.key_path(key_id)
+        self._assert_private_file(path, f"Credit key {key_id} custody file")
+        resolved = path.resolve()
+        if resolved.parent != self.keys_dir.resolve():
+            raise GeminiCreditError(f"Credit key {key_id} custody file resolves outside custody")
+        if any(ch in str(resolved) for ch in ("{", "}", "\n", "\r", "\x00")):
+            raise GeminiCreditError(f"Credit key {key_id} custody file path contains unsafe characters")
+        secret = read_key_file(resolved)
+        if expected_fingerprint is not None and key_fingerprint(secret) != expected_fingerprint:
+            raise GeminiCreditError(f"Credit key {key_id} custody file does not match registry")
+        return resolved, secret
+
+    def _verify_xdg_tree(self, key_id: str, xdg_root: Path) -> None:
+        self._assert_private_dir(self.root, f"Credit key {key_id} storage directory")
+        self._assert_private_dir(self.root / "xdg", f"Credit key {key_id} XDG root")
+        self._assert_private_dir(xdg_root, f"Credit key {key_id} isolated XDG directory")
+        if xdg_root.resolve() != self.xdg_dir(key_id).resolve():
+            raise GeminiCreditError(f"Credit key {key_id} XDG directory does not match isolated custody path")
+        for rel in ("data", "data/opencode", "config", "config/opencode", "cache", "state"):
+            self._assert_private_dir(xdg_root / rel, f"Credit key {key_id} XDG subdirectory")
+
+    def _verify_credit_config(self, key_id: str, cfg_path: Path, key_file: Path, secret: str) -> None:
+        from ccswap.opencode_ultra import _FORBIDDEN_CONFIG_TOKENS
+
+        self._assert_private_file(cfg_path, f"Credit key {key_id} opencode.json")
+        try:
+            body = cfg_path.read_text(encoding="utf-8")
+            doc = json.loads(body)
+        except (OSError, ValueError, UnicodeError):
+            raise GeminiCreditError(f"Credit key {key_id} opencode.json is unreadable or invalid") from None
+        if not isinstance(doc, dict):
+            raise GeminiCreditError(f"Credit key {key_id} opencode.json is invalid")
+        if secret in body or _GOOGLE_KEY_SHAPE_RE.search(body):
+            raise GeminiCreditError(f"Credit key {key_id} opencode.json must not contain raw key material")
+        lowered = body.lower()
+        for forbidden in _FORBIDDEN_CONFIG_TOKENS:
+            if forbidden in lowered:
+                raise GeminiCreditError(f"Credit key {key_id} opencode.json contains forbidden configuration")
+        if "{env:" in body:
+            raise GeminiCreditError(f"Credit key {key_id} opencode.json must not reference environment secrets")
+        if doc.get("enabled_providers") != [CREDIT_PROVIDER_ID]:
+            raise GeminiCreditError(f"Credit key {key_id} opencode.json enables unexpected providers")
+        providers = doc.get("provider")
+        if not isinstance(providers, dict) or set(providers) != {CREDIT_PROVIDER_ID}:
+            raise GeminiCreditError(f"Credit key {key_id} opencode.json defines unexpected providers")
+        provider = providers.get(CREDIT_PROVIDER_ID)
+        options = provider.get("options") if isinstance(provider, dict) else None
+        expected_ref = "{file:" + str(key_file) + "}"
+        if not isinstance(options, dict) or options.get("apiKey") != expected_ref:
+            raise GeminiCreditError(f"Credit key {key_id} opencode.json apiKey isolation check failed")
+
     def prepare_xdg(self, key_id: str, models: Iterable[str]) -> Path:
+        reg = self.registry()
+        row = reg["keys"].get(key_id)
+        if row is None:
+            raise GeminiCreditError(f"Credit key {key_id} is not enrolled")
+        key_file, secret = self._verified_key_file(key_id, expected_fingerprint=row.get("fingerprint"))
         root = self.xdg_dir(key_id)
-        for rel in ("data/opencode", "config/opencode", "cache", "state"):
-            self._owner._ensure_private_dir(root / rel)
-        self._write_json(root / "config" / "opencode" / "opencode.json", credit_opencode_config(models))
+        for d in (
+            self.root,
+            self.root / "xdg",
+            root,
+            root / "data",
+            root / "data" / "opencode",
+            root / "config",
+            root / "config" / "opencode",
+            root / "cache",
+            root / "state",
+        ):
+            self._owner._ensure_private_dir(d)
+        self._verify_xdg_tree(key_id, root)
+        cfg_path = root / "config" / "opencode" / "opencode.json"
+        self._write_json(cfg_path, credit_opencode_config(models, key_file=key_file))
+        self._verify_credit_config(key_id, cfg_path, key_file, secret)
         return root
 
     def build_env(self, key_id: str, xdg_root: Path, base_env: Mapping[str, str] | None = None) -> dict[str, str]:
-        from ccswap.opencode_ultra import build_isolated_env
+        from ccswap.opencode_ultra import ISOLATED_OPENCODE_FLAGS, build_isolated_env
+
+        reg = self.registry()
+        row = reg["keys"].get(key_id)
+        if row is None:
+            raise GeminiCreditError(f"Credit key {key_id} is not enrolled")
+        key_file, secret = self._verified_key_file(key_id, expected_fingerprint=row.get("fingerprint"))
+        self._verify_xdg_tree(key_id, xdg_root)
+        self._verify_credit_config(key_id, xdg_root / "config" / "opencode" / "opencode.json", key_file, secret)
+
+        # Strict allowlist: never forward unrelated API keys, tokens, secrets,
+        # dynamic loader hooks, or config overrides into the child process.
+        source_env = os.environ if base_env is None else base_env
+        filtered_base: dict[str, str] = {}
+        for name, val in source_env.items():
+            if not isinstance(name, str) or not isinstance(val, str):
+                continue
+            if name not in _SAFE_CHILD_ENV_EXACT and not _LC_ENV_RE.match(name):
+                continue
+            if name in _PROXY_ENV_NAMES and "@" in val:
+                continue
+            filtered_base[name] = val
 
         # Inherited inline config could add providers or override the credit-only config.
-        env = build_isolated_env(xdg_root, base_env, strip_all_config_content=True)
-        # Only the isolated provider may see a key, and only this one.
-        for name in ("GEMINI_API_KEY", "GOOGLE_API_KEY", "GOOGLE_GENERATIVE_AI_API_KEY"):
-            env.pop(name, None)
-        env[CREDIT_KEY_ENV] = self.key_value(key_id)
+        env = build_isolated_env(xdg_root, filtered_base, strip_all_config_content=True)
+
+        # Fail closed if any isolation invariant does not hold.
+        for forbidden in _FORBIDDEN_CHILD_ENV_NAMES:
+            if forbidden in env:
+                raise GeminiCreditError(f"Refusing to launch: forbidden env var {forbidden} present in child env")
+        expected_isolation = {
+            "XDG_DATA_HOME": str(xdg_root / "data"),
+            "XDG_CONFIG_HOME": str(xdg_root / "config"),
+            "XDG_CACHE_HOME": str(xdg_root / "cache"),
+            "XDG_STATE_HOME": str(xdg_root / "state"),
+            "OPENCODE_CONFIG_DIR": str(xdg_root / "config" / "opencode"),
+            **ISOLATED_OPENCODE_FLAGS,
+        }
+        for name, expected in expected_isolation.items():
+            if env.get(name) != expected:
+                raise GeminiCreditError(f"Refusing to launch: child env isolation variable {name} is not set")
+
+        known_secrets = {secret}
+        for other_id in reg["keys"]:
+            if other_id != key_id:
+                with contextlib.suppress(ClaudeSwitchError, OSError):
+                    known_secrets.add(self.key_value(other_id))
+        for val in env.values():
+            if any(s and s in val for s in known_secrets) or _GOOGLE_KEY_SHAPE_RE.search(val):
+                raise GeminiCreditError("Refusing to launch: sensitive key material detected in child environment")
         return env
 
     def run(self, key_id: str, opencode_bin: str, opencode_args: list[str], *, quiet: bool = False) -> int:
@@ -1170,7 +1589,9 @@ class GeminiCreditKeys:
 
         Unlike the Ultra path this does not ``exec``: ccswap stays as the parent
         so it can stop the session when the key reaches its ceiling or Google
-        answers 402. Signals are forwarded to the child.
+        answers 402. The child runs inside a dedicated process group behind a
+        heartbeat-monitored guardian so stopping, suspending, or killing the
+        supervisor cannot leave billable jobs running.
         """
         from ccswap.opencode_ultra import _refuse_real_home_write
 
@@ -1185,9 +1606,9 @@ class GeminiCreditKeys:
         fd = os.open(lock_path, os.O_CREAT | os.O_RDWR, 0o600)
         try:
             os.fchmod(fd, 0o600)
-            # Take the live lock and recheck the key under the registry lock before reading the
-            # secret, so a concurrent `keys remove` either finishes first (and we refuse) or sees
-            # the live session and refuses itself.
+            # Take the live lock and recheck the key under the registry lock before preparing the
+            # isolated config/env, so a concurrent `keys remove` either finishes first (and we
+            # refuse) or sees the live session and refuses itself.
             with self._lock():
                 fcntl.flock(fd, fcntl.LOCK_SH)
                 row = self.registry()["keys"].get(key_id)
@@ -1197,7 +1618,7 @@ class GeminiCreditKeys:
                     raise GeminiCreditError(f"Credit key {key_id} is disabled")
                 # Recheck usability here: the caller's check ran before this lock, so the key
                 # may have been rotated (a replacement starts as unknown) or used up since.
-                # Under the registry lock the status, the custody file and the secret read
+                # Under the registry lock the status, the custody file and the isolated config
                 # below all belong to the same key.
                 current = self.key_status(key_id)
                 if not current["usable"]:
@@ -1210,46 +1631,152 @@ class GeminiCreditKeys:
                 env = self.build_env(key_id, xdg_root)
             if not quiet and sys.stderr.isatty():
                 print(f"ccswap opencode-ultra run: Gemini API credit key {key_id}", file=sys.stderr)
-            child = subprocess.Popen([opencode_bin, *args], env=env, close_fds=True)
-            del env
-            return self._watch(key_id, child)
+            try:
+                read_fd, write_fd = os.pipe()
+            except OSError as exc:
+                raise GeminiCreditError(f"Cannot establish supervisor channel: {exc.strerror or type(exc).__name__}") from None
+            child = None
+            try:
+                os.set_inheritable(write_fd, False)
+                os.set_blocking(write_fd, False)
+                heartbeat_interval = max(0.02, min(float(WATCH_INTERVAL_S), float(WATCH_HEARTBEAT_S)))
+                heartbeat_timeout = max(float(WATCH_HEARTBEAT_TIMEOUT_S), heartbeat_interval * 3.0)
+                guardian_grace = max(0.05, min(float(WATCH_KILL_GRACE_S), float(WATCH_KILL_GRACE_S) * 0.7))
+                guardian_cmd = [
+                    sys.executable,
+                    "-I",
+                    "-c",
+                    _CHILD_GUARDIAN_CODE,
+                    str(read_fd),
+                    f"{heartbeat_timeout:.3f}",
+                    f"{guardian_grace:.3f}",
+                    opencode_bin,
+                    *args,
+                ]
+                try:
+                    child = subprocess.Popen(
+                        guardian_cmd,
+                        env=env,
+                        close_fds=True,
+                        pass_fds=(read_fd,),
+                        process_group=0,
+                    )
+                finally:
+                    with contextlib.suppress(OSError):
+                        os.close(read_fd)
+                del env
+                self._heartbeats[id(child)] = write_fd
+                return self._watch(key_id, child)
+            finally:
+                hb_fd = self._heartbeats.pop(id(child), None) if child is not None else write_fd
+                if hb_fd is not None:
+                    with contextlib.suppress(OSError):
+                        os.close(hb_fd)
+                if child is not None and hasattr(child, "poll") and child.poll() is None:
+                    self._stop(child, pgid=self._isolated_pgid(child))
         finally:
             with contextlib.suppress(OSError):
                 fcntl.flock(fd, fcntl.LOCK_UN)
             with contextlib.suppress(OSError):
                 os.close(fd)
 
+    @staticmethod
+    def _isolated_pgid(child: subprocess.Popen) -> int | None:
+        pid = getattr(child, "pid", None)
+        if not isinstance(pid, int) or pid <= 0:
+            return None
+        try:
+            pgid = os.getpgid(pid)
+        except OSError:
+            return None
+        if pgid == pid and pgid != os.getpgrp():
+            return pgid
+        return None
+
+    @staticmethod
+    def _signal_target(child: subprocess.Popen, sig: int, *, pgid: int | None = None) -> None:
+        if pgid is not None and pgid > 0 and pgid != os.getpgrp():
+            with contextlib.suppress(ProcessLookupError, PermissionError, OSError):
+                os.killpg(pgid, sig)
+            return
+        with contextlib.suppress(ProcessLookupError, PermissionError, OSError):
+            child.send_signal(sig)
+
+    def _close_heartbeat(self, child: subprocess.Popen) -> None:
+        hb_fd = self._heartbeats.pop(id(child), None)
+        if hb_fd is not None:
+            with contextlib.suppress(OSError):
+                os.close(hb_fd)
+
+    def _pulse_heartbeat(self, child: subprocess.Popen) -> None:
+        hb_fd = self._heartbeats.get(id(child))
+        if hb_fd is not None:
+            with contextlib.suppress(BlockingIOError, BrokenPipeError, OSError):
+                os.write(hb_fd, b".")
+
     def _watch(self, key_id: str, child: subprocess.Popen) -> int:
-        forwarded = {"sig": None}
+        pgid = self._isolated_pgid(child)
+        stopping = {"active": False}
 
         def _forward(signum, _frame):
-            forwarded["sig"] = signum
-            with contextlib.suppress(ProcessLookupError, OSError):
-                child.send_signal(signum)
+            if stopping["active"]:
+                self._signal_target(child, signal.SIGKILL, pgid=pgid)
+                return
+            stopping["active"] = True
+            self._close_heartbeat(child)
+            target_sig = signal.SIGTERM if signum == getattr(signal, "SIGTSTP", None) else signum
+            self._signal_target(child, target_sig, pgid=pgid)
+            raise _SupervisorStop(signum)
 
         previous = {}
-        for sig in (signal.SIGTERM, signal.SIGINT, signal.SIGHUP):
+        handled_signals = [
+            s
+            for s in (
+                signal.SIGTERM,
+                signal.SIGINT,
+                signal.SIGHUP,
+                getattr(signal, "SIGQUIT", None),
+                getattr(signal, "SIGTSTP", None),
+            )
+            if s is not None
+        ]
+        for sig in handled_signals:
             with contextlib.suppress(ValueError, OSError):
                 previous[sig] = signal.signal(sig, _forward)
         try:
-            return self._watch_loop(key_id, child)
+            return self._watch_loop(key_id, child, pgid=pgid)
+        except _SupervisorStop as stop:
+            stopping["active"] = True
+            self._close_heartbeat(child)
+            self._stop(child, pgid=pgid, sig=stop.signum)
+            return 128 + stop.signum
         finally:
+            stopping["active"] = True
+            self._close_heartbeat(child)
+            if hasattr(child, "poll") and child.poll() is None:
+                self._stop(child, pgid=pgid)
             for sig, handler in previous.items():
                 with contextlib.suppress(ValueError, OSError, TypeError):
                     signal.signal(sig, handler)
-            if child.poll() is not None:
+            if hasattr(child, "poll") and child.poll() is not None:
                 # Fold in what the session spent since the last check (or all of it, for a
                 # run shorter than one interval) while the live lock is still held.
                 with contextlib.suppress(Exception):
                     self.harvest(key_id)
 
-    def _watch_loop(self, key_id: str, child: subprocess.Popen) -> int:
+    def _watch_loop(self, key_id: str, child: subprocess.Popen, *, pgid: int | None = None) -> int:
         status_failures = 0
         while True:
-            try:
-                return child.wait(timeout=WATCH_INTERVAL_S)
-            except subprocess.TimeoutExpired:
-                pass
+            check_at = time.monotonic() + float(WATCH_INTERVAL_S)
+            while True:
+                remaining = check_at - time.monotonic()
+                if remaining <= 0:
+                    break
+                step = min(remaining, max(0.02, float(WATCH_HEARTBEAT_S)))
+                try:
+                    return child.wait(timeout=step)
+                except subprocess.TimeoutExpired:
+                    self._pulse_heartbeat(child)
             try:
                 row = self.key_status(key_id)
             except Exception:  # noqa: BLE001 - counted below; the ceiling cannot be enforced blind
@@ -1259,29 +1786,37 @@ class GeminiCreditKeys:
                         f"ccswap opencode-ultra run: stopping, cannot read the status of credit key {key_id}",
                         file=sys.stderr,
                     )
-                    self._stop(child)
+                    self._close_heartbeat(child)
+                    self._stop(child, pgid=pgid)
                     return 3
                 continue
             status_failures = 0
-            if row["status"] in UNAVAILABLE_STATUSES:
+            if row["disabled"] or row["status"] != STATUS_OK:
+                reason = "disabled" if row["disabled"] else row["status"]
                 print(
-                    f"ccswap opencode-ultra run: stopping, credit key {key_id} is {row['status']}"
+                    f"ccswap opencode-ultra run: stopping, credit key {key_id} is {reason}"
                     f" (spent ${row['spentUsd'] or 0:.2f} of ${row['ceilingUsd']:.2f} ceiling)",
                     file=sys.stderr,
                 )
-                self._stop(child)
+                self._close_heartbeat(child)
+                self._stop(child, pgid=pgid)
                 return 3
 
-    @staticmethod
-    def _stop(child: subprocess.Popen) -> None:
-        with contextlib.suppress(ProcessLookupError, OSError):
-            child.terminate()
+    @classmethod
+    def _stop(cls, child: subprocess.Popen, *, pgid: int | None = None, sig: int = signal.SIGTERM) -> None:
+        if pgid is None:
+            pgid = cls._isolated_pgid(child)
+        target_sig = signal.SIGTERM if sig == getattr(signal, "SIGTSTP", None) else sig
+        cls._signal_target(child, target_sig, pgid=pgid)
         try:
             child.wait(timeout=WATCH_KILL_GRACE_S)
         except subprocess.TimeoutExpired:
-            with contextlib.suppress(ProcessLookupError, OSError):
-                child.kill()
-            child.wait()
+            cls._signal_target(child, signal.SIGKILL, pgid=pgid)
+            with contextlib.suppress(OSError):
+                child.wait()
+        if pgid is not None and pgid > 0 and pgid != os.getpgrp():
+            with contextlib.suppress(ProcessLookupError, PermissionError, OSError):
+                os.killpg(pgid, signal.SIGKILL)
 
 
 def _error_message(text: str) -> str:

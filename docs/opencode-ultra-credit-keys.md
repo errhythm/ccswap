@@ -18,10 +18,13 @@ capacity under the `opencode-ultra` provider:
 
 ## Enroll
 
-Keys are enrolled from a key file, never from a pasted value. The key is
-copied into `~/.claude-swap-backup/opencode-ultra/credit-keys/keys/<id>.key`
-(mode 0600). Everything else, including logs and JSON, refers to the key by its
-id.
+Keys are enrolled from a single-entry key file, never from a pasted value. The
+file may hold a bare key or one supported Gemini dotenv assignment
+(`GEMINI_API_KEY`, `GOOGLE_API_KEY`, `GOOGLE_GENERATIVE_AI_API_KEY`, or
+`GEMINI_CREDIT_KEY`); unrelated dotenv variables and multi-entry files are
+rejected. The key is copied into
+`~/.claude-swap-backup/opencode-ultra/credit-keys/keys/<id>.key` (mode 0600).
+Everything else, including logs and JSON, refers to the key by its id.
 
 ```sh
 ccswap opencode-ultra keys add a --key-file ~/secrets/gemini-api-key --reset-day 28 --ceiling 95
@@ -66,21 +69,26 @@ the probe is in flight is kept.
 
 When `run --auto-pick` falls back to a key, OpenCode runs in an isolated XDG
 directory (`credit-keys/xdg/<id>`) whose only provider is `gemini-credits`
-(`@ai-sdk/google`, with the key passed as `GEMINI_CREDIT_KEY` in the child's
-environment only). An inherited `OPENCODE_CONFIG` or
-`OPENCODE_CONFIG_CONTENT` is dropped, so inline config cannot add providers to a
-key-backed session. `--model google-ai-plan/<m>` flags are rewritten to
-`gemini-credits/<m>`.
+(`@ai-sdk/google`, referencing the 0600 custody file via `{file:<path>}` rather
+than placing the key in the child's environment). Only allowlisted non-secret
+runtime variables and OpenCode isolation flags are passed into the child
+environment; inherited `OPENCODE_CONFIG`, `OPENCODE_CONFIG_CONTENT`, and
+unrelated API keys or tokens are omitted, and launch fails closed if custody or
+isolation cannot be verified. `--model google-ai-plan/<m>` flags are rewritten
+to `gemini-credits/<m>`.
 
 Just before launching, with the key's live lock held, ccswap checks the key's
 status again. If the key was rotated in the meantime (a replacement starts as
 `unknown`) or is no longer usable, the run stops there; with `--fail-closed` it
 exits 3.
 
-ccswap stays the parent process on a key (it does not `exec`), copies the
-session's usage into the key's ledger every 15 seconds with the same scanner
-the Ultra slots use, and stops OpenCode when the key reaches its ceiling or
-Google answers 402.
+ccswap stays the parent process on a key (it does not `exec`), runs OpenCode in
+its own process group behind a heartbeat-monitored guardian so stopping,
+suspending, or killing the supervisor terminates the billable child tree, copies
+the session's usage into the key's ledger every 15 seconds with the same scanner
+the Ultra slots use, and stops OpenCode when the key reaches its ceiling, is
+disabled, becomes unreadable, or Google answers 402. Future-dated usage events
+or history entries are rejected and fail closed.
 When OpenCode exits, ccswap copies its usage once more before releasing the
 key, so a run shorter than 15 seconds, and the tail of a longer one, are in the
 ledger as soon as `run` returns.
