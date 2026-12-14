@@ -2241,6 +2241,17 @@ Defaults live in settings.json in the backup root; flags override them.
                     f"{' (dry-run)' if args.dry_run else ''} — Ctrl-C to stop"
                 )
             )
+            from ccswap.claude_integration import account_dialog_hint_due
+
+            if not args.dry_run and account_dialog_hint_due(switcher.backup_dir):
+                print(
+                    muted(
+                        "Claude Code may pause open sessions after an account "
+                        "switch. To let them carry on, run `ccswap config set "
+                        "claude.disableAccountDialog true` (false hides this note)."
+                    ),
+                    file=sys.stderr,
+                )
         side_threads = []
         for side, name, label in side_engines:
             # Its own thread: an Antigravity or Codex usage read can hold its

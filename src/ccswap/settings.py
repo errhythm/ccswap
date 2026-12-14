@@ -168,6 +168,9 @@ class ClaudeIntegrationSettings:
 
     statusline: bool = False
     mod: bool = False
+    # Stored here, and mirrored into Claude Code's env by
+    # ``claude_integration.apply_disable_account_dialog``.
+    disable_account_dialog: bool = False
 
 
 @dataclass(frozen=True)
@@ -640,6 +643,10 @@ SETTING_SPECS: dict[str, SettingSpec] = {
             help="Also show per-model limits (e.g. Fable) in the menu bar title",
         ),
         SettingSpec(
+            "claude", "disableAccountDialog", "disable_account_dialog", "bool",
+            help="Open Claude Code sessions continue after a switch without asking (sets CLAUDE_CODE_DISABLE_ACCOUNT_DIALOG in Claude Code's settings.json)",
+        ),
+        SettingSpec(
             "menubar", "refreshInterval", "refresh_interval", "int", 15, 3600,
             help="Seconds between menu bar usage refreshes",
         ),
@@ -657,6 +664,7 @@ SETTING_SPECS: dict[str, SettingSpec] = {
 # Setting these runs an install/uninstall instead of writing settings.json;
 # their value is whatever Claude Code currently has.
 ACTION_KEYS = frozenset({"claude.statusline", "claude.mod"})
+DISABLE_ACCOUNT_DIALOG_KEY = "claude.disableAccountDialog"
 
 _AUTOSWITCH_KEYS: dict[str, str] = {
     spec.field: spec.json_key
@@ -1328,6 +1336,15 @@ def load_credential_settings(backup_root: Path) -> CredentialSettings:
     return CredentialSettings(backend=backend)
 
 
+def load_claude_settings(backup_root: Path) -> ClaudeIntegrationSettings:
+    """Load the stored part of the claude section; a non-bool value → default."""
+    section = _read_raw(settings_path(backup_root)).get("claude")
+    value = section.get("disableAccountDialog") if isinstance(section, dict) else None
+    return ClaudeIntegrationSettings(
+        disable_account_dialog=value if isinstance(value, bool) else False
+    )
+
+
 def load_run_settings(backup_root: Path) -> RunSettings:
     """Load the run section; missing/corrupt file or non-bool value → default."""
     chosen = explicit_share_history(backup_root)
@@ -1666,8 +1683,32 @@ def set_setting(backup_root: Path, dotted_key: str, raw_value: str):
             section = {}
         section[spec.json_key] = value
         raw[spec.section] = section
+        before = _snapshot(path)
         atomic_write_json(path, raw)
+        if dotted_key == DISABLE_ACCOUNT_DIALOG_KEY:
+            _mirror_account_dialog(path, before, value)
     return value
+
+
+def _snapshot(path: Path) -> str | None:
+    try:
+        return path.read_text(encoding="utf-8")
+    except OSError:
+        return None
+
+
+def _mirror_account_dialog(path: Path, before: str | None, value: bool) -> None:
+    """Carry the choice into Claude Code's settings; undo our own write if that fails."""
+    from ccswap.claude_integration import apply_disable_account_dialog
+
+    try:
+        apply_disable_account_dialog(value)
+    except ConfigError:
+        if before is None:
+            path.unlink(missing_ok=True)
+        else:
+            atomic_write_text(path, before, mode=0o600)
+        raise
 
 
 def unset_setting(backup_root: Path, dotted_key: str) -> bool:
@@ -1680,12 +1721,17 @@ def unset_setting(backup_root: Path, dotted_key: str) -> bool:
         if not isinstance(section, dict) or spec.json_key not in section:
             return False
         raw["schemaVersion"] = raw.get("schemaVersion", SETTINGS_SCHEMA_VERSION)
+        was = section[spec.json_key]
         del section[spec.json_key]
         # An empty menubar section stays: its absence means "import the old
         # menubar_settings.json", which would bring back values just cleared.
         if not section and spec.section != "menubar":
             del raw[spec.section]
+        before = _snapshot(path)
         atomic_write_json(path, raw)
+        # Only a stored "true" is ours to take back out of Claude Code's file.
+        if dotted_key == DISABLE_ACCOUNT_DIALOG_KEY and was is True:
+            _mirror_account_dialog(path, before, False)
     return True
 
 
@@ -1708,6 +1754,7 @@ def effective_settings(
         "autoswitch": load_settings(backup_root),
         "ui": load_ui_settings(backup_root),
         "credentials": load_credential_settings(backup_root),
+        "claude": load_claude_settings(backup_root),
         "run": load_run_settings(backup_root),
         "updates": load_update_settings(backup_root),
         "usage": load_usage_settings(backup_root),

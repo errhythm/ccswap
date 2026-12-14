@@ -1443,6 +1443,16 @@ class TestAutoCommand:
 
     def test_loop_mode_returns_loop_exit(self, temp_home):
         assert self._run([], temp_home) == 0
+
+    def test_loop_prints_account_dialog_hint_once_and_not_for_json_once_or_dry_run(
+        self, temp_home, monkeypatch, capsys
+    ):
+        monkeypatch.delenv("CLAUDE_CODE_DISABLE_ACCOUNT_DIALOG", raising=False)
+        self._run([], temp_home)
+        assert "claude.disableAccountDialog" in capsys.readouterr().err
+        for argv in (["--json"], ["--once"], ["--dry-run"]):
+            self._run(argv, temp_home)
+            assert "disableAccountDialog" not in capsys.readouterr().err
         assert self.FakeEngine.instances  # loop path constructed the engine
 
     def test_flags_override_settings_json(self, temp_home):
