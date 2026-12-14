@@ -82,6 +82,7 @@ class TestConfigList:
             "credentials.backend",
             "claude.statusline",
             "claude.mod",
+            "claude.disableAccountDialog",
             "run.shareHistory",
             "run.autoPick",
             "run.failClosed",
@@ -98,7 +99,7 @@ class TestConfigList:
             "usage.resetGrants",
         ):
             assert key in out
-        assert out.count("(default)") == 64
+        assert out.count("(default)") == 65
 
     def test_set_key_not_marked_default(self, temp_home, capsys):
         _run(["set", "autoswitch.cooldownSeconds", "600"], capsys)
@@ -125,7 +126,7 @@ class TestConfigList:
         assert payload["schemaVersion"] == 1
         assert payload["path"].endswith("settings.json")
         by_key = {entry["key"]: entry for entry in payload["settings"]}
-        assert len(by_key) == 64
+        assert len(by_key) == 65
         assert by_key["autoswitch.warmupFiveHour"]["value"] is False
         assert by_key["autoswitch.codexWarmup"]["value"] is False
         assert by_key["ui.starPrompt"]["value"] is True

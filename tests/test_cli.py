@@ -869,6 +869,26 @@ class TestRunCommand:
         calls = self._dispatch(["run", "2", "--quiet"])
         assert ("run", "2", [], True, None, False, True) in calls
 
+    @pytest.mark.parametrize("argv, identifier, claude_args", [
+        (["2"], "2", ["remote-control"]),
+        (["a@b.c", "laptop"], "a@b.c", ["remote-control", "--name", "laptop"]),
+        (["2", "-n", "laptop", "-w", "-c"], "2",
+         ["remote-control", "--name", "laptop", "--continue", "--spawn", "worktree"]),
+        (["2", "--capacity", "4"], "2", ["remote-control", "--capacity", "4"]),
+        (["2", "laptop", "--spawn", "worktree", "--", "-d"], "2",
+         ["remote-control", "--name", "laptop", "--spawn", "worktree", "-d"]),
+    ])
+    @pytest.mark.parametrize("verb", ["rc", "remote-control"])
+    def test_rc_is_run_with_remote_control_in_front(self, verb, argv, identifier, claude_args):
+        calls = self._dispatch([verb, *argv])
+        assert ("run", identifier, claude_args, True, None, False, False) in calls
+
+    def test_rc_rejects_a_name_given_twice_and_extra_positionals(self):
+        for argv in (["rc", "2", "x", "-n", "y"], ["rc", "2", "x", "y"]):
+            with pytest.raises(SystemExit) as excinfo:
+                self._dispatch(argv)
+            assert excinfo.value.code == 2
+
     def test_run_by_email(self):
         calls = self._dispatch(["run", "user@example.com"])
         assert ("run", "user@example.com", [], True, None, False, False) in calls
@@ -1443,6 +1463,16 @@ class TestAutoCommand:
 
     def test_loop_mode_returns_loop_exit(self, temp_home):
         assert self._run([], temp_home) == 0
+
+    def test_loop_prints_account_dialog_hint_once_and_not_for_json_once_or_dry_run(
+        self, temp_home, monkeypatch, capsys
+    ):
+        monkeypatch.delenv("CLAUDE_CODE_DISABLE_ACCOUNT_DIALOG", raising=False)
+        self._run([], temp_home)
+        assert "claude.disableAccountDialog" in capsys.readouterr().err
+        for argv in (["--json"], ["--once"], ["--dry-run"]):
+            self._run(argv, temp_home)
+            assert "disableAccountDialog" not in capsys.readouterr().err
         assert self.FakeEngine.instances  # loop path constructed the engine
 
     def test_flags_override_settings_json(self, temp_home):

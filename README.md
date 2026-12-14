@@ -50,6 +50,7 @@ ccswap add
 ccswap login
 
 ccswap list       # every account's usage and reset times
+ccswap list --usable-first  # usable accounts first, then those at a limit by when they free up
 ccswap switch 2   # or: ccswap switch --strategy best
 ccswap auto       # or let it switch for you before a limit is hit
 ```
@@ -66,11 +67,11 @@ You usually don't need to restart Claude Code after a switch. Codex always needs
 
 **Switch by quota.** `ccswap switch --strategy best` picks the account with the most quota left. `--strategy consume-first` picks the one whose weekly limit resets soonest, so none of it expires unused. [All switch options](https://github.com/errhythm/ccswap/blob/main/docs/commands.md#switch-accounts)
 
-**Switch automatically.** `ccswap auto` polls every 60 seconds and is safe to run while Claude Code works. Thresholds, per-model limits, cron mode and strategies are in [auto-switching](https://github.com/errhythm/ccswap/blob/main/docs/auto-switching.md).
+**Switch automatically.** `ccswap auto` polls every 60 seconds and is safe to run while Claude Code works. Thresholds, per-model limits, cron mode and strategies are in [auto-switching](https://github.com/errhythm/ccswap/blob/main/docs/auto-switching.md). To let open Claude Code sessions carry on after a switch without asking, run `ccswap config set claude.disableAccountDialog true`.
 
 Optional [five-hour window warming](docs/auto-switching.md#optional-five-hour-window-warming) sends a minimal Haiku prompt for idle Claude accounts. It uses subscription quota and is disabled by default.
 
-**Two accounts at once.** `ccswap run 2` launches Claude Code as account 2 in this terminal only. `ccswap map 2 ~/work` makes a bare `ccswap run` pick account 2 in that folder. [Session mode](https://github.com/errhythm/ccswap/blob/main/docs/session-mode.md)
+**Two accounts at once.** `ccswap run 2` launches Claude Code as account 2 in this terminal only. `ccswap map 2 ~/work` makes a bare `ccswap run` pick account 2 in that folder. `ccswap rc 2 laptop` is short for `ccswap run 2 -- remote-control --name laptop` (Remote Control; `-w` and `-c` are shortcuts). [Session mode](https://github.com/errhythm/ccswap/blob/main/docs/session-mode.md)
 
 **Codex sessions.** `ccswap codex run 2` launches an account in a private home; the default login runs plain Codex. [Codex session mode](https://github.com/errhythm/ccswap/blob/main/docs/codex.md#session-mode-codex-run)
 

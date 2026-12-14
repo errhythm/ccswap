@@ -154,6 +154,17 @@ Examples:
         help="Account to run (number or email). Omit to use the current "
         "directory's mapping (see `ccswap map`).",
     )
+    _add_session_options(parser)
+    args = parser.parse_args(head)
+
+    # The parser's --help belongs on stdout. Nothing printed after it does:
+    # see _run_launch.
+    with contextlib.redirect_stdout(sys.stderr):
+        _run_launch(args, tail)
+
+
+def _add_session_options(parser: argparse.ArgumentParser) -> None:
+    """Add the options `ccswap run` and `ccswap rc` share."""
     parser.add_argument(
         "--no-share",
         action="store_true",
@@ -214,12 +225,80 @@ Examples:
         action="store_true",
         help="Enable debug logging",
     )
-    args = parser.parse_args(head)
 
-    # The parser's --help belongs on stdout. Nothing printed after it does:
-    # see _run_launch.
+
+_RC_DESCRIPTION = """\
+[EXPERIMENTAL] Start Claude Code Remote Control as a stored account: short
+for `ccswap run NUM|EMAIL -- remote-control`, with the launch rules of
+`ccswap run`. `rc` and `remote-control` are one command.
+
+  NUM|EMAIL   Account (number or email). Omit to use the current directory's
+              mapping (see `ccswap map`).
+  NAME        Session name, as claude.ai/code shows it. A single argument is
+              always the account: with the mapping, use -n.
+
+An option not listed below goes to `claude remote-control` as typed, with the
+arguments after it, so the account and the name come first. `--debug` is
+ccswap's own: claude's is `-d`, or goes after `--`.
+
+Examples:
+  ccswap rc 2 laptop
+  ccswap rc -n laptop -w -c
+  ccswap rc 2 --capacity 4
+"""
+
+
+def _rc_command(verb: str, argv: list[str]) -> None:
+    """Handle `ccswap rc [NUM|EMAIL] [NAME] [options] [-- <claude args>]`.
+
+    `ccswap run` with ``remote-control`` in front of the forwarded arguments,
+    under either spelling (``verb``). No positional and no abbreviation in
+    the parser, on purpose: what it does not know is forwarded to claude, and
+    a positional would take the value of a claude option (``--spawn
+    worktree``) for the account or the name.
+    """
+    split = argv.index("--") if "--" in argv else len(argv)
+    parser = argparse.ArgumentParser(
+        prog=f"{_prog_name()} {verb}",
+        usage="%(prog)s [NUM|EMAIL] [NAME] [options] [claude options] [-- claude args]",
+        description=_RC_DESCRIPTION,
+        formatter_class=argparse.RawDescriptionHelpFormatter,
+        allow_abbrev=False,
+    )
+    parser.add_argument("-n", "--name", metavar="NAME", help="Same as NAME")
+    parser.add_argument(
+        "-c", "--continue", dest="continue_last", action="store_true",
+        help="Reattach to the session last recorded for this directory",
+    )
+    parser.add_argument(
+        "-w", "--worktree", action="store_true",
+        help="A git worktree per session started on demand (`--spawn worktree`)",
+    )
+    _add_session_options(parser)
+    args, rest = parser.parse_known_args(argv[:split])
+
+    # In front of the first forwarded option: the account, then the name.
+    first_option = next(
+        (index for index, arg in enumerate(rest) if arg.startswith("-")), len(rest)
+    )
+    positionals, forwarded = rest[:first_option], rest[first_option:]
+    if len(positionals) > 2:
+        parser.error(f"unexpected argument: {positionals[2]}")
+    if len(positionals) == 2 and args.name is not None:
+        parser.error("the name is given twice: as NAME and with -n/--name")
+    args.account = positionals[0] if positionals else None
+    name = positionals[1] if len(positionals) == 2 else args.name
+
+    claude_args = ["remote-control"]
+    if name is not None:
+        claude_args += ["--name", name]
+    if args.continue_last:
+        claude_args.append("--continue")
+    if args.worktree:
+        claude_args += ["--spawn", "worktree"]
+    # Stdout is claude's here as well: see _run_launch.
     with contextlib.redirect_stdout(sys.stderr):
-        _run_launch(args, tail)
+        _run_launch(args, [*claude_args, *forwarded, *argv[split + 1 :]])
 
 
 def _run_launch(args: argparse.Namespace, tail: list[str]) -> None:
@@ -2248,6 +2327,17 @@ Defaults live in settings.json in the backup root; flags override them.
                     f"{' (dry-run)' if args.dry_run else ''} — Ctrl-C to stop"
                 )
             )
+            from ccswap.claude_integration import account_dialog_hint_due
+
+            if not args.dry_run and account_dialog_hint_due(switcher.backup_dir):
+                print(
+                    muted(
+                        "Claude Code may pause open sessions after an account "
+                        "switch. To let them carry on, run `ccswap config set "
+                        "claude.disableAccountDialog true` (false hides this note)."
+                    ),
+                    file=sys.stderr,
+                )
         side_threads = []
         for side, name, label in side_engines:
             # Its own thread: an Antigravity or Codex usage read can hold its
@@ -2691,6 +2781,9 @@ def _main(argv: list[str]) -> None:
     if argv and argv[0] == "run":
         _run_command(argv[1:])
         return  # only reachable in tests where exec/exit is mocked
+    if argv and argv[0] in ("rc", "remote-control"):
+        _rc_command(argv[0], argv[1:])
+        return  # only reachable in tests where exec/exit is mocked
     if argv and argv[0] == "hub":
         _hub_command(argv[1:])
         return
@@ -2764,6 +2857,7 @@ Commands:
   %(prog)s standby                    list standby accounts
   %(prog)s run <num|email> [-- ...]   run as an account, this terminal only
   %(prog)s run                        run the current dir's mapped account
+  %(prog)s rc <num|email> [name]      Remote Control as an account
   %(prog)s map <num|email> [path]     map a directory to an account
   %(prog)s map 4,1 [path]             prefer 4, fall back to 1 (--add appends)
   %(prog)s map                        list directory mappings
@@ -2805,11 +2899,13 @@ Flags combine with subcommands:
   %(prog)s switch --strategy consume-first  # use the soonest-resetting weekly quota first
   %(prog)s switch user@example.com
   %(prog)s list --token-status
+  %(prog)s list --usable-first               # who can be used now, then who frees up next
   %(prog)s list --json
   %(prog)s import-usage usage.json --hold 600  # adopt another machine's list --json
   %(prog)s add --slot 3                      # add to a specific slot
   %(prog)s add-token sk-ant-oat01-... --email me@example.com
   %(prog)s run 2 -- --resume                 # forward args after '--' to claude
+  %(prog)s rc 2 laptop                       # Remote Control as account 2, session named laptop
   %(prog)s auto --once                       # single auto-switch tick (cron-friendly)
   %(prog)s config set autoswitch.threshold 80
   %(prog)s codex switch 2                    # switch the file-backed Codex login
@@ -2861,6 +2957,14 @@ The original flag spellings (%(prog)s --switch, %(prog)s --list, ...) keep worki
             "With 'list': order each provider's accounts by their next reset, "
             "soonest first. 'reset' takes the soonest of the 5h and weekly "
             "resets; '5h' or '7d' uses only that window."
+        ),
+    )
+    parser.add_argument(
+        "--usable-first",
+        action="store_true",
+        help=(
+            "With 'list': accounts usable now first, then those at a limit by "
+            "when it resets, then those with no reading"
         ),
     )
     parser.add_argument(
@@ -3139,6 +3243,13 @@ The original flag spellings (%(prog)s --switch, %(prog)s --list, ...) keep worki
 
     if args.sort and not args.list:
         parser.error("--sort can only be used with 'list'")
+
+    if args.usable_first:
+        if not args.list:
+            parser.error("--usable-first can only be used with 'list'")
+        if args.sort:
+            parser.error("--usable-first cannot be combined with --sort")
+        args.sort = "usable"  # same ordering path as --sort, see poll_policy.usable_sort_key
 
     if args.token_status and args.provider not in ("claude", "all"):
         parser.error("--token-status applies only to Claude Code")
