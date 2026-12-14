@@ -785,9 +785,9 @@ class TestAtomicWriteThroughSymlink:
         """The 0700 belongs to cswap's own dir. On the target's parent it
         would narrow a foreign directory, and raise PermissionError when
         that parent cannot be chmod'ed at all."""
-        # chmod after create: mkdir's mode is masked by umask, so 077 would
-        # already be 0700 and the assertion would not be testing the write.
-        repo = tmp_path / "repo"; repo.mkdir(); repo.chmod(0o755)
+        repo = tmp_path / "repo"
+        repo.mkdir()
+        os.chmod(repo, 0o755)  # mkdir(mode=) is masked by umask
         live = tmp_path / "live"; live.mkdir()
         tracked = repo / "settings.json"; tracked.write_text("{}")
         link = live / "settings.json"; link.symlink_to(tracked)

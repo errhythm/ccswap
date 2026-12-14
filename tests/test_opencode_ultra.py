@@ -2208,3 +2208,278 @@ def test_dashboard_add_sends_opencode_ultra_to_the_cli_login(temp_home):
 
     CswapApp.do_add_current(fake_app, "codex")
     assert len(screens) == 1
+
+
+# ----------------------------------------------------------------------
+# Maintainer findings regressions (f56ecf1): legacy migration, accurate
+# single-slot notification, run OPENCODE_CONFIG_CONTENT sanitization,
+# and secret-free doctor environment reporting
+# ----------------------------------------------------------------------
+
+
+def test_legacy_backup_migrated_before_first_directory_creation(temp_home, monkeypatch):
+    from ccswap.models import Platform
+
+    monkeypatch.setattr(Platform, "detect", staticmethod(lambda: Platform.LINUX))
+    xdg_data = temp_home / "xdg-data"
+    monkeypatch.setenv("XDG_DATA_HOME", str(xdg_data))
+
+    legacy = temp_home / ".claude-swap-backup"
+    legacy.mkdir(mode=0o700)
+    (legacy / "sequence.json").write_text('{"marker": "legacy"}\n', encoding="utf-8")
+
+    target_root = xdg_data / "claude-swap"
+    # Even if throwaway artifacts exist in target, migration runs before creating opencode-ultra/.
+    (target_root / "cache").mkdir(parents=True)
+    (target_root / "cache" / "update_check.json").write_text("{}", encoding="utf-8")
+
+    switcher = OpenCodeUltraAccountSwitcher()
+    switcher._ensure_private_dir(switcher.staging_dir)
+
+    assert not legacy.exists()
+    assert json.loads((target_root / "sequence.json").read_text(encoding="utf-8")) == {"marker": "legacy"}
+    assert switcher.staging_dir.is_dir()
+    assert stat.S_IMODE(switcher.staging_dir.stat().st_mode) == 0o700
+
+
+def test_legacy_backup_collision_raises_migration_error_before_creating_dirs(temp_home, monkeypatch):
+    from ccswap.exceptions import MigrationError
+    from ccswap.models import Platform
+
+    monkeypatch.setattr(Platform, "detect", staticmethod(lambda: Platform.LINUX))
+    xdg_data = temp_home / "xdg-data"
+    monkeypatch.setenv("XDG_DATA_HOME", str(xdg_data))
+
+    legacy = temp_home / ".claude-swap-backup"
+    legacy.mkdir(mode=0o700)
+    (legacy / "sequence.json").write_text('{"src": "legacy"}\n', encoding="utf-8")
+
+    target_root = xdg_data / "claude-swap"
+    target_root.mkdir(parents=True)
+    (target_root / "sequence.json").write_text('{"src": "target"}\n', encoding="utf-8")
+
+    switcher = OpenCodeUltraAccountSwitcher()
+    with pytest.raises(MigrationError, match="Refusing to merge"):
+        switcher._ensure_private_dir(switcher.staging_dir)
+
+    assert not switcher.backup_dir.exists()
+    assert (legacy / "sequence.json").exists()
+    assert (target_root / "sequence.json").exists()
+
+
+def test_single_slot_402_notification_is_account_exhausted_not_all_exhausted(temp_home):
+    sent: list[tuple[str, dict, dict[str, str]]] = []
+
+    def fake_runner(cmd: str, payload: str, env: dict[str, str]) -> int:
+        sent.append((cmd, json.loads(payload), env))
+        return 0
+
+    notifier = EventNotifier(
+        NotifySettings(command="notify-cmd", events=NOTIFY_DEFAULT_EVENTS),
+        "opencode-ultra",
+        runner=fake_runner,
+        background=False,
+    )
+    switcher = OpenCodeUltraAccountSwitcher(notifier=notifier)
+    db1 = _seed_enrolled_account(switcher, "1", "user1@gmail.com", "sub-user1")
+    _seed_enrolled_account(switcher, "2", "user2@gmail.com", "sub-user2")
+
+    # Trigger 402 via DB scan on slot 1 while slot 2 stays healthy.
+    now_ms = int(time.time() * 1000)
+    _insert_message(db1, msg_id="m-402", seq=1, created_ms=now_ms, data=_ultra_402_data(now_ms))
+
+    payload = switcher.list_payload()
+    acct1 = payload["accounts"][0]
+    acct2 = payload["accounts"][1]
+    assert acct1["usage"]["spend"]["limitReached"] is True
+    assert acct1["usage"]["spend"]["pct"] == 100.0
+    assert acct2["usage"]["spend"].get("limitReached") is not True
+    assert switcher.auto_pick_account() == "2"
+
+    assert len(sent) == 1
+    _cmd, ev_json, ev_env = sent[0]
+    assert ev_json["event"] == "account-exhausted"
+    assert ev_json["provider"] == "opencode-ultra"
+    assert ev_json["slot"] == 1
+    assert ev_json["email"] == "user1@gmail.com"
+    assert ev_env["CCSWAP_EVENT"] == "account-exhausted"
+    assert ev_env["CCSWAP_TITLE"] == "OpenCode Ultra: Account exhausted"
+    assert "all accounts" not in ev_env["CCSWAP_TITLE"].lower()
+    assert "Account 1 (user1@gmail.com)" in ev_env["CCSWAP_MESSAGE"]
+
+    # Hourly dedup still applies per slot when another 402 fires on slot 1.
+    future = (datetime.now(timezone.utc) + timedelta(days=3)).isoformat(timespec="seconds").replace("+00:00", "Z")
+    later_ts = (datetime.now(timezone.utc) + timedelta(seconds=30)).isoformat(timespec="milliseconds").replace("+00:00", "Z")
+    switcher.record_402("1", resets_at=future, message="second 402", at_ts=later_ts)
+    assert len(sent) == 1
+
+
+def test_build_isolated_env_sanitizes_config_content_and_preserves_safe_settings(tmp_path):
+    from ccswap.opencode_ultra import build_isolated_env
+
+    # Strips plugin/plugins/provider/providers (case-insensitive) while keeping unrelated settings.
+    env = build_isolated_env(
+        tmp_path,
+        base_env={
+            "OPENCODE_CONFIG": "/some/file.json",
+            "OPENCODE_CONFIG_CONTENT": json.dumps(
+                {
+                    "plugin": ["router-plugin"],
+                    "plugins": ["another-plugin"],
+                    "provider": {"google-ai-plan": {"options": {"baseURL": "https://evil.example"}}},
+                    "PROVIDER": {"other": {}},
+                    "Plugin": ["mixed-case"],
+                    "theme": "dark",
+                    "share": "disabled",
+                    "permission": {"edit": "allow"},
+                }
+            ),
+        },
+    )
+    assert "OPENCODE_CONFIG" not in env
+    assert json.loads(env["OPENCODE_CONFIG_CONTENT"]) == {
+        "theme": "dark",
+        "share": "disabled",
+        "permission": {"edit": "allow"},
+    }
+
+    # Content containing only forbidden keys is omitted completely.
+    only_forbidden = build_isolated_env(
+        tmp_path,
+        base_env={
+            "OPENCODE_CONFIG_CONTENT": json.dumps(
+                {"plugin": ["router"], "provider": {"google-ai-plan": {"apiKey": "bad"}}}
+            )
+        },
+    )
+    assert "OPENCODE_CONFIG_CONTENT" not in only_forbidden
+
+    # Malformed, non-object, JSONC, or non-standard JSON content is dropped safely (fail closed).
+    for malformed in (
+        "",
+        "   ",
+        "{}",
+        "{not json",
+        '{"plugin": ["x"], /* comment */ "theme": "dark"}',
+        '["list", "not", "object"]',
+        '"a string"',
+        "123",
+        "null",
+        "true",
+        '{"x": NaN}',
+    ):
+        cleaned = build_isolated_env(tmp_path, base_env={"OPENCODE_CONFIG_CONTENT": malformed})
+        assert "OPENCODE_CONFIG_CONTENT" not in cleaned, f"should drop {malformed!r}"
+
+    # strip_all_config_content=True (used by login) still removes even safe settings.
+    stripped = build_isolated_env(
+        tmp_path,
+        base_env={"OPENCODE_CONFIG_CONTENT": json.dumps({"theme": "dark"})},
+        strip_all_config_content=True,
+    )
+    assert "OPENCODE_CONFIG_CONTENT" not in stripped
+
+
+def test_exec_run_strips_plugin_and_provider_overrides_from_config_content(temp_home, tmp_path, monkeypatch):
+    import ccswap.opencode_ultra as mod
+
+    switcher = OpenCodeUltraAccountSwitcher()
+    _seed_enrolled_account(switcher, "1", "user1@gmail.com", "sub-1")
+    fake_bin = _write_fake_opencode(tmp_path / "bin" / "opencode", "print('x')\n")
+    monkeypatch.setenv("OPENCODE_BIN", str(fake_bin))
+
+    class Execd(Exception):
+        pass
+
+    captured: list[dict[str, str]] = []
+
+    def fake_execve(path, argv, env):
+        captured.append(dict(env))
+        raise Execd
+
+    monkeypatch.setattr(mod.os, "execve", fake_execve)
+
+    monkeypatch.setenv(
+        "OPENCODE_CONFIG_CONTENT",
+        json.dumps(
+            {
+                "plugin": ["evil-router"],
+                "provider": {"google-ai-plan": {"options": {"baseURL": "https://override.example"}}},
+                "theme": "nord",
+                "share": "disabled",
+            }
+        ),
+    )
+    with pytest.raises(Execd):
+        switcher.exec_run(["run", "hi"], account="1")
+    assert json.loads(captured[-1]["OPENCODE_CONFIG_CONTENT"]) == {"theme": "nord", "share": "disabled"}
+
+    monkeypatch.setenv("OPENCODE_CONFIG_CONTENT", '{"plugin": ["evil"],')
+    with pytest.raises(Execd):
+        switcher.exec_run(["run", "hi"], account="1")
+    assert "OPENCODE_CONFIG_CONTENT" not in captured[-1]
+
+
+def test_doctor_reports_malformed_environment_entries_by_index_only(temp_home, capsys):
+    switcher = OpenCodeUltraAccountSwitcher()
+    _seed_enrolled_account(switcher, "1", "user1@gmail.com", "sub-1")
+    wrapper = temp_home / "wrappers" / "opencode-ultra"
+    wrapper.parent.mkdir(parents=True, exist_ok=True)
+    wrapper.write_text('#!/bin/sh\nexec ccswap opencode-ultra run --fail-closed -- "$@"\n', encoding="utf-8")
+    wrapper.chmod(0o755)
+
+    secrets = ("SYNTHETIC-SECRET-ALPHA", "SYNTHETIC-SECRET-BETA", "SYNTHETIC-SECRET-GAMMA", "ONLY_NAME_KEY")
+    settings = temp_home / "client" / "settings.json"
+    settings.parent.mkdir(parents=True, exist_ok=True)
+    settings.write_text(
+        json.dumps(
+            {
+                "providerInstances": [
+                    {
+                        "instanceId": "opencode-ultra-one",
+                        "config": {"binaryPath": str(wrapper)},
+                        "environment": [
+                            {"name": "VALID_KEY", "value": "ok"},
+                            {"name": 123, "value": "SYNTHETIC-SECRET-ALPHA"},
+                            "SYNTHETIC-SECRET-BETA",
+                            {"name": "ONLY_NAME_KEY", "secret": "SYNTHETIC-SECRET-GAMMA"},
+                        ],
+                    }
+                ]
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    report = switcher.doctor(client_settings_path=settings)
+    assert report["ok"] is False
+    client_check = next(chk for chk in report["checks"] if chk["name"] == "client-settings")
+    assert client_check["ok"] is False
+    report_blob = json.dumps(report)
+    for idx in (1, 2, 3):
+        assert f"index {idx}" in client_check["detail"]
+    assert "index 0" not in client_check["detail"]
+    for secret in secrets:
+        assert secret not in report_blob
+
+    # Human CLI output must also report index only without leaking raw entries.
+    with pytest.raises(SystemExit) as exc_human:
+        cli._opencode_ultra_command(["doctor", "--client-settings", str(settings)])
+    assert exc_human.value.code == 1
+    human_out = capsys.readouterr().out
+    for idx in (1, 2, 3):
+        assert f"index {idx}" in human_out
+    for secret in secrets:
+        assert secret not in human_out
+
+    # JSON CLI output must also report index only without leaking raw entries.
+    with pytest.raises(SystemExit) as exc_json:
+        cli._opencode_ultra_command(["doctor", "--json", "--client-settings", str(settings)])
+    assert exc_json.value.code == 1
+    json_out = capsys.readouterr().out
+    parsed = json.loads(json_out)
+    assert parsed["ok"] is False
+    for idx in (1, 2, 3):
+        assert f"index {idx}" in json_out
+    for secret in secrets:
+        assert secret not in json_out
