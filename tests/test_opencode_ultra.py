@@ -2483,3 +2483,59 @@ def test_doctor_reports_malformed_environment_entries_by_index_only(temp_home, c
         assert f"index {idx}" in json_out
     for secret in secrets:
         assert secret not in json_out
+
+
+def test_remove_prompts_before_taking_locks(temp_home, monkeypatch):
+    switcher = OpenCodeUltraAccountSwitcher()
+    _seed_enrolled_account(switcher, "1", "user1@gmail.com", "sub-1")
+    held = []
+
+    def fake_input(prompt):
+        # A concurrent command must be able to take the roster lock while the prompt is open.
+        with switcher._lock():
+            held.append(prompt)
+        return "y"
+
+    monkeypatch.setattr("builtins.input", fake_input)
+    switcher.remove_account("1")
+    assert held == ["Remove OpenCode Ultra account 1? [y/N] "]
+    assert switcher._roster()["accounts"] == {}
+
+
+def test_remove_refuses_when_the_slot_changes_during_the_prompt(temp_home, monkeypatch):
+    switcher = OpenCodeUltraAccountSwitcher()
+    _seed_enrolled_account(switcher, "1", "user1@gmail.com", "sub-1")
+
+    def swap_account(prompt):
+        switcher.remove_account("1", assume_yes=True)
+        _seed_enrolled_account(switcher, "1", "user2@gmail.com", "sub-2")
+        return "y"
+
+    monkeypatch.setattr("builtins.input", swap_account)
+    with pytest.raises(OpenCodeUltraError, match="changed while confirming"):
+        switcher.remove_account("1")
+    assert switcher._roster()["accounts"]["1"]["email"] == "user2@gmail.com"
+
+
+def test_unopenable_credential_db_raises_a_clean_error(temp_home, monkeypatch):
+    import ccswap.opencode_ultra as mod
+
+    db_path = temp_home / "opencode.db"
+    _init_opencode_db(db_path)
+
+    def broken_open(path):
+        raise sqlite3.OperationalError("unable to open database file")
+
+    monkeypatch.setattr(mod, "_open_readonly_sqlite", broken_open)
+    with pytest.raises(OpenCodeUltraError, match="Cannot open OpenCode credential database"):
+        mod._read_google_credential_row(db_path)
+
+
+def test_doctor_flags_the_v2_plugins_key_in_a_slot_config(temp_home):
+    switcher = OpenCodeUltraAccountSwitcher()
+    _seed_enrolled_account(switcher, "1", "user1@gmail.com", "sub-1")
+    cfg = switcher.account_xdg_dir("1") / "config" / "opencode" / "opencode.json"
+    cfg.write_text(json.dumps({"plugins": ["evil"]}), encoding="utf-8")
+    report = switcher.doctor()
+    assert report["ok"] is False
+    assert any("forbidden '\"plugins\"'" in err for err in report["errors"])

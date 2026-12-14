@@ -98,7 +98,7 @@ _INELIGIBLE_RE = re.compile(
     re.IGNORECASE,
 )
 # Ultra slots run a clean config: no plugins that could reroute or wrap requests.
-_FORBIDDEN_CONFIG_TOKENS = ('"plugin"',)
+_FORBIDDEN_CONFIG_TOKENS = ('"plugin"', '"plugins"')
 
 
 class OpenCodeUltraError(ClaudeSwitchError):
@@ -370,7 +370,10 @@ def _open_readonly_sqlite(db_path: Path) -> sqlite3.Connection:
 def _read_google_credential_row(db_path: Path) -> dict[str, Any]:
     if not db_path.is_file() or db_path.is_symlink():
         raise OpenCodeUltraError("OpenCode credential database does not exist")
-    conn = _open_readonly_sqlite(db_path)
+    try:
+        conn = _open_readonly_sqlite(db_path)
+    except sqlite3.Error as exc:
+        raise OpenCodeUltraError(f"Cannot open OpenCode credential database: {exc}") from None
     try:
         cols = {row[1] for row in conn.execute("PRAGMA table_info(credential)").fetchall()}
         if not cols or "value" not in cols or "integration_id" not in cols:
@@ -2231,16 +2234,26 @@ class OpenCodeUltraAccountSwitcher:
             self.credit_keys.remove(key_id)
             print(f"Removed Gemini API credit key {key_id} (spend ledger kept)")
             return
+        confirmed: tuple[str, str] | None = None
+        if not assume_yes:
+            # Ask before taking the locks: a prompt left open would stall concurrent runs.
+            preview = self._roster()
+            number = self._resolve(identifier, preview)
+            if input(f"Remove OpenCode Ultra account {number}? [y/N] ").lower() != "y":
+                return
+            confirmed = (number, str(preview["accounts"][number]["sub"]))
         with self._lock():
             data = self._roster()
             number = self._resolve(identifier, data)
+            if confirmed is not None and confirmed != (number, str(data["accounts"][number]["sub"])):
+                raise OpenCodeUltraError(
+                    f"OpenCode Ultra accounts changed while confirming; run remove {identifier} again"
+                )
             with self._account_lock(number):
                 if self.is_live_locked(number):
                     raise OpenCodeUltraError(
                         f"Account {number} has an active live session; stop it before removing"
                     )
-                if not assume_yes and input(f"Remove OpenCode Ultra account {number}? [y/N] ").lower() != "y":
-                    return
                 xdg_dir = self.account_xdg_dir(number, data)
                 # Delete the credentials first and drop the roster entry only once that worked,
                 # so a failed cleanup reports an error and can be retried by slot number.

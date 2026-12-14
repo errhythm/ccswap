@@ -1,5 +1,29 @@
 # Codex CLI accounts
 
+## Model preferences for launchers
+
+Save a default model and reasoning effort, then override them for a named workload.
+
+```bash
+ccswap codex model set default gpt-5.4 medium
+ccswap codex model set review gpt-5.4 high
+ccswap codex model get review
+ccswap codex model list
+ccswap codex model unset review
+```
+
+The first lookup prints `{"effort": "high", "model": "gpt-5.4", "source": "review"}`.
+After you remove the override, the same lookup returns the default. If neither
+entry exists, the command exits with status 2. Use `get review --plain` to
+read the model and effort as two space-separated fields.
+
+These preferences live in `codex-models.json` under the ccswap backup root
+and apply across accounts. Launchers opt in by reading the settings before
+each job. Saved preferences leave Codex configuration and existing sessions
+alone. Choose a model and effort your account supports.
+
+## Save and switch accounts
+
 `ccswap` can also save and switch Codex CLI logins. Log into each account with `codex login`, then save it before logging into the next one:
 
 ```bash
@@ -56,6 +80,28 @@ The check uses the active account's snapshot (below) when it is younger than `au
 `--override` records a launch the user chose to make past a refusal (75 or 69): it appends a JSON line to `<backup>/codex/credit-overrides.log` and sends the `codex-credit-override` notification every time. It never changes the exit code; the caller decides to launch anyway.
 
 With `autoswitch.codex` on, `ccswap auto` also watches each account's credit balance and sends `codex-credits-spent` when it goes down, at most once an hour per account. A top-up raises the baseline without a notification. The baseline is kept in `codex_autoswitch_state.json`, so a restart neither misses a drop nor repeats an old one.
+
+## Measure a Codex launch
+
+This command makes live requests on the active account and consumes quota.
+It runs one request by default. For two batches of two concurrent requests, use
+
+```bash
+ccswap codex bench --model gpt-5.4 --effort medium --runs 4 --parallel 2
+```
+
+Each job runs an ephemeral, read-only Codex session in a separate temporary
+directory with user configuration disabled. It asks for a fixed OK response.
+The JSON report includes the model and effort from the CLI header, elapsed
+time per job and successful launches per minute. The header describes the
+client's settings. It cannot verify backend routing or answer quality.
+
+The limit is 12 requests and four concurrent jobs. Before each batch the
+credit guard checks the active account. A refusal stops further requests
+with exit 69 or 75. A check cannot reserve quota for concurrent jobs.
+Run from the default Codex home with `CODEX_HOME` unset and keep the same
+account active. A timeout after 90 seconds, failed reply, missing header or
+settings mismatch stops the run after the current batch and returns exit 1.
 
 ## Usage snapshots on disk
 

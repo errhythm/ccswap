@@ -1360,6 +1360,8 @@ def _provider_command(spec, argv: list[str]) -> None:
 
 def _codex_command(argv: list[str]) -> None:
     """Handle ``cswap codex`` account management commands."""
+    from ccswap import codex_models
+
     is_run = next((arg for arg in argv if not arg.startswith("-")), None) == "run"
     parser_type = _CodexRunParser if is_run else argparse.ArgumentParser
     parser = parser_type(
@@ -1371,6 +1373,7 @@ def _codex_command(argv: list[str]) -> None:
     )
     parser.add_argument("--debug", action="store_true", help="Enable debug logging")
     subcommands = parser.add_subparsers(dest="action", required=True)
+    codex_models.add_parser(subcommands)
     for name, help_text in (
         ("list", "List managed Codex accounts"),
         ("status", "Show active Codex account"),
@@ -1393,6 +1396,15 @@ def _codex_command(argv: list[str]) -> None:
         "--override", action="store_true",
         help="Record a deliberate launch past a refusal (logs and notifies; the exit code is unchanged)",
     )
+    bench = subcommands.add_parser(
+        "bench", help="Measure live Codex launches on the active account (uses quota)",
+        allow_abbrev=False,
+    )
+    bench.add_argument("--model", required=True)
+    bench.add_argument("--effort", required=True,
+                       choices=("minimal", "low", "medium", "high", "xhigh", "max", "ultra"))
+    bench.add_argument("--runs", type=int, choices=range(1, 13), default=1)
+    bench.add_argument("--parallel", type=int, choices=range(1, 5), default=1)
     run = subcommands.add_parser("run", help="Run Codex as a saved account", allow_abbrev=False)
     run.add_argument("account", nargs="?", metavar="NUM|EMAIL")
     run.add_argument("--require-session", action="store_true",
@@ -1459,6 +1471,10 @@ def _codex_command(argv: list[str]) -> None:
     if args.action == "redeem-reset" and args.json and not args.yes:
         parser.error("--json requires --yes")
 
+    if args.action == "model":
+        codex_models.execute(args, parser)
+        return
+
     try:
         if args.action == "run":
             from pathlib import Path
@@ -1470,6 +1486,12 @@ def _codex_command(argv: list[str]) -> None:
             sys.exit(run_session(switcher, args.account, require_session=args.require_session,
                                  shared=args.shared, codex_args=codex_args,
                                  env=os.environ, cwd=Path.cwd()))
+        if args.action == "bench":
+            from ccswap.codex_bench import run as run_bench
+            from ccswap.codex_session import refuse_inherited_home
+
+            refuse_inherited_home(os.environ)
+            sys.exit(run_bench(CodexAccountSwitcher(debug=args.debug), args))
         switcher = CodexAccountSwitcher(debug=args.debug)
         if args.action == "check":
             from ccswap import codex_gate
