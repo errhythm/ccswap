@@ -2707,6 +2707,8 @@ class TestRunAutoResolve:
         )
         sw._account_kind.return_value = "oauth"
         sw._get_current_account.return_value = ("active@x.com", "org-1")
+        # The default login is the account the config names.
+        sw.live_login_account.side_effect = lambda labelled: labelled
 
         def fake_exec(self, claude_bin, claude_args, env):
             raise _ExecCalled(claude_bin, claude_args, env)
