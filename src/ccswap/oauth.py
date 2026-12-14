@@ -120,6 +120,24 @@ def credential_fingerprint(credentials: str) -> str | None:
     return "sha256-full:" + hashlib.sha256(credentials.encode()).hexdigest()
 
 
+def login_account_ids(credentials: str) -> tuple[str, str] | None:
+    """``(accountUuid, organizationUuid)`` a stored login carries, or ``None``
+    when it carries no account uuid.
+
+    Claude Code writes both into ``claudeAiOauth`` at sign-in and copies them
+    on refresh, so they say whose login this is without the network, and
+    still say it once the access token has expired. Older logins and setup
+    tokens have neither. The organisation is ``""`` when only the account is
+    recorded.
+    """
+    data = extract_oauth_data(credentials) if credentials else None
+    account = data.get("accountUuid") if data else None
+    if not isinstance(account, str) or not account.strip():
+        return None
+    org = data.get("organizationUuid")
+    return account.strip(), org.strip() if isinstance(org, str) else ""
+
+
 def access_token_fingerprint(credentials: str) -> str | None:
     """Hash of the access token alone: the part that rotates within a
     lineage, so a refused token and its replacement compare unequal."""
