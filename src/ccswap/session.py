@@ -270,6 +270,16 @@ AUTH_OVERRIDE_ENV_VARS = (
     "CLAUDE_CODE_API_KEY_FILE_DESCRIPTOR",
 )
 
+# Moves Claude Code's credential store, and only that, away from the config
+# home: while it is defined (even empty) the ``.credentials.json`` file and the
+# Keychain item resolve from it, not from ``CLAUDE_CONFIG_DIR`` (see
+# ``paths.get_credentials_path``). Claude Code exports it to the shells it
+# starts, so a `ccswap run N` typed inside a running claude inherits it, and a
+# claude started in a session profile would then read that other store's login
+# instead of the profile's own. It is dropped from the probe and launch env with
+# a warning. The same-account fast path keeps it.
+CREDENTIAL_STORE_ENV_VAR = "CLAUDE_SECURESTORAGE_CONFIG_DIR"
+
 # `claude auth status` is a local check (no API call) but spawns the full CLI.
 _AUTH_STATUS_TIMEOUT = 10.0
 
@@ -1093,8 +1103,14 @@ def _adds_nothing(target: Path, candidate: Path) -> bool:
 
 
 def _probe_env(session_dir: Path) -> dict[str, str]:
-    """Env for the auth-status probe: session config dir, auth overrides dropped."""
-    env = {k: v for k, v in os.environ.items() if k not in AUTH_OVERRIDE_ENV_VARS}
+    """Env for a claude that runs in a session profile.
+
+    Session config dir, with the auth overrides and the credential-store
+    override dropped. The auth-status probe and the launch both use it, so the
+    launch reads the store the probe validated: the profile's own.
+    """
+    dropped = {*AUTH_OVERRIDE_ENV_VARS, CREDENTIAL_STORE_ENV_VAR}
+    env = {k: v for k, v in os.environ.items() if k not in dropped}
     env["CLAUDE_CONFIG_DIR"] = str(session_dir)
     return env
 
@@ -1238,6 +1254,14 @@ class SessionManager:
                 f"override the selected account inside Claude Code.",
                 file=sys.stderr,
             )
+        # Defined, not truthy: an empty value selects the default login's store.
+        if CREDENTIAL_STORE_ENV_VAR in os.environ:
+            warning(
+                f"Ignoring {CREDENTIAL_STORE_ENV_VAR} for this session: it would "
+                "make Claude Code read its login from another credential store "
+                "than the selected account's profile.",
+                file=sys.stderr,
+            )
 
         session_dir, account_num, email = self.setup_session(
             identifier, share, requested_history, quiet=quiet
@@ -1249,11 +1273,7 @@ class SessionManager:
                 f"{muted('[session mode]')}",
                 file=sys.stderr,
             )
-        env = {
-            k: v for k, v in os.environ.items() if k not in AUTH_OVERRIDE_ENV_VARS
-        }
-        env["CLAUDE_CONFIG_DIR"] = str(session_dir)
-        self._exec(claude_bin, claude_args, env=env)
+        self._exec(claude_bin, claude_args, env=_probe_env(session_dir))
 
     def _history_on_the_fast_path(
         self, session_dir: Path, share_history: bool, *, quiet: bool = False
@@ -1341,9 +1361,7 @@ class SessionManager:
         A non-empty ``CLAUDE_SECURESTORAGE_CONFIG_DIR`` answers False too.
         Claude Code (2.1.322) then resolves its credential store from that
         value, and the plaintext half of this read does not follow it, so
-        an empty result would say nothing about the login claude uses. A
-        session launched instead would inherit the override and read that
-        same store, not its own profile.
+        an empty result would say nothing about the login claude uses.
         """
         from ccswap import oauth as _oauth
         from ccswap.credentials import looks_like_api_key

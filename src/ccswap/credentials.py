@@ -219,6 +219,16 @@ class ActiveCredentials(NamedTuple):
 # the only prefix it ever tests for; its API-key validation is charset-only).
 _OAUTH_TOKEN_PREFIXES = ("sk-ant-oat", "sk-ant-ort")
 
+# Prefix of a claude.ai session key: the browser's ``sessionKey`` cookie. Claude
+# Code cannot sign in with one, yet it starts with ``sk-ant-`` and carries no
+# OAuth prefix, so ``looks_like_api_key`` would take it for a managed API key.
+_SESSION_KEY_PREFIX = "sk-ant-sid"
+
+
+def looks_like_session_key(token: str | None) -> bool:
+    """Whether a pasted token is a claude.ai session key (``sk-ant-sid…``)."""
+    return bool(token) and token.strip().startswith(_SESSION_KEY_PREFIX)
+
 
 def looks_like_api_key(credentials: str | None) -> bool:
     """Whether a stored active credential is a raw managed API key vs OAuth JSON.

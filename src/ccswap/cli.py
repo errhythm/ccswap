@@ -68,6 +68,7 @@ _SUBCOMMAND_FLAGS = {
     "disable": "--disable-account",
     "enable": "--enable-account",
     "relogin": "--relogin-account",
+    "login": "--login",
     "export": "--export",
     "import": "--import",
     "import-usage": "--import-usage",
@@ -2748,6 +2749,7 @@ Commands:
   %(prog)s add                        add the current account
   %(prog)s add-token [TOKEN|-]        register a setup-token or API key
   %(prog)s remove <num|email>         remove an account
+  %(prog)s login                      sign in to an account and save it, without switching
   %(prog)s relogin <num|email>        renew a saved account's login without switching
   %(prog)s disable <num|email>        hold an account out of auto-rotation
   %(prog)s enable <num|email>         return a disabled account to rotation
@@ -2900,7 +2902,15 @@ The original flag spellings (%(prog)s --switch, %(prog)s --list, ...) keep worki
     parser.add_argument(
         "--alias",
         metavar="NAME",
-        help="Set a short display alias for the account (use with 'add')",
+        help="Set a short display alias for the account (use with 'add' or 'login')",
+    )
+    parser.add_argument(
+        "--browser",
+        action="store_true",
+        help=(
+            "With 'login': let Claude Code open the default browser, which "
+            "signs in the account that browser already holds"
+        ),
     )
     parser.add_argument(
         "--no-mouse",
@@ -2993,6 +3003,11 @@ The original flag spellings (%(prog)s --switch, %(prog)s --list, ...) keep worki
         help=argparse.SUPPRESS,
     )
     group.add_argument(
+        "--login",
+        action="store_true",
+        help=argparse.SUPPRESS,
+    )
+    group.add_argument(
         "--list",
         action="store_true",
         help=argparse.SUPPRESS,
@@ -3081,6 +3096,7 @@ The original flag spellings (%(prog)s --switch, %(prog)s --list, ...) keep worki
         or args.disable_account is not None
         or args.enable_account is not None
         or args.relogin_account is not None
+        or args.login
         or args.switch_to is not None
         or args.export is not None
         or args.import_ is not None
@@ -3143,14 +3159,17 @@ The original flag spellings (%(prog)s --switch, %(prog)s --list, ...) keep worki
     if args.slot is not None and not (args.add_account or args.add_token is not None):
         parser.error("--slot can only be used with 'add' or 'add-token'")
 
-    if args.email is not None and args.add_token is None:
-        parser.error("--email can only be used with 'add-token'")
+    if args.email is not None and not (args.add_token is not None or args.login):
+        parser.error("--email can only be used with 'add-token' or 'login'")
 
     if args.account is not None and not args.export:
         parser.error("--account can only be used with 'export'")
 
-    if args.alias is not None and not args.add_account:
-        parser.error("--alias can only be used with 'add'")
+    if args.alias is not None and not (args.add_account or args.login):
+        parser.error("--alias can only be used with 'add' or 'login'")
+
+    if args.browser and not args.login:
+        parser.error("--browser can only be used with 'login'")
 
     if args.force and not (args.import_ or args.switch_to):
         parser.error("--force can only be used with 'import' or 'switch <num|email>'")
@@ -3218,6 +3237,10 @@ The original flag spellings (%(prog)s --switch, %(prog)s --list, ...) keep worki
             switcher.set_account_disabled(args.enable_account, False)
         elif args.relogin_account is not None:
             switcher.relogin_account(args.relogin_account)
+        elif args.login:
+            switcher.login_account(
+                email=args.email, alias=args.alias, open_browser=args.browser
+            )
         elif args.list:
             payload = _list_dispatch(switcher, args)
         elif args.switch:
