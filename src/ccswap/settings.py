@@ -144,12 +144,15 @@ class UiSettings:
     mask: bool = False
     star_prompt: bool = True
     org_tag: str = "auto"
+    usage_bars: bool = True
     quota_display: QuotaDirection = QuotaDirection.USED
     quota_labels: QuotaLabels = QuotaLabels.LEFT
 
     @property
     def effective_quota_display(self) -> QuotaDisplay:
-        return QuotaDisplay(quota_display_override.get() or self.quota_display, self.quota_labels)
+        return QuotaDisplay(
+            quota_display_override.get() or self.quota_display, self.quota_labels, self.usage_bars
+        )
 
 
 @dataclass(frozen=True)
@@ -498,6 +501,10 @@ SETTING_SPECS: dict[str, SettingSpec] = {
         SettingSpec(
             "ui", "quotaLabels", "quota_labels", "choice", choices=tuple(QuotaLabels),
             help="Words to show after quota percentages: used, left, both, or none",
+        ),
+        SettingSpec(
+            "ui", "usageBars", "usage_bars", "bool",
+            help="Draw a coloured usage bar per window in list/status on a colour terminal",
         ),
         SettingSpec(
             "ui", "orgTag", "org_tag", "choice", choices=("auto", "on", "off"),
@@ -1201,6 +1208,13 @@ def load_ui_settings(backup_root: Path) -> UiSettings:
             star_prompt, default.star_prompt,
         )
         star_prompt = default.star_prompt
+    usage_bars = section.get("usageBars", default.usage_bars)
+    if not isinstance(usage_bars, bool):
+        _logger.warning(
+            "settings.json: ui.usageBars %r is not true or false; using %r",
+            usage_bars, default.usage_bars,
+        )
+        usage_bars = default.usage_bars
     org_tag = section.get("orgTag", default.org_tag)
     if org_tag not in SETTING_SPECS["ui.orgTag"].choices:
         _logger.warning(
@@ -1218,7 +1232,7 @@ def load_ui_settings(backup_root: Path) -> UiSettings:
         quota_labels = default.quota_labels
     return UiSettings(
         theme=theme, view=view, mask=mask, star_prompt=star_prompt,
-        org_tag=org_tag, quota_display=QuotaDirection(quota_display), quota_labels=QuotaLabels(quota_labels),
+        org_tag=org_tag, usage_bars=usage_bars, quota_display=QuotaDirection(quota_display), quota_labels=QuotaLabels(quota_labels),
     )
 
 

@@ -219,7 +219,7 @@ def _usage_rows(usage: dict, fetched_at: float | None = None, mode: QuotaDisplay
             # Pace only applies to weekly windows, never 5h (issue #125).
             marker = _pace_marker(w, fetched_at) if label != "5h" else ""
             # ``pct`` None (utilization unavailable) renders as ``?``, never 0%.
-            pct = mode.label(w.get("pct"), width=3)
+            pct = mode.cell(w.get("pct"), width=3)
             cell = oauth.fresh_reset_strings(w)
             if cell:
                 countdown, clock = cell
@@ -251,9 +251,9 @@ def _usage_rows(usage: dict, fetched_at: float | None = None, mode: QuotaDisplay
         cell = oauth.fresh_reset_strings(w)
         if cell:
             countdown, clock = cell
-            rows.append((w["name"], f"{mode.label(w['pct'], width=3)}   resets {clock:<12}  in {countdown}{marker}"))
+            rows.append((w["name"], f"{mode.cell(w['pct'], width=3)}   resets {clock:<12}  in {countdown}{marker}"))
         else:
-            rows.append((w["name"], f"{mode.label(w['pct'], width=3)}{marker}"))
+            rows.append((w["name"], f"{mode.cell(w['pct'], width=3)}{marker}"))
     rejected = usage.get("rejected")
     if isinstance(rejected, dict):
         # A refused header probe (setup-tokens): at its limit until it ends.
