@@ -1773,3 +1773,38 @@ def test_stopped_supervisor_cannot_leave_stubborn_billable_jobs_running(temp_hom
         for p in recorded_pids:
             with contextlib.suppress(OSError):
                 os.kill(p, signal.SIGKILL)
+
+
+@pytest.mark.parametrize("raw", [False, True])
+def test_guardian_hands_off_and_restores_foreground_terminal(raw):
+    # Acquire a controlling terminal in a new session, never on pytest's own tty.
+    child = textwrap.dedent("""
+        import os, sys, tty
+        if sys.argv[1] == "True":
+            tty.setraw(0)
+        print("ready", flush=True)
+        assert sys.stdin.readline() == "hello\\n"
+        assert os.tcgetpgrp(0) == os.getpgrp()
+    """)
+    supervisor = textwrap.dedent("""
+        import fcntl, os, subprocess, sys, termios
+        master, slave = os.openpty()
+        fcntl.ioctl(slave, termios.TIOCSCTTY, 0)
+        read_fd, write_fd = os.pipe()
+        with subprocess.Popen(
+            [sys.executable, "-I", "-c", sys.argv[1], str(read_fd), "3", "0.1",
+             sys.executable, "-I", "-c", sys.argv[2], sys.argv[3]],
+            stdin=slave, stdout=subprocess.PIPE, pass_fds=(read_fd,), process_group=0,
+        ) as guardian:
+            os.close(read_fd)
+            assert guardian.stdout.readline().strip() == b"ready"
+            os.write(master, b"hello\\n")
+            assert guardian.wait(timeout=5) == 0
+            assert os.tcgetpgrp(slave) == os.getpgrp()
+    """)
+    subprocess.run(
+        [sys.executable, "-I", "-c", supervisor, gc._CHILD_GUARDIAN_CODE, child, str(raw)],
+        start_new_session=True,
+        timeout=10,
+        check=True,
+    )

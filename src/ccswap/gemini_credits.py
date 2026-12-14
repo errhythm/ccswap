@@ -223,8 +223,30 @@ def _terminate_tree(initial_sig):
     if _pgid_alive():
         _kill_group(signal.SIGKILL)
 
+previous_fg = None
 last_beat = time.monotonic()
 try:
+    # Only borrow the terminal from our foreground supervisor. A background
+    # command must never take it from the shell or another foreground job.
+    if os.isatty(0):
+        try:
+            foreground = os.tcgetpgrp(0)
+            supervisor = os.getpgid(os.getppid())
+        except OSError:
+            pass  # stdin may be a tty without being our controlling terminal
+        else:
+            if foreground == supervisor:
+                # The guardian is in a separate background process group.
+                signal.signal(signal.SIGTTOU, signal.SIG_IGN)
+                try:
+                    os.tcsetpgrp(0, pgid)
+                except OSError:
+                    if proc.poll() is None:
+                        raise
+                else:
+                    previous_fg = foreground
+                    # A fast child may already be stopped on its first read.
+                    _kill_group(signal.SIGCONT)
     while True:
         rc = proc.poll()
         if rc is not None:
@@ -261,6 +283,10 @@ finally:
         os.close(read_fd)
     if proc.poll() is None:
         _terminate_tree(signal.SIGTERM)
+    if previous_fg is not None:
+        with contextlib.suppress(OSError):
+            if os.tcgetpgrp(0) == pgid:
+                os.tcsetpgrp(0, previous_fg)
 """.strip()
 # Anything shaped like a Google API key, scrubbed from any text we keep.
 _GOOGLE_KEY_SHAPE_RE = re.compile(r"AIza[0-9A-Za-z_\-]{20,}")
