@@ -5000,6 +5000,232 @@ class ClaudeAccountSwitcher:
         self._logger.info(f"Renewed the login for account {account_num}: {email}")
         print(f"{accent('Renewed the login')} for Account {account_num} ({email}).")
 
+    @staticmethod
+    def _stdin_can_carry_code(fd: int = 0) -> bool:
+        """Whether a person or a program can still write the sign-in code into ``fd``.
+
+        A terminal, a pipe or a socket can. A closed descriptor, the null device
+        and a file cannot, and Claude Code goes on waiting after such input ends.
+        shortcut: on Windows ``isatty`` is true for ``NUL`` too, so a NUL stdin
+        still waits; ask the console (GetConsoleMode) if that ever matters.
+        """
+        import stat
+
+        try:
+            if os.isatty(fd):
+                return True
+            mode = os.fstat(fd).st_mode
+        except (OSError, ValueError):
+            return False
+        return stat.S_ISFIFO(mode) or stat.S_ISSOCK(mode)
+
+    def login_account(
+        self,
+        *,
+        email: str | None = None,
+        alias: str | None = None,
+        open_browser: bool = False,
+    ) -> None:
+        """Add an account by signing in through Claude Code in a scratch profile.
+
+        Like :meth:`relogin_account`, ``claude auth login`` runs in a throwaway
+        ``CLAUDE_CONFIG_DIR`` under the backup dir, so the live login is never
+        touched. The slot follows from the account that came back:
+
+        - An account with no slot gets the next one. It is stored, not activated.
+        - A saved account that is not the live login gets the new login over its
+          slot; its alias, flags and position are kept.
+        - The live login keeps its own login (Claude Code owns it), and a live
+          login with no slot is left to ``ccswap add``.
+
+        Without ``open_browser`` Claude Code is kept from opening the browser
+        (``BROWSER=true``): a browser already signed in to claude.ai would sign
+        in that account without asking. The person opens the printed link and
+        pastes back the code, so input that cannot carry it is refused first.
+        """
+        import subprocess
+        import tempfile
+
+        from ccswap.session import (
+            AUTH_OVERRIDE_ENV_VARS,
+            CREDENTIAL_STORE_ENV_VAR,
+            delete_macos_keychain_entry,
+            read_config_dir_credentials,
+        )
+
+        self._refuse_session_shell()
+        if email is not None and not self._validate_email(email):
+            raise ValidationError(f"Invalid email format: {email}")
+        if alias is not None:
+            try:
+                alias = normalize_alias(alias)
+            except ValueError as e:
+                raise ValidationError(str(e)) from e
+        if not open_browser and not self._stdin_can_carry_code():
+            raise ValidationError(
+                "There is nowhere to paste the sign-in code: standard input is "
+                "not a terminal or a pipe. Run ccswap login in a terminal, or "
+                "add --browser to finish in the default browser (one already "
+                "signed in to claude.ai signs in that account)."
+            )
+        claude = shutil.which("claude")
+        if not claude:
+            raise ConfigError("Claude Code (`claude`) is not on the PATH")
+
+        self._setup_directories()
+        self._init_sequence_file()
+        self._migrate_org_fields()
+        profile = Path(tempfile.mkdtemp(prefix="login-", dir=self.backup_dir))
+        try:
+            dropped = {
+                *AUTH_OVERRIDE_ENV_VARS,
+                # The Keychain entry must follow the throwaway profile.
+                CREDENTIAL_STORE_ENV_VAR,
+                # Would be spent instead of opening a sign-in.
+                "CLAUDE_CODE_OAUTH_REFRESH_TOKEN",
+            }
+            env = {k: v for k, v in os.environ.items() if k not in dropped}
+            env["CLAUDE_CONFIG_DIR"] = str(profile)
+            # The sign-in's logout step clears this store, which the config dir does not move.
+            env["ANTHROPIC_CONFIG_DIR"] = str(profile / "anthropic")
+            if open_browser:
+                print("Sign in in the browser window Claude Code opens.")
+            else:
+                env["BROWSER"] = "true"  # Claude Code reads this as "no browser"
+                print(
+                    "Open the link below in a browser window where you can sign "
+                    "in as the account to add, then paste the code it shows here."
+                )
+                print(dimmed(
+                    "A window already signed in to claude.ai uses that account "
+                    "without asking. Use a private window for a different one."
+                ))
+            # Claude Code writes to the same output; ours must come out first.
+            if sys.stdout is not None:
+                sys.stdout.flush()
+            argv = [claude, "auth", "login"] + (["--email", email] if email else [])
+            try:
+                result = subprocess.run(argv, env=env, cwd=profile)
+            except KeyboardInterrupt:
+                print(dimmed("Sign-in cancelled. Nothing was changed."))
+                return
+            if result.returncode != 0:
+                raise ConfigError(
+                    f"`claude auth login` exited with {result.returncode}. "
+                    "Nothing was changed."
+                )
+            config = self._read_json(profile / ".claude.json") or {}
+            account = config.get("oauthAccount")
+            if not isinstance(account, dict) or not account.get("emailAddress"):
+                raise CredentialReadError(
+                    "Claude Code finished the sign-in without recording an "
+                    "account. Nothing was changed."
+                )
+            new_email = account["emailAddress"]
+            org_uuid = account.get("organizationUuid") or ""
+            org_name = account.get("organizationName") or ""
+            account_uuid = account.get("accountUuid") or ""
+            # Claude Code saves a macOS login to the Keychain even when
+            # ccswap's own backend is the file; the profile is new, so no stale seed.
+            creds = read_config_dir_credentials(
+                str(profile), strict_keychain=self._store._keychain_platform(),
+                use_keychain=self.platform == Platform.MACOS,
+            )
+        finally:
+            delete_macos_keychain_entry(profile)
+            shutil.rmtree(profile, ignore_errors=True)
+
+        tag = self._get_display_tag(new_email, org_name, org_uuid)
+        who = f"{new_email} {muted(f'[{tag}]')}"
+        if email is not None and new_email.lower() != email.lower():
+            raise ValidationError(
+                f"You signed in as {new_email} [{tag}], not {email}. Nothing "
+                "was changed."
+            )
+        oauth_data = oauth.extract_oauth_data(creds) if creds else None
+        if not oauth_data or not oauth_data.get("refreshToken"):
+            raise CredentialReadError(
+                f"Claude Code finished the sign-in for {new_email} but stored no "
+                "subscription login (a Console sign-in stores an API key "
+                "instead). Nothing was changed."
+            )
+        creds = self._reject_foreign_credential_capture(
+            creds, new_email, org_uuid, account_uuid
+        )
+
+        identity = (new_email, org_uuid)
+        with FileLock(self.lock_file):
+            # Read under the lock: a slot added, removed or switched to while the
+            # browser was open is seen as it is now.
+            data = self._get_sequence_data() or {}
+            accounts = data.setdefault("accounts", {})
+            slot = self._find_account_slot(data, new_email, org_uuid)
+            stored_uuid = (accounts[slot].get("uuid") or "") if slot else ""
+            if stored_uuid and account_uuid and stored_uuid != account_uuid:
+                raise ValidationError(
+                    f"You signed in as {new_email} [{tag}], but Account {slot} "
+                    "stores a different account under the same address and "
+                    "organization. Nothing was changed. If that account no "
+                    f"longer exists, run `ccswap remove {slot}`, then `ccswap login`."
+                )
+            if self._live_identity_matches(new_email, org_uuid):
+                if slot is None:
+                    print(
+                        f"{who} is the account Claude Code is signed in as now. "
+                        "Nothing was changed. Save it with: ccswap add"
+                    )
+                else:
+                    print(
+                        f"{who} is Account {slot}, the account Claude Code is "
+                        "using. Its login was kept and the new sign-in was not "
+                        f"saved. To renew it, run /login in Claude Code as "
+                        f"{new_email}, then `ccswap add`."
+                    )
+                return
+            account_num = slot or str(self._get_next_account_number())
+            if alias is not None:
+                conflict = self._alias_in_use(alias, exclude_num=account_num)
+                if conflict is not None:
+                    raise ValidationError(
+                        f"Alias '{alias}' is already used by account {conflict}"
+                    )
+            self._write_account_config(
+                account_num, new_email, json.dumps({"oauthAccount": account})
+            )
+            self._write_account_credentials(account_num, new_email, creds)
+            if slot is None:
+                accounts[account_num] = {
+                    "email": new_email,
+                    "uuid": account_uuid,
+                    "organizationUuid": org_uuid,
+                    "organizationName": org_name,
+                    "added": get_timestamp(),
+                }
+                sequence = data.setdefault("sequence", [])
+                if int(account_num) not in sequence:
+                    sequence.append(int(account_num))
+                    sequence.sort()
+            elif not stored_uuid and account_uuid:
+                accounts[account_num]["uuid"] = account_uuid
+            if alias is not None:
+                accounts[account_num]["alias"] = alias
+            data["lastUpdated"] = get_timestamp()
+            self._write_json(self.sequence_file, data)
+            self._usage_store.clear_dead_token([account_num], {account_num: identity})
+
+        if slot is None:
+            self._logger.info(
+                f"Added account {account_num} by sign-in: {new_email} "
+                f"(org: {org_uuid or 'personal'})"
+            )
+            print(f"{accent('Added')} Account {account_num}: {who}")
+            print(dimmed(f"To use this account: ccswap switch {account_num}"))
+        else:
+            self._logger.info(
+                f"Stored a new login for account {account_num} by sign-in: {new_email}"
+            )
+            print(f"{accent('Renewed the login')} for Account {account_num} ({who}).")
+
     def add_account_from_token(
         self,
         token: str,

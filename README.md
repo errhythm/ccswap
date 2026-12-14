@@ -46,6 +46,8 @@ uv tool install ccswap     # or: pipx install ccswap
 ccswap add
 # Log in with the next account, then:
 ccswap add
+# Or add an account without leaving the current login (paste the code back):
+ccswap login
 
 ccswap list       # every account's usage and reset times
 ccswap switch 2   # or: ccswap switch --strategy best
