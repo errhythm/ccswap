@@ -292,6 +292,8 @@ class TestCliShouldProbe:
     def test_run_subcommand_never_probes(self):
         # `run` execs a child that takes over the terminal.
         assert appearance.cli_should_probe(["run", "2"], colors_enabled=True) is False
+        assert appearance.cli_should_probe(["rc", "2"], colors_enabled=True) is False
+        assert appearance.cli_should_probe(["remote-control", "2"], colors_enabled=True) is False
         assert appearance.cli_should_probe(["claude", "run", "2"], colors_enabled=True) is False
         assert appearance.cli_should_probe(["codex", "run", "2"], colors_enabled=True) is False
         assert appearance.cli_should_probe(["claude", "list"], colors_enabled=True) is True

@@ -869,6 +869,26 @@ class TestRunCommand:
         calls = self._dispatch(["run", "2", "--quiet"])
         assert ("run", "2", [], True, None, False, True) in calls
 
+    @pytest.mark.parametrize("argv, identifier, claude_args", [
+        (["2"], "2", ["remote-control"]),
+        (["a@b.c", "laptop"], "a@b.c", ["remote-control", "--name", "laptop"]),
+        (["2", "-n", "laptop", "-w", "-c"], "2",
+         ["remote-control", "--name", "laptop", "--continue", "--spawn", "worktree"]),
+        (["2", "--capacity", "4"], "2", ["remote-control", "--capacity", "4"]),
+        (["2", "laptop", "--spawn", "worktree", "--", "-d"], "2",
+         ["remote-control", "--name", "laptop", "--spawn", "worktree", "-d"]),
+    ])
+    @pytest.mark.parametrize("verb", ["rc", "remote-control"])
+    def test_rc_is_run_with_remote_control_in_front(self, verb, argv, identifier, claude_args):
+        calls = self._dispatch([verb, *argv])
+        assert ("run", identifier, claude_args, True, None, False, False) in calls
+
+    def test_rc_rejects_a_name_given_twice_and_extra_positionals(self):
+        for argv in (["rc", "2", "x", "-n", "y"], ["rc", "2", "x", "y"]):
+            with pytest.raises(SystemExit) as excinfo:
+                self._dispatch(argv)
+            assert excinfo.value.code == 2
+
     def test_run_by_email(self):
         calls = self._dispatch(["run", "user@example.com"])
         assert ("run", "user@example.com", [], True, None, False, False) in calls
