@@ -2224,6 +2224,49 @@ class TestRunLaunchesTheAccountItResolved:
 
         assert _profiles(switcher) == []
 
+    def test_a_swap_after_setup_session_stops_the_launch(
+        self, one_email_two_accounts, capture_exec, auth_status_reads_profile,
+        gate, monkeypatch,
+    ):
+        """setup_session can return from its unlocked reuse check; a swap
+        landing before the exec must still stop the launch."""
+        switcher = one_email_two_accounts
+        manager = SessionManager(switcher)
+        setup = SessionManager.setup_session
+
+        def setup_then_swap(self, *args, **kwargs):
+            result = setup(self, *args, **kwargs)
+            _swap(switcher)
+            return result
+
+        monkeypatch.setattr(SessionManager, "setup_session", setup_then_swap)
+
+        with pytest.raises(SessionError, match=RETRY):
+            manager.run("2", [])
+
+    def test_a_launch_reserves_its_slot_against_swap_and_move(
+        self, two_accounts, capture_exec, auth_status_reads_profile, gate,
+    ):
+        manager = SessionManager(two_accounts)
+        with pytest.raises(_ExecCalled):
+            manager.run("2", [])
+        backup = two_accounts.backup_dir
+        assert session_mod.launch_reserved_pids(backup, ACCOUNT_NUM) == [os.getpid()]
+
+        with pytest.raises(SessionError, match="being launched"):
+            _swap(two_accounts)
+        with pytest.raises(SessionError, match="being launched"):
+            _move(two_accounts)
+
+    def test_a_reservation_ends_with_its_process(self, two_accounts):
+        import subprocess
+
+        done = subprocess.Popen([sys.executable, "-c", ""])
+        done.wait()
+        session_mod.reserve_launch(two_accounts.backup_dir, ACCOUNT_NUM, done.pid)
+        assert session_mod.launch_reserved_pids(two_accounts.backup_dir, ACCOUNT_NUM) == []
+        _swap(two_accounts)  # not refused
+
     def test_slot_vacated_before_the_bootstrap_lock(
         self, two_accounts, capture_exec, auth_status_reads_profile, gate
     ):

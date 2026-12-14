@@ -2448,6 +2448,7 @@ class TestRunAutoResolve:
     def _fake_switcher(self, backup, seq):
         sw = MagicMock()
         sw.backup_dir = backup
+        sw.lock_file = backup / ".lock"  # run() takes it before the exec
         sw._get_sequence_data_migrated.return_value = seq
         # Use the real resolvers, not MagicMock auto-attrs.
         sw._find_account_slot = ClaudeAccountSwitcher._find_account_slot

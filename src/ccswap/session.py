@@ -686,6 +686,66 @@ def _record_launch_lease(backup_dir: Path, slot: str, now: float) -> None:
     atomic_write_json(lease_path, pruned)
 
 
+_LAUNCH_RESERVATION_TTL_S = 15.0
+
+
+def _launch_reservations_path(backup_dir: Path) -> Path:
+    return backup_dir / "sessions" / ".launch-reservations.json"
+
+
+def reserve_launch(backup_dir: Path, slot: str, pid: int) -> None:
+    """Hold ``slot`` for a launch about to exec claude into its profile.
+
+    The caller holds ``switcher.lock_file`` and has just checked that the slot
+    still holds the launch's account. Swap and move check the reservation
+    under that lock (:func:`launch_reserved_pids`), so between this write and
+    claude's own session record no swap or move can relocate the profile.
+    """
+    from ccswap.process_detection import is_pid_alive
+
+    now = time.time()
+    path = _launch_reservations_path(backup_dir)
+    _mkdir_private(path.parent)
+    try:
+        raw = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        raw = []
+    kept = [
+        e for e in (raw if isinstance(raw, list) else [])
+        if isinstance(e, dict)
+        and isinstance(e.get("pid"), int)
+        and isinstance(e.get("ts"), (int, float))
+        and now - float(e["ts"]) < _LAUNCH_RESERVATION_TTL_S
+        and is_pid_alive(e["pid"])
+    ]
+    kept.append({"slot": slot, "pid": pid, "ts": now})
+    atomic_write_json(path, kept)
+
+
+def launch_reserved_pids(backup_dir: Path, slot: str) -> list[int]:
+    """PIDs of launches still holding ``slot``: unexpired, process alive.
+
+    shortcut: a launch slower than 15 s from reservation to claude's session
+    record is unguarded after that; raise the TTL if launches get that slow.
+    """
+    from ccswap.process_detection import is_pid_alive
+
+    now = time.time()
+    try:
+        raw = json.loads(_launch_reservations_path(backup_dir).read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return []
+    return [
+        e["pid"] for e in (raw if isinstance(raw, list) else [])
+        if isinstance(e, dict)
+        and e.get("slot") == slot
+        and isinstance(e.get("pid"), int)
+        and isinstance(e.get("ts"), (int, float))
+        and now - float(e["ts"]) < _LAUNCH_RESERVATION_TTL_S
+        and is_pid_alive(e["pid"])
+    ]
+
+
 def _unexpired_usage_floor(last_good: dict) -> dict | None:
     """Return unexpired windows from ``last_good`` as a monotone lower bound.
 
@@ -1282,6 +1342,13 @@ class SessionManager:
             identifier, share, requested_history, quiet=quiet,
             expected_identity=identity,
         )
+        # setup_session's last check of the slot can run without the lock (its
+        # reuse path), and a swap or move before the exec would hand this
+        # launch another account's profile: check once more and reserve the
+        # slot under the lock that swap and move take.
+        with FileLock(self.switcher.lock_file, timeout=_BOOTSTRAP_LOCK_TIMEOUT):
+            self._resolve_expecting(account_num, identity)
+            reserve_launch(self.switcher.backup_dir, account_num, os.getpid())
 
         if not quiet:
             print(

@@ -622,6 +622,19 @@ class _StrandedSuccessors:
         return self._marks() == other
 
 
+def _is_windows_console(fd: int) -> bool:
+    """Whether ``fd`` is a Windows console: GetConsoleMode fails for NUL."""
+    try:
+        import ctypes
+        import msvcrt
+
+        mode = ctypes.c_ulong()
+        handle = msvcrt.get_osfhandle(fd)  # type: ignore[attr-defined]
+        return bool(ctypes.windll.kernel32.GetConsoleMode(handle, ctypes.byref(mode)))  # type: ignore[attr-defined]
+    except Exception:
+        return False
+
+
 class ClaudeAccountSwitcher:
     """Multi-account switcher for Claude Code."""
 
@@ -1716,6 +1729,21 @@ class ClaudeAccountSwitcher:
             )
         consume_lock.release()
 
+    def _ensure_no_launch_reserved(self, account_num: str, action: str) -> None:
+        """Refuse a swap or move while a `ccswap run` is about to exec claude
+        into the slot's profile. The caller holds ``self.lock_file``, under
+        which the launch checked the slot and reserved it
+        (:func:`ccswap.session.reserve_launch`)."""
+        from ccswap.session import launch_reserved_pids
+
+        pids = launch_reserved_pids(self.backup_dir, account_num)
+        if pids:
+            raise SessionError(
+                f"Account-{account_num} is being launched by `ccswap run` "
+                f"(PID {', '.join(map(str, pids))}). Nothing was changed; "
+                f"retry {action} in a moment."
+            )
+
     def _swap_accounts_locked(self, first: str, second: str) -> tuple[str, str]:
         """Body of :meth:`swap_accounts`; the caller holds ``self.lock_file``.
 
@@ -1753,6 +1781,8 @@ class ClaudeAccountSwitcher:
         self._ensure_no_live_session(num_b, email_b, "--swap-accounts")
         self._ensure_no_refresh_in_flight(num_a, "--swap-accounts")
         self._ensure_no_refresh_in_flight(num_b, "--swap-accounts")
+        self._ensure_no_launch_reserved(num_a, "--swap-accounts")
+        self._ensure_no_launch_reserved(num_b, "--swap-accounts")
 
         # A profile that rotated past its backup advances the backup first:
         # the backup is what moves, and the profile's Keychain item is deleted
@@ -2214,6 +2244,7 @@ class ClaudeAccountSwitcher:
         # pull state out from under a running process.
         self._ensure_no_live_session(num_src, email, "--move-account")
         self._ensure_no_refresh_in_flight(num_src, "--move-account")
+        self._ensure_no_launch_reserved(num_src, "--move-account")
 
         # Same as swap: the backup is what moves, and the profile's Keychain
         # item is deleted with the old slot key, so a profile that rotated
@@ -4149,6 +4180,13 @@ class ClaudeAccountSwitcher:
             oauth_account.get("accountUuid", "") or "",
         )
 
+    def _account_in_use(self) -> tuple[str, str] | None:
+        """(email, org) of the account whose login is live: the live login
+        decides, and the ``.claude.json`` label only fills in when the login
+        names no saved account (unsaved, or the store can't be read)."""
+        label = self._get_current_account()
+        return self.live_login_account(label) or label
+
     def _live_identity_matches(self, email: str, org_uuid: str) -> bool:
         """Whether the live config identity is (email, org_uuid) right now.
 
@@ -5223,8 +5261,7 @@ class ClaudeAccountSwitcher:
                 f"Replace it with `ccswap add-token --slot {account_num}`."
             )
         slot_uuid = (self._get_sequence_data() or {}).get("accounts", {}).get(account_num, {}).get("uuid", "")
-        live = self._get_current_identity_triple()
-        if live is not None and (live[0], live[1]) == (email, org_uuid):
+        if self._account_in_use() == (email, org_uuid or ""):
             raise ConfigError(
                 f"Account {account_num} is the active login. Run /login in "
                 f"Claude Code as {email}, then `ccswap add`."
@@ -5276,7 +5313,7 @@ class ClaudeAccountSwitcher:
                     )
                 # Switched to meanwhile: the old login is live, and the next
                 # switch away would write it back over this one.
-                if self._live_identity_matches(email, org_uuid):
+                if self._account_in_use() == (email, org_uuid or ""):
                     raise ConfigError(
                         f"Account {account_num} became the active login during the "
                         f"sign-in. Nothing was saved; run /login in Claude Code as "
@@ -5298,14 +5335,13 @@ class ClaudeAccountSwitcher:
 
         A terminal, a pipe or a socket can. A closed descriptor, the null device
         and a file cannot, and Claude Code goes on waiting after such input ends.
-        shortcut: on Windows ``isatty`` is true for ``NUL`` too, so a NUL stdin
-        still waits; ask the console (GetConsoleMode) if that ever matters.
         """
         import stat
 
         try:
             if os.isatty(fd):
-                return True
+                # Windows calls NUL a tty too; only a real console has a mode.
+                return sys.platform != "win32" or _is_windows_console(fd)
             mode = os.fstat(fd).st_mode
         except (OSError, ValueError):
             return False
@@ -5460,7 +5496,7 @@ class ClaudeAccountSwitcher:
                     "organization. Nothing was changed. If that account no "
                     f"longer exists, run `ccswap remove {slot}`, then `ccswap login`."
                 )
-            if self._live_identity_matches(new_email, org_uuid):
+            if self._account_in_use() == (new_email, org_uuid or ""):
                 if slot is None:
                     print(
                         f"{who} is the account Claude Code is signed in as now. "

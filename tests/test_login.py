@@ -138,6 +138,21 @@ def test_the_active_account_keeps_its_login(switcher, capsys):
     assert "Its login was kept" in capsys.readouterr().out
 
 
+def test_the_live_login_not_the_label_decides_which_account_is_in_use(switcher, capsys):
+    # .claude.json names slot 1, but the live login is slot 2's.
+    with patch.object(
+        ClaudeAccountSwitcher, "live_login_account", return_value=("old@x.com", ORG)
+    ):
+        run, _ = _sign_in_as("live@x.com")
+        _login(switcher, run, owner=_owner("live@x.com"))
+        assert switcher._read_account_credentials("1", "live@x.com") == _creds("new")
+
+        run, _ = _sign_in_as("old@x.com")
+        _login(switcher, run, owner=_owner("old@x.com"))
+        assert switcher._read_account_credentials("2", "old@x.com") == _creds("old-2")
+        assert "Its login was kept" in capsys.readouterr().out
+
+
 def test_an_unsaved_live_login_is_left_to_add(switcher, temp_home, capsys):
     (temp_home / ".claude.json").write_text(json.dumps({
         "oauthAccount": {"emailAddress": "solo@x.com", "organizationUuid": ORG},
