@@ -8462,9 +8462,11 @@ class ClaudeAccountSwitcher:
           here would destroy this slot's only refresh token (issue #117's
           poisoning). Preserved in a safety copy, never written into any
           slot: identity proves ownership, not generation freshness.
-        - ``"foreign-synced"`` — resolved to another managed slot whose
-          stored backup already holds this exact lineage; nothing needs
-          preserving, nothing may be written.
+        - ``"foreign-synced"`` — another slot's stored backup already holds
+          this exact lineage: either the identity resolved to that slot, or
+          it could not be resolved and the backups were compared instead
+          (:meth:`_verdict_without_identity`). Nothing needs preserving,
+          nothing may be written.
         - ``"wiped"``          — an OAuth blob whose token fields are all
           empty: Claude Code's ``invalid_grant`` reaction empties
           ``accessToken``/``refreshToken`` in place, keeping the wrapper and
@@ -8511,8 +8513,9 @@ class ClaudeAccountSwitcher:
           or was only *partially* established: a response missing email or
           organization matching nothing is indistinguishable from schema
           drift, and preserve-and-skip on drift would silently recreate the
-          fail-closed behavior this design forbids. The caller falls back to
-          the exact pre-fix backup: the identity oracle is advisory, and
+          fail-closed behavior this design forbids. Returned only when no
+          other slot's stored backup holds the lineage either. The caller
+          falls back to the exact pre-fix backup: the identity oracle is advisory, and
           endpoint state must never change switch behavior beyond skipping
           the extra safety.
         """
@@ -8627,7 +8630,9 @@ class ClaudeAccountSwitcher:
             # any other oracle degradation, not preserve-and-skip.
             if r_email and resolved.get("organizationUuid") is not None:
                 return ("alien", None)
-            return ("unresolved", None)
+            return self._verdict_without_identity(
+                current_account, original_creds, data
+            )
         # A cross-slot attribution must be uuid-positive: an email+org match
         # against a slot with no recorded uuid (add-token placeholder) is not
         # evidence enough to name that slot in user output — treat as alien.
@@ -8695,9 +8700,47 @@ class ClaudeAccountSwitcher:
             if self._slot_supersedes_live(backup, original_creds):
                 return ("own-superseded", None)
             return ("own-rotated", None)
+        kind, slot = self._verdict_without_identity(
+            current_account, original_creds, data
+        )
         own = data.get("accounts", {}).get(current_account, {})
-        if ids and self._login_ids_fit_slot(own, *ids) is False:
+        if (
+            kind == "unresolved"
+            and ids
+            and self._login_ids_fit_slot(own, *ids) is False
+        ):
             return ("alien", None)
+        return (kind, slot)
+
+    def _verdict_without_identity(
+        self, current_account: str, original_creds: str, data: dict
+    ) -> tuple[str, str | None]:
+        """The verdict when the live credential's owner could not be
+        resolved: ``"foreign-synced"`` when another slot's stored backup
+        already holds it, else ``"unresolved"``.
+
+        ``~/.claude.json`` can name one slot while the live store holds
+        another's login (Claude Code can rewrite ``oauthAccount`` from the
+        token its process holds). Backing the login up into the labelled
+        slot would replace that slot's own login with a second copy of one
+        another slot already stores.
+
+        Reached only after the outgoing slot's own backup was compared and
+        differs. Compared by bytes or refresh-token lineage. A match says
+        where the login is stored, not whose it is, so it is consulted only
+        when the lookup gave no answer. An absent or unreadable backup is no
+        match.
+        """
+        fingerprint = oauth.credential_fingerprint(original_creds)
+        for num, account in data.get("accounts", {}).items():
+            if num == current_account:
+                continue
+            stored = self._read_account_credentials(num, account.get("email", ""))
+            if stored and (
+                stored == original_creds
+                or oauth.credential_fingerprint(stored) == fingerprint
+            ):
+                return ("foreign-synced", num)
         return ("unresolved", None)
 
     def _stash_live_credential(
@@ -9349,9 +9392,9 @@ class ClaudeAccountSwitcher:
                     else:
                         warnings_out.append(msg)
                 elif kind == "foreign-synced":
-                    # Another managed account's bytes, and that slot already
-                    # holds this lineage — nothing needs preserving, nothing
-                    # may be written.
+                    # Another slot's stored backup already holds this
+                    # lineage — nothing needs preserving, nothing may be
+                    # written.
                     msg = (
                         "Credential ownership mismatch detected. The live "
                         f"credential already matches Account-{foreign_slot}'s "
