@@ -54,6 +54,7 @@ from ccswap.credentials import (  # noqa: F401  (constants re-exported for migra
     ActiveCredentials,
     CredentialStore,
     looks_like_api_key,
+    looks_like_session_key,
     merge_shared_credential_fields,
     shared_credential_fields,
 )
@@ -5001,7 +5002,8 @@ class ClaudeAccountSwitcher:
         family (``sk-ant-api03-…``, ``sk-ant-usr-…``, …) is a managed API key
         (stored raw, activated on Claude Code's API-key auth axis); an OAuth-prefixed
         ``sk-ant-oat…`` token — or anything else — is treated as an OAuth
-        setup-token. No Anthropic API calls are made.
+        setup-token. A claude.ai session key (``sk-ant-sid…``) is refused: Claude
+        Code cannot sign in with one. No Anthropic API calls are made.
 
         Args:
             token: Raw OAuth setup-token or ``sk-ant-…`` API key, or ``"-"`` to read
@@ -5028,6 +5030,13 @@ class ClaudeAccountSwitcher:
         token = token.strip()
         if not token:
             raise ValidationError("Token cannot be empty")
+        if looks_like_session_key(token):
+            raise ValidationError(
+                "This is a claude.ai session key (sk-ant-sid...), the browser's "
+                "login cookie, and Claude Code cannot sign in with it. Use "
+                "'ccswap login' to add the account through the browser, or "
+                "'claude setup-token' for a token add-token accepts."
+            )
 
         is_api_key = looks_like_api_key(token)
 
