@@ -1808,3 +1808,783 @@ def test_guardian_hands_off_and_restores_foreground_terminal(raw):
         timeout=10,
         check=True,
     )
+
+
+# ----------------------------------------------------------------------
+# Maintainer review regressions on a5c81865
+# ----------------------------------------------------------------------
+
+
+@pytest.mark.parametrize("stop_children", [False, True])
+def test_guardian_abrupt_death_cleans_owned_child_group_including_stopped_children(
+    temp_home, tmp_path, stop_children
+):
+    sw = _switcher(FakeProber((200, OK_200)))
+    _enroll(sw, tmp_path, "a", KEY_A)
+    sw.credit_keys.probe("a")
+
+    tag = "stopped" if stop_children else "running"
+    pids_file = tmp_path / f"guardian-loss-{tag}.json"
+    stubborn = tmp_path / "bin" / f"stubborn-guardian-loss-{tag}"
+    stubborn.parent.mkdir(parents=True, exist_ok=True)
+    stubborn.write_text(
+        f"#!{sys.executable}\n"
+        + textwrap.dedent(
+            f"""
+            import json, os, signal, subprocess, sys, time
+            from pathlib import Path
+            signal.signal(signal.SIGTERM, signal.SIG_IGN)
+            signal.signal(signal.SIGHUP, signal.SIG_IGN)
+            grandchild = subprocess.Popen(
+                [
+                    sys.executable,
+                    "-c",
+                    "import signal, time; signal.signal(signal.SIGTERM, signal.SIG_IGN); signal.signal(signal.SIGHUP, signal.SIG_IGN); time.sleep(60)",
+                ]
+            )
+            Path({str(pids_file)!r}).write_text(
+                json.dumps({{"guardian": os.getppid(), "child": os.getpid(), "grandchild": grandchild.pid}})
+            )
+            time.sleep(60)
+            """
+        ),
+        encoding="utf-8",
+    )
+    stubborn.chmod(0o755)
+
+    runner = tmp_path / f"sup-guardian-loss-{tag}.py"
+    runner.write_text(
+        textwrap.dedent(
+            f"""
+            import sys
+            from ccswap import gemini_credits as gc
+            from ccswap.opencode_ultra import OpenCodeUltraAccountSwitcher
+            gc.WATCH_INTERVAL_S = 0.25
+            gc.WATCH_HEARTBEAT_S = 0.08
+            gc.WATCH_HEARTBEAT_TIMEOUT_S = 0.5
+            gc.WATCH_KILL_GRACE_S = 0.35
+            sw = OpenCodeUltraAccountSwitcher()
+            sys.exit(sw.credit_keys.run("a", {str(stubborn)!r}, ["serve"], quiet=True))
+            """
+        ),
+        encoding="utf-8",
+    )
+
+    env = dict(os.environ)
+    env["HOME"] = str(temp_home)
+    env["PYTHONPATH"] = str(Path(__file__).resolve().parents[1] / "src")
+    sup = subprocess.Popen([sys.executable, str(runner)], env=env)
+    recorded_pids: list[int] = []
+    guardian_pid: int | None = None
+    try:
+        deadline = time.monotonic() + 10.0
+        while not pids_file.exists() and time.monotonic() < deadline:
+            assert sup.poll() is None, f"supervisor exited early with {sup.returncode}"
+            time.sleep(0.05)
+        assert pids_file.exists(), "stubborn child did not start in time"
+        info = json.loads(pids_file.read_text(encoding="utf-8"))
+        guardian_pid = int(info["guardian"])
+        recorded_pids = [int(info["child"]), int(info["grandchild"])]
+        assert _pid_alive(guardian_pid)
+        assert all(_pid_alive(p) for p in recorded_pids)
+
+        if stop_children:
+            for p in recorded_pids:
+                os.kill(p, signal.SIGSTOP)
+            time.sleep(0.08)
+
+        # Abruptly kill the guardian itself; its finally block cannot run.
+        os.kill(guardian_pid, signal.SIGKILL)
+        rc = sup.wait(timeout=10)
+        assert rc == 128 + signal.SIGKILL
+
+        assert _wait_pids_dead(recorded_pids, timeout_s=10.0), (
+            f"owned child group survived abrupt guardian SIGKILL (stop_children={stop_children}): "
+            f"{[p for p in recorded_pids if _pid_alive(p)]}"
+        )
+        assert sw.credit_keys.is_live_locked("a") is False
+    finally:
+        if sup.poll() is None:
+            with contextlib.suppress(OSError):
+                sup.kill()
+            with contextlib.suppress(OSError):
+                sup.wait(timeout=5)
+        if guardian_pid is not None:
+            with contextlib.suppress(OSError):
+                os.kill(guardian_pid, signal.SIGKILL)
+        for p in recorded_pids:
+            with contextlib.suppress(OSError):
+                os.kill(p, signal.SIGKILL)
+
+
+def test_terminal_restored_after_abrupt_guardian_loss(temp_home, tmp_path):
+    sw = _switcher(FakeProber((200, OK_200)))
+    _enroll(sw, tmp_path, "a", KEY_A)
+    sw.credit_keys.probe("a")
+
+    ready_file = tmp_path / "tty-ready.json"
+    fake_tui = tmp_path / "bin" / "fake-tui"
+    fake_tui.parent.mkdir(parents=True, exist_ok=True)
+    fake_tui.write_text(
+        f"#!{sys.executable}\n"
+        + textwrap.dedent(
+            f"""
+            import json, os, signal, time, tty
+            from pathlib import Path
+            signal.signal(signal.SIGTERM, signal.SIG_IGN)
+            tty.setraw(0)
+            Path({str(ready_file)!r}).write_text(
+                json.dumps({{"guardian": os.getppid(), "child": os.getpid(), "fg": os.tcgetpgrp(0)}})
+            )
+            time.sleep(60)
+            """
+        ),
+        encoding="utf-8",
+    )
+    fake_tui.chmod(0o755)
+
+    harness = textwrap.dedent(
+        f"""
+        import fcntl, json, os, signal, sys, termios, threading, time
+        from pathlib import Path
+        from ccswap import gemini_credits as gc
+        from ccswap.opencode_ultra import OpenCodeUltraAccountSwitcher
+
+        gc.WATCH_INTERVAL_S = 0.25
+        gc.WATCH_HEARTBEAT_S = 0.08
+        gc.WATCH_HEARTBEAT_TIMEOUT_S = 0.5
+        gc.WATCH_KILL_GRACE_S = 0.35
+
+        master, slave = os.openpty()
+        fcntl.ioctl(slave, termios.TIOCSCTTY, 0)
+        os.dup2(slave, 0)
+        if slave > 2:
+            os.close(slave)
+        before_fg = os.tcgetpgrp(0)
+        before_icanon = bool(termios.tcgetattr(0)[3] & termios.ICANON)
+        assert before_fg == os.getpgrp() and before_icanon
+
+        ready_path = Path({str(ready_file)!r})
+        killer_err = []
+
+        def _kill_guardian():
+            try:
+                deadline = time.monotonic() + 8.0
+                while not ready_path.exists() and time.monotonic() < deadline:
+                    time.sleep(0.02)
+                assert ready_path.exists(), "fake tui did not start"
+                info = json.loads(ready_path.read_text(encoding="utf-8"))
+                # Wait until guardian has handed the foreground terminal to child.
+                fg_deadline = time.monotonic() + 3.0
+                while os.tcgetpgrp(0) != info["child"] and time.monotonic() < fg_deadline:
+                    time.sleep(0.02)
+                assert os.tcgetpgrp(0) == info["child"], f"unexpected fg {{os.tcgetpgrp(0)}}"
+                assert not (termios.tcgetattr(0)[3] & termios.ICANON), "expected raw mode before guardian kill"
+                os.kill(int(info["guardian"]), signal.SIGKILL)
+            except BaseException as exc:
+                killer_err.append(repr(exc))
+
+        t = threading.Thread(target=_kill_guardian, daemon=True)
+        t.start()
+        try:
+            sw = OpenCodeUltraAccountSwitcher()
+            rc = sw.credit_keys.run("a", {str(fake_tui)!r}, ["serve"], quiet=True)
+            t.join(timeout=5)
+            assert not killer_err, killer_err
+            assert rc == 128 + signal.SIGKILL
+            assert os.tcgetpgrp(0) == before_fg
+            assert bool(termios.tcgetattr(0)[3] & termios.ICANON) is True
+            info = json.loads(ready_path.read_text(encoding="utf-8"))
+            try:
+                os.kill(int(info["child"]), 0)
+                raise AssertionError("child survived guardian SIGKILL")
+            except ProcessLookupError:
+                pass
+        finally:
+            # Closing the controlling PTY can hang up this test session on macOS.
+            signal.signal(signal.SIGHUP, signal.SIG_IGN)
+            os.close(master)
+        """
+    )
+
+    env = dict(os.environ)
+    env["HOME"] = str(temp_home)
+    env["PYTHONPATH"] = str(Path(__file__).resolve().parents[1] / "src")
+    subprocess.run(
+        [sys.executable, "-c", harness],
+        env=env,
+        start_new_session=True,
+        timeout=15,
+        check=True,
+    )
+
+
+def test_terminal_not_stolen_after_guardian_loss_when_foreground_changed_hands(temp_home, tmp_path):
+    sw = _switcher(FakeProber((200, OK_200)))
+    _enroll(sw, tmp_path, "a", KEY_A)
+    sw.credit_keys.probe("a")
+
+    ready_file = tmp_path / "tty-handoff-ready.json"
+    fake_tui = tmp_path / "bin" / "fake-tui-foreign"
+    fake_tui.parent.mkdir(parents=True, exist_ok=True)
+    fake_tui.write_text(
+        f"#!{sys.executable}\n"
+        + textwrap.dedent(
+            f"""
+            import json, os, signal, time
+            from pathlib import Path
+            signal.signal(signal.SIGTERM, signal.SIG_IGN)
+            Path({str(ready_file)!r}).write_text(
+                json.dumps({{"guardian": os.getppid(), "child": os.getpid()}})
+            )
+            time.sleep(60)
+            """
+        ),
+        encoding="utf-8",
+    )
+    fake_tui.chmod(0o755)
+
+    harness = textwrap.dedent(
+        f"""
+        import fcntl, json, os, signal, subprocess, sys, termios, threading, time
+        from pathlib import Path
+        from ccswap import gemini_credits as gc
+        from ccswap.opencode_ultra import OpenCodeUltraAccountSwitcher
+
+        gc.WATCH_INTERVAL_S = 0.25
+        gc.WATCH_HEARTBEAT_S = 0.08
+        gc.WATCH_HEARTBEAT_TIMEOUT_S = 0.5
+        gc.WATCH_KILL_GRACE_S = 0.35
+
+        master, slave = os.openpty()
+        fcntl.ioctl(slave, termios.TIOCSCTTY, 0)
+        os.dup2(slave, 0)
+        if slave > 2:
+            os.close(slave)
+
+        foreign_take = Path({str(tmp_path / "foreign-take")!r})
+        foreign_taken = Path({str(tmp_path / "foreign-taken")!r})
+        foreign_code = (
+            "import os, signal, sys, time; from pathlib import Path; "
+            "take, taken = Path(sys.argv[1]), Path(sys.argv[2]); "
+            "deadline = time.monotonic() + 10.0; "
+            "exec('while not take.exists() and time.monotonic() < deadline: time.sleep(0.02)'); "
+            "signal.signal(signal.SIGTTOU, signal.SIG_IGN); "
+            "os.tcsetpgrp(0, os.getpgrp()); "
+            "taken.write_text(str(os.getpgrp())); "
+            "time.sleep(60)"
+        )
+        foreign = subprocess.Popen(
+            [sys.executable, "-c", foreign_code, str(foreign_take), str(foreign_taken)],
+            stdin=0,
+            process_group=0,
+        )
+        ready_path = Path({str(ready_file)!r})
+        killer_err = []
+
+        def _transfer_then_kill_guardian():
+            try:
+                deadline = time.monotonic() + 8.0
+                while not ready_path.exists() and time.monotonic() < deadline:
+                    time.sleep(0.02)
+                assert ready_path.exists(), "fake tui did not start"
+                info = json.loads(ready_path.read_text(encoding="utf-8"))
+                fg_deadline = time.monotonic() + 3.0
+                while os.tcgetpgrp(0) != info["child"] and time.monotonic() < fg_deadline:
+                    time.sleep(0.02)
+                assert os.tcgetpgrp(0) == info["child"]
+                # Hand the terminal to an unrelated foreground group before guardian dies.
+                foreign_take.write_text("go")
+                take_deadline = time.monotonic() + 3.0
+                while not foreign_taken.exists() and time.monotonic() < take_deadline:
+                    time.sleep(0.02)
+                assert foreign_taken.exists(), "foreign process did not take terminal"
+                assert os.tcgetpgrp(0) == foreign.pid
+                os.kill(int(info["guardian"]), signal.SIGKILL)
+            except BaseException as exc:
+                killer_err.append(repr(exc))
+
+        t = threading.Thread(target=_transfer_then_kill_guardian, daemon=True)
+        t.start()
+        try:
+            sw = OpenCodeUltraAccountSwitcher()
+            rc = sw.credit_keys.run("a", {str(fake_tui)!r}, ["serve"], quiet=True)
+            t.join(timeout=5)
+            assert not killer_err, killer_err
+            assert rc == 128 + signal.SIGKILL
+            assert os.tcgetpgrp(0) == foreign.pid
+        finally:
+            foreign.kill()
+            foreign.wait(timeout=5)
+            # Ignore only the hangup caused by tearing down the test PTY.
+            signal.signal(signal.SIGHUP, signal.SIG_IGN)
+            os.close(master)
+        """
+    )
+
+    env = dict(os.environ)
+    env["HOME"] = str(temp_home)
+    env["PYTHONPATH"] = str(Path(__file__).resolve().parents[1] / "src")
+    subprocess.run(
+        [sys.executable, "-c", harness],
+        env=env,
+        start_new_session=True,
+        timeout=15,
+        check=True,
+    )
+
+
+def test_live_lock_held_through_cleanup_on_supervisor_loss_without_leaking_to_descendants(
+    temp_home, tmp_path
+):
+    sw = _switcher(FakeProber((200, OK_200)))
+    _enroll(sw, tmp_path, "a", KEY_A)
+    sw.credit_keys.probe("a")
+    pool = sw.credit_keys
+    lock_path = pool.live_lock_path("a")
+
+    info_file = tmp_path / "lock-leak-check.json"
+    gc_file = tmp_path / "gc-lock-leak-check.json"
+    gc_script = textwrap.dedent(
+        """
+        import json, os, signal, sys, time
+        from pathlib import Path
+        signal.signal(signal.SIGTERM, signal.SIG_IGN)
+        st = os.stat(sys.argv[1])
+        leaked = False
+        for fd in range(3, 256):
+            try:
+                fst = os.fstat(fd)
+            except OSError:
+                continue
+            if fst.st_dev == st.st_dev and fst.st_ino == st.st_ino:
+                leaked = True
+                break
+        Path(sys.argv[2]).write_text(json.dumps({"pid": os.getpid(), "leaked": leaked}))
+        time.sleep(60)
+        """
+    )
+    stubborn = tmp_path / "bin" / "stubborn-lock-check"
+    stubborn.parent.mkdir(parents=True, exist_ok=True)
+    stubborn.write_text(
+        f"#!{sys.executable}\n"
+        + textwrap.dedent(
+            f"""
+            import json, os, signal, subprocess, sys, time
+            from pathlib import Path
+            signal.signal(signal.SIGTERM, signal.SIG_IGN)
+
+            def has_lock_fd(lock_p):
+                st = os.stat(lock_p)
+                for fd in range(3, 256):
+                    try:
+                        fst = os.fstat(fd)
+                    except OSError:
+                        continue
+                    if fst.st_dev == st.st_dev and fst.st_ino == st.st_ino:
+                        return True
+                return False
+
+            grandchild = subprocess.Popen(
+                [sys.executable, "-c", {gc_script!r}, {str(lock_path)!r}, {str(gc_file)!r}]
+            )
+            deadline = time.monotonic() + 5.0
+            while not Path({str(gc_file)!r}).exists() and time.monotonic() < deadline:
+                time.sleep(0.02)
+            Path({str(info_file)!r}).write_text(
+                json.dumps(
+                    {{
+                        "child": os.getpid(),
+                        "grandchild": grandchild.pid,
+                        "child_leaked": has_lock_fd({str(lock_path)!r}),
+                    }}
+                )
+            )
+            time.sleep(60)
+            """
+        ),
+        encoding="utf-8",
+    )
+    stubborn.chmod(0o755)
+
+    runner = tmp_path / "sup-lock-loss.py"
+    runner.write_text(
+        textwrap.dedent(
+            f"""
+            import sys
+            from ccswap import gemini_credits as gc
+            from ccswap.opencode_ultra import OpenCodeUltraAccountSwitcher
+            gc.WATCH_INTERVAL_S = 0.2
+            gc.WATCH_HEARTBEAT_S = 0.08
+            gc.WATCH_HEARTBEAT_TIMEOUT_S = 0.45
+            gc.WATCH_KILL_GRACE_S = 1.2
+            sw = OpenCodeUltraAccountSwitcher()
+            sys.exit(sw.credit_keys.run("a", {str(stubborn)!r}, ["serve"], quiet=True))
+            """
+        ),
+        encoding="utf-8",
+    )
+
+    env = dict(os.environ)
+    env["HOME"] = str(temp_home)
+    env["PYTHONPATH"] = str(Path(__file__).resolve().parents[1] / "src")
+    sup = subprocess.Popen([sys.executable, str(runner)], env=env)
+    recorded_pids: list[int] = []
+    try:
+        deadline = time.monotonic() + 10.0
+        while not info_file.exists() and time.monotonic() < deadline:
+            assert sup.poll() is None, f"supervisor exited early with {sup.returncode}"
+            time.sleep(0.03)
+        assert info_file.exists() and gc_file.exists()
+        info = json.loads(info_file.read_text(encoding="utf-8"))
+        gc_info = json.loads(gc_file.read_text(encoding="utf-8"))
+        recorded_pids = [int(info["child"]), int(info["grandchild"])]
+
+        # Neither child nor grandchild may inherit the live lock descriptor.
+        assert info["child_leaked"] is False
+        assert gc_info["leaked"] is False
+
+        # Abruptly kill the supervisor; guardian must keep the live lock held
+        # throughout its ~0.84s grace cleanup until the child tree is dead.
+        sup.kill()
+        sup.wait(timeout=5)
+        assert all(_pid_alive(p) for p in recorded_pids)
+        assert pool.is_live_locked("a") is True
+        with pytest.raises(GeminiCreditError, match="active live session"):
+            pool.remove("a")
+        with pytest.raises(GeminiCreditError, match="active live session"):
+            pool.enroll("a", _key_file(tmp_path, "rot-while-cleaning", KEY_B), replace=True)
+
+        assert _wait_pids_dead(recorded_pids, timeout_s=10.0)
+        unlock_deadline = time.monotonic() + 5.0
+        while pool.is_live_locked("a") and time.monotonic() < unlock_deadline:
+            time.sleep(0.03)
+        assert pool.is_live_locked("a") is False
+        assert pool.remove("a") == "a"
+    finally:
+        if sup.poll() is None:
+            with contextlib.suppress(OSError):
+                sup.kill()
+            with contextlib.suppress(OSError):
+                sup.wait(timeout=5)
+        for p in recorded_pids:
+            with contextlib.suppress(OSError):
+                os.kill(p, signal.SIGKILL)
+
+
+def test_watchdog_heartbeat_survives_slow_ledger_wait_and_fails_closed_on_hung_check(
+    temp_home, tmp_path, monkeypatch, capsys
+):
+    import threading
+
+    sw = _switcher(FakeProber((200, OK_200), (200, OK_200)))
+    _enroll(sw, tmp_path, "a", KEY_A)
+    _enroll(sw, tmp_path, "b", KEY_B)
+    pool = sw.credit_keys
+    pool.probe("a")
+    pool.probe("b")
+
+    monkeypatch.setattr(gc, "WATCH_INTERVAL_S", 0.1)
+    monkeypatch.setattr(gc, "WATCH_HEARTBEAT_S", 0.05)
+    monkeypatch.setattr(gc, "WATCH_HEARTBEAT_TIMEOUT_S", 0.25)
+    monkeypatch.setattr(gc, "WATCH_STATUS_TIMEOUT_S", 2.5)
+    monkeypatch.setattr(gc, "WATCH_KILL_GRACE_S", 0.5)
+
+    # 1. Slow ledger lock wait (> WATCH_HEARTBEAT_TIMEOUT_S, < WATCH_STATUS_TIMEOUT_S):
+    # heartbeats stay responsive so the healthy child completes normally.
+    slow_child = tmp_path / "bin" / "slow-ok-child"
+    slow_child.parent.mkdir(parents=True, exist_ok=True)
+    message = {
+        "model": {"providerID": "gemini-credits", "id": "gemini-4-neon"},
+        "finish": "stop",
+        "tokens": {"input": 100_000, "output": 0},
+    }
+    slow_child.write_text(
+        f"#!{sys.executable}\n"
+        + textwrap.dedent(
+            f"""
+            import json, os, sqlite3, time
+            from pathlib import Path
+            db = Path(os.environ["XDG_DATA_HOME"]) / "opencode" / "opencode.db"
+            db.parent.mkdir(parents=True, exist_ok=True)
+            conn = sqlite3.connect(str(db))
+            conn.execute("CREATE TABLE IF NOT EXISTS session_message (id TEXT PRIMARY KEY, session_id TEXT, seq INTEGER, type TEXT, time_created INTEGER, time_updated INTEGER, data TEXT)")
+            now = int(time.time() * 1000)
+            data = json.loads({json.dumps(json.dumps(message))})
+            data["time"] = {{"completed": now}}
+            conn.execute("INSERT INTO session_message VALUES ('mslow', 's1', 1, 'assistant', ?, ?, ?)", (now, now, json.dumps(data)))
+            conn.commit(); conn.close()
+            time.sleep(0.95)
+            """
+        ),
+        encoding="utf-8",
+    )
+    slow_child.chmod(0o755)
+
+    lock_acquired = threading.Event()
+    lock_errors: list[str] = []
+
+    def _hold_ledger_lock():
+        try:
+            with pool._key_lock("a"):
+                lock_acquired.set()
+                time.sleep(0.65)
+        except BaseException as exc:
+            lock_errors.append(repr(exc))
+            lock_acquired.set()
+
+    # First status check inside run() happens before spawning child; hold the
+    # ledger lock on the first periodic watchdog check so harvest waits > hb timeout.
+    run_calls = {"n": 0}
+    real_status = pool.key_status
+
+    def _status_with_slow_lock(key_id, **kw):
+        run_calls["n"] += 1
+        if key_id == "a" and run_calls["n"] == 2:
+            t = threading.Thread(target=_hold_ledger_lock, daemon=True)
+            t.start()
+            lock_acquired.wait(timeout=2.0)
+        return real_status(key_id, **kw)
+
+    monkeypatch.setattr(pool, "key_status", _status_with_slow_lock)
+    assert pool.run("a", str(slow_child), ["run", "hi"], quiet=True) == 0
+    assert not lock_errors
+    assert any(e["id"] == "oc:mslow" for e in pool.read_ledger("a")["entries"])
+
+    # 2. Hung status check (> WATCH_STATUS_TIMEOUT_S): fails closed promptly and kills child tree.
+    monkeypatch.setattr(gc, "WATCH_STATUS_TIMEOUT_S", 0.4)
+    unblock_hung = threading.Event()
+    hung_calls = {"n": 0}
+
+    def _hung_status(key_id, **kw):
+        hung_calls["n"] += 1
+        if hung_calls["n"] >= 2:
+            unblock_hung.wait(timeout=15.0)
+        return real_status(key_id, **kw)
+
+    monkeypatch.setattr(pool, "key_status", _hung_status)
+    hung_pids_file = tmp_path / "hung-pids.json"
+    sleeper = tmp_path / "bin" / "hung-sleeper"
+    sleeper.write_text(
+        f"#!{sys.executable}\n"
+        + textwrap.dedent(
+            f"""
+            import json, os, signal, subprocess, sys, time
+            from pathlib import Path
+            signal.signal(signal.SIGTERM, signal.SIG_IGN)
+            gc_proc = subprocess.Popen([sys.executable, "-c", "import signal, time; signal.signal(signal.SIGTERM, signal.SIG_IGN); time.sleep(60)"])
+            Path({str(hung_pids_file)!r}).write_text(json.dumps({{"child": os.getpid(), "grandchild": gc_proc.pid}}))
+            time.sleep(60)
+            """
+        ),
+        encoding="utf-8",
+    )
+    sleeper.chmod(0o755)
+    capsys.readouterr()
+    started = time.monotonic()
+    try:
+        assert pool.run("b", str(sleeper), ["serve"], quiet=True) == 3
+    finally:
+        unblock_hung.set()
+    elapsed = time.monotonic() - started
+    assert elapsed < 8.0
+    assert "timed out" in capsys.readouterr().err
+    if hung_pids_file.exists():
+        info = json.loads(hung_pids_file.read_text(encoding="utf-8"))
+        assert _wait_pids_dead([int(info["child"]), int(info["grandchild"])], timeout_s=5.0)
+
+    # 3. Supervisor SIGSTOP while a slow status check is in flight still fails closed:
+    # freezing the supervisor freezes all threads so guardian kills the child group.
+    stop_pids_file = tmp_path / "sigstop-slow-pids.json"
+    slow_check_started = tmp_path / "slow-check-started"
+    stop_child = tmp_path / "bin" / "sigstop-slow-child"
+    stop_child.write_text(
+        f"#!{sys.executable}\n"
+        + textwrap.dedent(
+            f"""
+            import json, os, signal, subprocess, sys, time
+            from pathlib import Path
+            signal.signal(signal.SIGTERM, signal.SIG_IGN)
+            gc_proc = subprocess.Popen([sys.executable, "-c", "import signal, time; signal.signal(signal.SIGTERM, signal.SIG_IGN); time.sleep(60)"])
+            Path({str(stop_pids_file)!r}).write_text(json.dumps({{"child": os.getpid(), "grandchild": gc_proc.pid}}))
+            time.sleep(60)
+            """
+        ),
+        encoding="utf-8",
+    )
+    stop_child.chmod(0o755)
+    sup_script = tmp_path / "sup-sigstop-slow.py"
+    sup_script.write_text(
+        textwrap.dedent(
+            f"""
+            import sys, time
+            from pathlib import Path
+            from ccswap import gemini_credits as gc
+            from ccswap.opencode_ultra import OpenCodeUltraAccountSwitcher
+            gc.WATCH_INTERVAL_S = 0.1
+            gc.WATCH_HEARTBEAT_S = 0.05
+            gc.WATCH_HEARTBEAT_TIMEOUT_S = 0.3
+            gc.WATCH_STATUS_TIMEOUT_S = 5.0
+            gc.WATCH_KILL_GRACE_S = 0.35
+            sw = OpenCodeUltraAccountSwitcher()
+            pool = sw.credit_keys
+            real_ks = pool.key_status
+            n = {{"c": 0}}
+            def slow_ks(key_id, **kw):
+                n["c"] += 1
+                if n["c"] >= 2:
+                    Path({str(slow_check_started)!r}).write_text("1")
+                    time.sleep(3.0)
+                return real_ks(key_id, **kw)
+            pool.key_status = slow_ks
+            sys.exit(pool.run("b", {str(stop_child)!r}, ["serve"], quiet=True))
+            """
+        ),
+        encoding="utf-8",
+    )
+    env = dict(os.environ)
+    env["HOME"] = str(temp_home)
+    env["PYTHONPATH"] = str(Path(__file__).resolve().parents[1] / "src")
+    sup = subprocess.Popen([sys.executable, str(sup_script)], env=env)
+    stop_recorded: list[int] = []
+    try:
+        deadline = time.monotonic() + 10.0
+        while (not stop_pids_file.exists() or not slow_check_started.exists()) and time.monotonic() < deadline:
+            assert sup.poll() is None, f"supervisor exited early with {sup.returncode}"
+            time.sleep(0.03)
+        assert stop_pids_file.exists() and slow_check_started.exists()
+        info = json.loads(stop_pids_file.read_text(encoding="utf-8"))
+        stop_recorded = [int(info["child"]), int(info["grandchild"])]
+        sup.send_signal(signal.SIGSTOP)
+        assert _wait_pids_dead(stop_recorded, timeout_s=10.0)
+    finally:
+        if sup.poll() is None:
+            with contextlib.suppress(OSError):
+                sup.kill()
+            with contextlib.suppress(OSError):
+                sup.wait(timeout=5)
+        for p in stop_recorded:
+            with contextlib.suppress(OSError):
+                os.kill(p, signal.SIGKILL)
+
+
+def test_pick_isolates_candidate_local_probe_file_errors_without_relaxing_explicit_or_global_failures(
+    temp_home, tmp_path
+):
+    prober = FakeProber()
+    sw = _switcher(prober)
+    _enroll(sw, tmp_path, "a", KEY_A)
+    _enroll(sw, tmp_path, "b", KEY_B)
+    pool = sw.credit_keys
+
+    def _reset_unknown():
+        for k in ("a", "b"):
+            pool._write_json(pool.state_path(k), {})
+        kp_a = pool.key_path("a")
+        if kp_a.is_symlink() or kp_a.exists():
+            kp_a.unlink()
+        kp_a.write_text(KEY_A, encoding="utf-8")
+        kp_a.chmod(0o600)
+        pool.keys_dir.chmod(0o700)
+        pool.root.chmod(0o700)
+
+    outside = tmp_path / "outside.key"
+    outside.write_text(KEY_A, encoding="utf-8")
+    outside.chmod(0o600)
+    hardlink = tmp_path / "hardlink-a.key"
+
+    def _break_missing():
+        pool.key_path("a").unlink()
+
+    def _break_mode():
+        pool.key_path("a").chmod(0o644)
+
+    def _break_symlink():
+        pool.key_path("a").unlink()
+        pool.key_path("a").symlink_to(outside)
+
+    def _break_hardlink():
+        os.link(pool.key_path("a"), hardlink)
+
+    def _break_corrupt():
+        pool.key_path("a").write_text("", encoding="utf-8")
+        pool.key_path("a").chmod(0o600)
+
+    def _break_fingerprint():
+        pool.key_path("a").write_text(KEY_B, encoding="utf-8")
+        pool.key_path("a").chmod(0o600)
+
+    try:
+        # 1. Candidate-local key file errors on 'a' are isolated in automatic pick so 'b' wins.
+        for label, break_fn in (
+            ("missing", _break_missing),
+            ("mode", _break_mode),
+            ("symlink", _break_symlink),
+            ("hardlink", _break_hardlink),
+            ("corrupt", _break_corrupt),
+            ("fingerprint", _break_fingerprint),
+        ):
+            _reset_unknown()
+            hardlink.unlink(missing_ok=True)
+            prober.calls.clear()
+            break_fn()
+
+            picked, reasons = pool.pick(probe=True)
+            assert picked == "b", f"expected pick to skip broken candidate ({label}), got {picked!r} ({reasons})"
+            assert prober.calls == [KEY_B], f"prober should only be called for healthy key b ({label})"
+            assert any("credit key a" in r for r in reasons), reasons
+            assert KEY_A not in " ".join(reasons) and KEY_B not in " ".join(reasons)
+            assert "lastProbeAt" not in pool.read_state("a")
+
+            # Explicit probe and explicit run remain strict (never relaxed).
+            with pytest.raises(GeminiCreditError):
+                pool.probe("a")
+            pool.mark("a", "ok")
+            with pytest.raises(SystemExit) as exc:
+                sw._run_on_credit_key("a", sys.executable, [], fail_closed=True, quiet=True)
+            assert exc.value.code == 3
+            with pytest.raises(gc.ClaudeSwitchError):
+                sw._run_on_credit_key("a", sys.executable, [], fail_closed=False, quiet=True)
+            hardlink.unlink(missing_ok=True)
+
+        # 2. Global custody/registry failures are NEVER swallowed by automatic pick.
+        _reset_unknown()
+        pool.keys_dir.chmod(0o755)
+        with pytest.raises(GeminiCreditError, match="0o700"):
+            pool.pick(probe=True)
+
+        _reset_unknown()
+        pool.root.chmod(0o755)
+        with pytest.raises(GeminiCreditError, match="0o700"):
+            pool.pick(probe=True)
+
+        _reset_unknown()
+        alt_keys = tmp_path / "alt-keys"
+        alt_keys.mkdir(mode=0o700)
+        pool.keys_dir.rename(tmp_path / "saved-keys")
+        pool.keys_dir.symlink_to(alt_keys)
+        try:
+            with pytest.raises(GeminiCreditError, match="unsafe"):
+                pool.pick(probe=True)
+        finally:
+            pool.keys_dir.unlink()
+            (tmp_path / "saved-keys").rename(pool.keys_dir)
+
+        _reset_unknown()
+        saved_reg = pool.registry_file.read_text(encoding="utf-8")
+        pool.registry_file.write_text("{not json", encoding="utf-8")
+        with pytest.raises(gc.ClaudeSwitchError):
+            pool.pick(probe=True)
+        pool.registry_file.unlink()
+        pool.registry_file.symlink_to(tmp_path / "nonexistent-registry.json")
+        with pytest.raises(gc.ClaudeSwitchError):
+            pool.pick(probe=True)
+        pool.registry_file.unlink()
+        pool.registry_file.write_text(saved_reg, encoding="utf-8")
+        pool.registry_file.chmod(0o600)
+    finally:
+        hardlink.unlink(missing_ok=True)
+        with contextlib.suppress(OSError):
+            pool.root.chmod(0o700)
+        with contextlib.suppress(OSError):
+            pool.keys_dir.chmod(0o700)

@@ -28,10 +28,12 @@ import json
 import math
 import os
 import re
+import select
 import signal
 import stat
 import subprocess
 import sys
+import threading
 import time
 import uuid
 from collections.abc import Callable, Iterable, Mapping
@@ -46,6 +48,11 @@ try:  # POSIX only; on Windows credit keys list fine but refuse to run.
     import fcntl
 except ImportError:  # pragma: no cover - exercised on Windows
     fcntl = None  # type: ignore[assignment]
+
+try:  # POSIX only.
+    import termios
+except ImportError:  # pragma: no cover - exercised on Windows
+    termios = None  # type: ignore[assignment]
 
 if TYPE_CHECKING:  # pragma: no cover
     from ccswap.opencode_ultra import OpenCodeUltraAccountSwitcher
@@ -76,6 +83,7 @@ MIN_HEADROOM_USD = 1.0
 WATCH_INTERVAL_S = 15.0
 WATCH_HEARTBEAT_S = 2.0
 WATCH_HEARTBEAT_TIMEOUT_S = 10.0
+WATCH_STATUS_TIMEOUT_S = 35.0
 WATCH_KILL_GRACE_S = 10.0
 WATCH_MAX_STATUS_FAILURES = 3
 _LOCK_TIMEOUT_S = 30.0
@@ -160,11 +168,33 @@ _FORBIDDEN_CHILD_ENV_NAMES = frozenset(
 )
 _CHILD_GUARDIAN_CODE = """
 import contextlib, os, select, signal, subprocess, sys, time
+try:
+    import termios
+except ImportError:
+    termios = None
 
-read_fd = int(sys.argv[1])
-hb_timeout = max(0.05, float(sys.argv[2]))
-grace_s = max(0.05, float(sys.argv[3]))
-cmd = sys.argv[4:]
+meta_fd = None
+lock_fd = None
+argv = sys.argv[1:]
+while argv and argv[0].startswith("--"):
+    opt = argv.pop(0)
+    if opt.startswith("--meta-fd="):
+        meta_fd = int(opt.split("=", 1)[1])
+    elif opt.startswith("--lock-fd="):
+        lock_fd = int(opt.split("=", 1)[1])
+    else:
+        break
+
+read_fd = int(argv[0])
+hb_timeout = max(0.05, float(argv[1]))
+grace_s = max(0.05, float(argv[2]))
+cmd = argv[3:]
+
+# Never leak guardian control or live-lock descriptors into the child tree.
+for _fd in (read_fd, meta_fd, lock_fd):
+    if _fd is not None:
+        with contextlib.suppress(OSError):
+            os.set_inheritable(_fd, False)
 
 stop_sig = [None]
 
@@ -183,19 +213,16 @@ for _s in (
         with contextlib.suppress(ValueError, OSError):
             signal.signal(_s, _on_sig)
 
-try:
-    proc = subprocess.Popen(cmd, close_fds=True, process_group=0)
-except OSError as exc:
-    print(f"ccswap opencode-ultra run: cannot start {cmd[0]}: {exc}", file=sys.stderr)
-    sys.exit(127)
-
-pgid = proc.pid
+proc = None
+pgid = 0
+previous_fg = None
+saved_termios = None
 
 def _kill_group(sig):
     if pgid > 0 and pgid != os.getpgrp():
         with contextlib.suppress(ProcessLookupError, PermissionError, OSError):
             os.killpg(pgid, sig)
-    else:
+    elif proc is not None:
         with contextlib.suppress(ProcessLookupError, PermissionError, OSError):
             proc.send_signal(sig)
 
@@ -210,22 +237,61 @@ def _pgid_alive():
     except OSError:
         return False
 
+def _ensure_pgid_dead():
+    if not _pgid_alive():
+        return
+    _kill_group(signal.SIGKILL)
+    kill_deadline = time.monotonic() + 2.0
+    while _pgid_alive() and time.monotonic() < kill_deadline:
+        time.sleep(0.02)
+        if _pgid_alive():
+            _kill_group(signal.SIGKILL)
+
 def _terminate_tree(initial_sig):
     sig = signal.SIGTERM if initial_sig in (None, getattr(signal, "SIGTSTP", None)) else initial_sig
     _kill_group(sig)
+    if sig != signal.SIGKILL and hasattr(signal, "SIGCONT"):
+        _kill_group(signal.SIGCONT)
     deadline = time.monotonic() + grace_s
-    while proc.poll() is None and time.monotonic() < deadline:
+    while proc is not None and proc.poll() is None and time.monotonic() < deadline:
         time.sleep(0.02)
-    if proc.poll() is None:
+    if proc is not None and proc.poll() is None:
         _kill_group(signal.SIGKILL)
         with contextlib.suppress(OSError):
             proc.wait()
-    if _pgid_alive():
-        _kill_group(signal.SIGKILL)
+    _ensure_pgid_dead()
 
-previous_fg = None
 last_beat = time.monotonic()
 try:
+    try:
+        if meta_fd is not None:
+            def _report_pgid():
+                try:
+                    os.write(meta_fd, f"pgid:{os.getpid()}\\n".encode("ascii"))
+                finally:
+                    os.close(meta_fd)
+            proc = subprocess.Popen(
+                cmd,
+                close_fds=True,
+                process_group=0,
+                pass_fds=(meta_fd,),
+                preexec_fn=_report_pgid,
+            )
+        else:
+            proc = subprocess.Popen(cmd, close_fds=True, process_group=0)
+    except OSError as exc:
+        if meta_fd is not None:
+            with contextlib.suppress(OSError):
+                os.write(meta_fd, b"failed\\n")
+        print(f"ccswap opencode-ultra run: cannot start {cmd[0]}: {exc}", file=sys.stderr)
+        sys.exit(127)
+    if meta_fd is not None:
+        with contextlib.suppress(OSError):
+            os.close(meta_fd)
+        meta_fd = None
+
+    pgid = proc.pid
+
     # Only borrow the terminal from our foreground supervisor. A background
     # command must never take it from the shell or another foreground job.
     if os.isatty(0):
@@ -238,6 +304,9 @@ try:
             if foreground == supervisor:
                 # The guardian is in a separate background process group.
                 signal.signal(signal.SIGTTOU, signal.SIG_IGN)
+                if termios is not None:
+                    with contextlib.suppress(OSError, termios.error):
+                        saved_termios = termios.tcgetattr(0)
                 try:
                     os.tcsetpgrp(0, pgid)
                 except OSError:
@@ -252,11 +321,12 @@ try:
         if rc is not None:
             if _pgid_alive():
                 _kill_group(signal.SIGTERM)
+                if hasattr(signal, "SIGCONT"):
+                    _kill_group(signal.SIGCONT)
                 deadline = time.monotonic() + min(0.5, grace_s)
                 while _pgid_alive() and time.monotonic() < deadline:
                     time.sleep(0.02)
-                if _pgid_alive():
-                    _kill_group(signal.SIGKILL)
+                _ensure_pgid_dead()
             sys.exit(rc if rc >= 0 else 128 + (-rc))
         if stop_sig[0] is not None:
             _terminate_tree(stop_sig[0])
@@ -281,12 +351,23 @@ try:
 finally:
     with contextlib.suppress(OSError):
         os.close(read_fd)
-    if proc.poll() is None:
+    if meta_fd is not None:
+        with contextlib.suppress(OSError):
+            os.close(meta_fd)
+    if proc is not None and (proc.poll() is None or _pgid_alive()):
         _terminate_tree(signal.SIGTERM)
     if previous_fg is not None:
         with contextlib.suppress(OSError):
             if os.tcgetpgrp(0) == pgid:
                 os.tcsetpgrp(0, previous_fg)
+                if saved_termios is not None and termios is not None:
+                    with contextlib.suppress(OSError, termios.error):
+                        termios.tcsetattr(0, termios.TCSANOW, saved_termios)
+    if lock_fd is not None:
+        # Close without flock(LOCK_UN) so the shared lock remains held if the
+        # supervisor still holds its own descriptor, and releases once both close.
+        with contextlib.suppress(OSError):
+            os.close(lock_fd)
 """.strip()
 # Anything shaped like a Google API key, scrubbed from any text we keep.
 _GOOGLE_KEY_SHAPE_RE = re.compile(r"AIza[0-9A-Za-z_\-]{20,}")
@@ -306,6 +387,10 @@ Prober = Callable[[str], tuple[int, str]]
 
 class GeminiCreditError(ClaudeSwitchError):
     """Raised for credit-key custody problems. Never carries a key value."""
+
+
+class _CandidateKeyFileError(GeminiCreditError):
+    """Candidate-local key file failure isolated by automatic pick, fatal on explicit use."""
 
 
 class _SupervisorStop(BaseException):
@@ -619,6 +704,7 @@ class GeminiCreditKeys:
         self._prober = prober
         self._clock = clock
         self._heartbeats: dict[int, int] = {}
+        self._watch_meta: dict[int, dict[str, Any]] = {}
 
     # -- paths ---------------------------------------------------------
 
@@ -1154,6 +1240,7 @@ class GeminiCreditKeys:
         reg = self.registry()
         key_id = self.resolve(key_id, reg)
         now = self._clock()
+        self._assert_private_dir(self.root, f"Credit key {key_id} storage directory")
         with self._key_lock(key_id):
             state = self.read_state(key_id)
             last = _parse_iso(state.get("lastProbeAt"))
@@ -1164,9 +1251,9 @@ class GeminiCreditKeys:
                     "reason": "not due" if last is None or now - last >= PROBE_INTERVAL_S else "rate limited (6h)",
                     "nextProbeAt": _iso(last + PROBE_INTERVAL_S) if last is not None else None,
                 }
+            _, key = self._verified_key_file(key_id, expected_fingerprint=reg["keys"][key_id].get("fingerprint"))
             state["lastProbeAt"] = _iso(now)
             self._write_json(self.state_path(key_id), state)
-        _, key = self._verified_key_file(key_id, expected_fingerprint=reg["keys"][key_id].get("fingerprint"))
         prober = self._prober or default_prober
         try:
             code, text = prober(key)
@@ -1428,7 +1515,7 @@ class GeminiCreditKeys:
 
     def pick(self, *, probe: bool = True) -> tuple[str | None, list[str]]:
         """First usable key by number; probes keys whose status is due for a recheck."""
-        if not self.registry_file.exists():
+        if not self.registry_file.exists() and not self.registry_file.is_symlink():
             return None, []
         reasons: list[str] = []
         reg = self.registry()
@@ -1438,7 +1525,11 @@ class GeminiCreditKeys:
                 continue
             row = self.key_status(key_id)
             if probe and row["status"] in PROBE_RECOVERABLE_STATUSES and self.probe_due(key_id):
-                self.probe(key_id)
+                try:
+                    self.probe(key_id)
+                except _CandidateKeyFileError as exc:
+                    reasons.append(f"credit key {key_id} cannot be probed: {redact(str(exc))}")
+                    continue
                 row = self.key_status(key_id, harvest=False)
             if row["usable"]:
                 return key_id, reasons
@@ -1480,18 +1571,25 @@ class GeminiCreditKeys:
             raise GeminiCreditError(f"{label} has unexpected owner")
 
     def _verified_key_file(self, key_id: str, *, expected_fingerprint: str | None = None) -> tuple[Path, str]:
+        # Global custody directory invariants: failure affects the whole pool and must not be isolated per key.
         self._assert_private_dir(self.root, f"Credit key {key_id} storage directory")
         self._assert_private_dir(self.keys_dir, f"Credit key {key_id} custody directory")
+        keys_dir_resolved = self.keys_dir.resolve()
+        if any(ch in str(keys_dir_resolved) for ch in ("{", "}", "\n", "\r", "\x00")):
+            raise GeminiCreditError(f"Credit key {key_id} custody directory path contains unsafe characters")
         path = self.key_path(key_id)
-        self._assert_private_file(path, f"Credit key {key_id} custody file")
-        resolved = path.resolve()
-        if resolved.parent != self.keys_dir.resolve():
-            raise GeminiCreditError(f"Credit key {key_id} custody file resolves outside custody")
-        if any(ch in str(resolved) for ch in ("{", "}", "\n", "\r", "\x00")):
-            raise GeminiCreditError(f"Credit key {key_id} custody file path contains unsafe characters")
-        secret = read_key_file(resolved)
-        if expected_fingerprint is not None and key_fingerprint(secret) != expected_fingerprint:
-            raise GeminiCreditError(f"Credit key {key_id} custody file does not match registry")
+        try:
+            self._assert_private_file(path, f"Credit key {key_id} custody file")
+            resolved = path.resolve()
+            if resolved.parent != keys_dir_resolved:
+                raise GeminiCreditError(f"Credit key {key_id} custody file resolves outside custody")
+            if any(ch in str(resolved) for ch in ("{", "}", "\n", "\r", "\x00")):
+                raise GeminiCreditError(f"Credit key {key_id} custody file path contains unsafe characters")
+            secret = read_key_file(resolved)
+            if expected_fingerprint is not None and key_fingerprint(secret) != expected_fingerprint:
+                raise GeminiCreditError(f"Credit key {key_id} custody file does not match registry")
+        except GeminiCreditError as exc:
+            raise _CandidateKeyFileError(str(exc)) from None
         return resolved, secret
 
     def _verify_xdg_tree(self, key_id: str, xdg_root: Path) -> None:
@@ -1658,14 +1756,36 @@ class GeminiCreditKeys:
                 env = self.build_env(key_id, xdg_root)
             if not quiet and sys.stderr.isatty():
                 print(f"ccswap opencode-ultra run: Gemini API credit key {key_id}", file=sys.stderr)
+            saved_tty_fg: int | None = None
+            saved_termios: Any = None
+            if os.isatty(0):
+                with contextlib.suppress(OSError):
+                    fg = os.tcgetpgrp(0)
+                    if fg == os.getpgrp():
+                        saved_tty_fg = fg
+                        if termios is not None:
+                            with contextlib.suppress(OSError, termios.error):
+                                saved_termios = termios.tcgetattr(0)
+            read_fd: int | None = None
+            write_fd: int | None = None
+            meta_read_fd: int | None = None
+            meta_write_fd: int | None = None
             try:
                 read_fd, write_fd = os.pipe()
+                meta_read_fd, meta_write_fd = os.pipe()
             except OSError as exc:
+                for pipe_fd in (read_fd, write_fd, meta_read_fd, meta_write_fd):
+                    if pipe_fd is not None:
+                        with contextlib.suppress(OSError):
+                            os.close(pipe_fd)
                 raise GeminiCreditError(f"Cannot establish supervisor channel: {exc.strerror or type(exc).__name__}") from None
             child = None
             try:
                 os.set_inheritable(write_fd, False)
                 os.set_blocking(write_fd, False)
+                os.set_inheritable(meta_read_fd, False)
+                os.set_blocking(meta_read_fd, False)
+                os.set_inheritable(fd, False)
                 heartbeat_interval = max(0.02, min(float(WATCH_INTERVAL_S), float(WATCH_HEARTBEAT_S)))
                 heartbeat_timeout = max(float(WATCH_HEARTBEAT_TIMEOUT_S), heartbeat_interval * 3.0)
                 guardian_grace = max(0.05, min(float(WATCH_KILL_GRACE_S), float(WATCH_KILL_GRACE_S) * 0.7))
@@ -1674,6 +1794,8 @@ class GeminiCreditKeys:
                     "-I",
                     "-c",
                     _CHILD_GUARDIAN_CODE,
+                    f"--meta-fd={meta_write_fd}",
+                    f"--lock-fd={fd}",
                     str(read_fd),
                     f"{heartbeat_timeout:.3f}",
                     f"{guardian_grace:.3f}",
@@ -1685,25 +1807,63 @@ class GeminiCreditKeys:
                         guardian_cmd,
                         env=env,
                         close_fds=True,
-                        pass_fds=(read_fd,),
+                        pass_fds=(read_fd, meta_write_fd, fd),
                         process_group=0,
                     )
                 finally:
                     with contextlib.suppress(OSError):
                         os.close(read_fd)
+                    with contextlib.suppress(OSError):
+                        os.close(meta_write_fd)
                 del env
+                guardian_pid = getattr(child, "pid", None)
+                guardian_pgid = (
+                    guardian_pid
+                    if isinstance(guardian_pid, int) and guardian_pid > 0 and guardian_pid != os.getpgrp()
+                    else None
+                )
                 self._heartbeats[id(child)] = write_fd
+                self._watch_meta[id(child)] = {
+                    "guardian_pgid": guardian_pgid,
+                    "meta_fd": meta_read_fd,
+                    "meta_buf": b"",
+                    "owned_pgid": None,
+                    "saved_tty_fg": saved_tty_fg,
+                    "saved_termios": saved_termios,
+                    "status_timed_out": False,
+                }
                 return self._watch(key_id, child)
             finally:
                 hb_fd = self._heartbeats.pop(id(child), None) if child is not None else write_fd
                 if hb_fd is not None:
                     with contextlib.suppress(OSError):
                         os.close(hb_fd)
-                if child is not None and hasattr(child, "poll") and child.poll() is None:
-                    self._stop(child, pgid=self._isolated_pgid(child))
+                if child is not None:
+                    meta_ref = self._watch_meta.get(id(child))
+                    pgid = (meta_ref.get("guardian_pgid") if meta_ref else None) or self._isolated_pgid(child)
+                    guardian_exited = hasattr(child, "poll") and child.poll() is not None
+                    owned_pgid = self._poll_owned_pgid(child, wait_eof=guardian_exited)
+                    if (
+                        (hasattr(child, "poll") and child.poll() is None)
+                        or self._pgid_alive(pgid)
+                        or self._pgid_alive(owned_pgid)
+                    ):
+                        self._stop(child, pgid=pgid, owned_pgid=owned_pgid)
+                        owned_pgid = self._poll_owned_pgid(child, wait_eof=True)
+                        if self._pgid_alive(owned_pgid):
+                            self._stop_pgid(owned_pgid)
+                    self._restore_terminal(child, pgid=pgid, owned_pgid=owned_pgid)
+                    meta = self._watch_meta.pop(id(child), None)
+                    if meta is not None and meta.get("meta_fd") is not None:
+                        with contextlib.suppress(OSError):
+                            os.close(meta["meta_fd"])
+                elif meta_read_fd is not None:
+                    with contextlib.suppress(OSError):
+                        os.close(meta_read_fd)
         finally:
-            with contextlib.suppress(OSError):
-                fcntl.flock(fd, fcntl.LOCK_UN)
+            # Close without flock(LOCK_UN): the guardian inherits this open file
+            # description so the shared lock stays held through guardian cleanup if
+            # the supervisor dies abruptly; closing the last descriptor releases it.
             with contextlib.suppress(OSError):
                 os.close(fd)
 
@@ -1721,6 +1881,18 @@ class GeminiCreditKeys:
         return None
 
     @staticmethod
+    def _pgid_alive(pgid: int | None) -> bool:
+        if pgid is None or pgid <= 0 or pgid == os.getpgrp():
+            return False
+        try:
+            os.killpg(pgid, 0)
+            return True
+        except ProcessLookupError:
+            return False
+        except OSError:
+            return False
+
+    @staticmethod
     def _signal_target(child: subprocess.Popen, sig: int, *, pgid: int | None = None) -> None:
         if pgid is not None and pgid > 0 and pgid != os.getpgrp():
             with contextlib.suppress(ProcessLookupError, PermissionError, OSError):
@@ -1728,6 +1900,119 @@ class GeminiCreditKeys:
             return
         with contextlib.suppress(ProcessLookupError, PermissionError, OSError):
             child.send_signal(sig)
+
+    @classmethod
+    def _stop_pgid(
+        cls,
+        pgid: int | None,
+        *,
+        sig: int = signal.SIGTERM,
+        grace_s: float | None = None,
+    ) -> None:
+        if not cls._pgid_alive(pgid):
+            return
+        assert pgid is not None
+        target_sig = signal.SIGTERM if sig == getattr(signal, "SIGTSTP", None) else sig
+        if target_sig != signal.SIGKILL:
+            with contextlib.suppress(ProcessLookupError, PermissionError, OSError):
+                os.killpg(pgid, target_sig)
+            if hasattr(signal, "SIGCONT"):
+                with contextlib.suppress(ProcessLookupError, PermissionError, OSError):
+                    os.killpg(pgid, signal.SIGCONT)
+            wait_grace = max(0.05, float(WATCH_KILL_GRACE_S if grace_s is None else grace_s))
+            deadline = time.monotonic() + wait_grace
+            while cls._pgid_alive(pgid) and time.monotonic() < deadline:
+                time.sleep(0.02)
+        if cls._pgid_alive(pgid):
+            with contextlib.suppress(ProcessLookupError, PermissionError, OSError):
+                os.killpg(pgid, signal.SIGKILL)
+            kill_deadline = time.monotonic() + 2.0
+            while cls._pgid_alive(pgid) and time.monotonic() < kill_deadline:
+                time.sleep(0.02)
+                if cls._pgid_alive(pgid):
+                    with contextlib.suppress(ProcessLookupError, PermissionError, OSError):
+                        os.killpg(pgid, signal.SIGKILL)
+
+    def _poll_owned_pgid(self, child: subprocess.Popen, *, wait_eof: bool = False) -> int | None:
+        meta = self._watch_meta.get(id(child))
+        if meta is None:
+            return None
+        mfd = meta.get("meta_fd")
+        if mfd is not None:
+            deadline = time.monotonic() + 1.0 if wait_eof else 0.0
+            while True:
+                try:
+                    chunk = os.read(mfd, 4096)
+                except BlockingIOError:
+                    if not wait_eof or time.monotonic() >= deadline:
+                        break
+                    try:
+                        ready, _, _ = select.select([mfd], [], [], min(0.05, max(0.0, deadline - time.monotonic())))
+                    except (InterruptedError, OSError):
+                        break
+                    if not ready:
+                        continue
+                    continue
+                except OSError:
+                    chunk = b""
+                if not chunk:
+                    with contextlib.suppress(OSError):
+                        os.close(mfd)
+                    meta["meta_fd"] = None
+                    break
+                meta["meta_buf"] += chunk
+            lines = meta["meta_buf"].splitlines()
+            if b"failed" in lines:
+                meta["owned_pgid"] = None
+            elif meta["owned_pgid"] is None:
+                for line in lines:
+                    if line.startswith(b"pgid:"):
+                        try:
+                            pgid = int(line[5:].strip())
+                        except ValueError:
+                            continue
+                        if pgid > 0 and pgid != os.getpgrp():
+                            meta["owned_pgid"] = pgid
+                            break
+        return meta.get("owned_pgid")
+
+    def _restore_terminal(
+        self,
+        child: subprocess.Popen,
+        *,
+        pgid: int | None = None,
+        owned_pgid: int | None = None,
+        force_termios: bool = False,
+    ) -> None:
+        meta = self._watch_meta.get(id(child))
+        if meta is None or meta.get("saved_tty_fg") is None:
+            return
+        saved_fg = meta["saved_tty_fg"]
+        saved_termios = meta.get("saved_termios")
+        candidates = {p for p in (pgid, owned_pgid, meta.get("owned_pgid")) if p is not None and p > 0}
+        if not candidates or not os.isatty(0):
+            return
+        prev_ttou = None
+        changed_ttou = False
+        try:
+            if hasattr(signal, "SIGTTOU"):
+                with contextlib.suppress(ValueError, OSError):
+                    prev_ttou = signal.signal(signal.SIGTTOU, signal.SIG_IGN)
+                    changed_ttou = True
+            with contextlib.suppress(OSError):
+                current_fg = os.tcgetpgrp(0)
+                if current_fg in candidates:
+                    os.tcsetpgrp(0, saved_fg)
+                    if saved_termios is not None and termios is not None:
+                        with contextlib.suppress(OSError, termios.error):
+                            termios.tcsetattr(0, termios.TCSANOW, saved_termios)
+                elif force_termios and current_fg == saved_fg and saved_termios is not None and termios is not None:
+                    with contextlib.suppress(OSError, termios.error):
+                        termios.tcsetattr(0, termios.TCSANOW, saved_termios)
+        finally:
+            if changed_ttou and hasattr(signal, "SIGTTOU"):
+                with contextlib.suppress(ValueError, OSError, TypeError):
+                    signal.signal(signal.SIGTTOU, prev_ttou)
 
     def _close_heartbeat(self, child: subprocess.Popen) -> None:
         hb_fd = self._heartbeats.pop(id(child), None)
@@ -1742,17 +2027,38 @@ class GeminiCreditKeys:
                 os.write(hb_fd, b".")
 
     def _watch(self, key_id: str, child: subprocess.Popen) -> int:
-        pgid = self._isolated_pgid(child)
+        meta_ref = self._watch_meta.get(id(child))
+        pgid = (meta_ref.get("guardian_pgid") if meta_ref else None) or self._isolated_pgid(child)
         stopping = {"active": False}
+        created_meta = meta_ref is None
+        if created_meta:
+            self._watch_meta[id(child)] = {
+                "guardian_pgid": pgid,
+                "meta_fd": None,
+                "meta_buf": b"",
+                "owned_pgid": None,
+                "saved_tty_fg": None,
+                "saved_termios": None,
+                "status_timed_out": False,
+            }
+        self._poll_owned_pgid(child)
+        guardian_rc: int | None = None
 
         def _forward(signum, _frame):
             if stopping["active"]:
                 self._signal_target(child, signal.SIGKILL, pgid=pgid)
+                owned = self._poll_owned_pgid(child)
+                if self._pgid_alive(owned):
+                    assert owned is not None
+                    with contextlib.suppress(ProcessLookupError, PermissionError, OSError):
+                        os.killpg(owned, signal.SIGKILL)
                 return
             stopping["active"] = True
             self._close_heartbeat(child)
             target_sig = signal.SIGTERM if signum == getattr(signal, "SIGTSTP", None) else signum
             self._signal_target(child, target_sig, pgid=pgid)
+            if hasattr(signal, "SIGCONT"):
+                self._signal_target(child, signal.SIGCONT, pgid=pgid)
             raise _SupervisorStop(signum)
 
         previous = {}
@@ -1771,21 +2077,46 @@ class GeminiCreditKeys:
             with contextlib.suppress(ValueError, OSError):
                 previous[sig] = signal.signal(sig, _forward)
         try:
-            return self._watch_loop(key_id, child, pgid=pgid)
+            rc = self._watch_loop(key_id, child, pgid=pgid)
+            guardian_rc = rc
+            return rc if rc >= 0 else 128 + (-rc)
         except _SupervisorStop as stop:
             stopping["active"] = True
             self._close_heartbeat(child)
-            self._stop(child, pgid=pgid, sig=stop.signum)
+            owned_pgid = self._poll_owned_pgid(child)
+            self._stop(child, pgid=pgid, owned_pgid=owned_pgid, sig=stop.signum)
+            owned_pgid = self._poll_owned_pgid(child, wait_eof=True)
+            if self._pgid_alive(owned_pgid):
+                self._stop_pgid(owned_pgid, sig=stop.signum)
             return 128 + stop.signum
         finally:
             stopping["active"] = True
             self._close_heartbeat(child)
-            if hasattr(child, "poll") and child.poll() is None:
-                self._stop(child, pgid=pgid)
+            guardian_exited = hasattr(child, "poll") and child.poll() is not None
+            owned_pgid = self._poll_owned_pgid(child, wait_eof=guardian_exited)
+            if (
+                (hasattr(child, "poll") and child.poll() is None)
+                or self._pgid_alive(pgid)
+                or self._pgid_alive(owned_pgid)
+            ):
+                self._stop(child, pgid=pgid, owned_pgid=owned_pgid)
+                owned_pgid = self._poll_owned_pgid(child, wait_eof=True)
+                if self._pgid_alive(owned_pgid):
+                    self._stop_pgid(owned_pgid)
+            self._restore_terminal(
+                child,
+                pgid=pgid,
+                owned_pgid=owned_pgid,
+                force_termios=(guardian_rc is not None and guardian_rc < 0),
+            )
             for sig, handler in previous.items():
                 with contextlib.suppress(ValueError, OSError, TypeError):
                     signal.signal(sig, handler)
-            if hasattr(child, "poll") and child.poll() is not None:
+            meta = self._watch_meta.get(id(child))
+            status_timed_out = bool(meta and meta.get("status_timed_out"))
+            if created_meta:
+                self._watch_meta.pop(id(child), None)
+            if not status_timed_out and hasattr(child, "poll") and child.poll() is not None:
                 # Fold in what the session spent since the last check (or all of it, for a
                 # run shorter than one interval) while the live lock is still held.
                 with contextlib.suppress(Exception):
@@ -1793,20 +2124,84 @@ class GeminiCreditKeys:
 
     def _watch_loop(self, key_id: str, child: subprocess.Popen, *, pgid: int | None = None) -> int:
         status_failures = 0
+        beat_interval = max(0.02, min(float(WATCH_INTERVAL_S), float(WATCH_HEARTBEAT_S)))
+        self._pulse_heartbeat(child)
+        last_beat = time.monotonic()
         while True:
             check_at = time.monotonic() + float(WATCH_INTERVAL_S)
             while True:
-                remaining = check_at - time.monotonic()
+                now = time.monotonic()
+                remaining = check_at - now
                 if remaining <= 0:
                     break
-                step = min(remaining, max(0.02, float(WATCH_HEARTBEAT_S)))
+                until_beat = max(0.02, beat_interval - (now - last_beat))
+                step = min(remaining, until_beat)
                 try:
                     return child.wait(timeout=step)
                 except subprocess.TimeoutExpired:
+                    self._poll_owned_pgid(child)
+                    now = time.monotonic()
+                    if now - last_beat >= beat_interval:
+                        self._pulse_heartbeat(child)
+                        last_beat = now
+
+            # Run the status/ledger check off the main thread so slow lock or DB
+            # waits do not starve guardian heartbeats, while enforcing a bounded
+            # timeout so hung checks fail closed (and supervisor SIGSTOP freezes
+            # the main thread so heartbeats stop).
+            done = threading.Event()
+            outcome: dict[str, Any] = {}
+
+            def _check_status() -> None:
+                try:
+                    outcome["row"] = self.key_status(key_id)
+                except Exception as exc:  # noqa: BLE001 - handled on main thread
+                    outcome["error"] = exc
+                finally:
+                    done.set()
+
+            worker = threading.Thread(target=_check_status, name="ccswap-credit-status", daemon=True)
+            worker.start()
+            status_timeout = max(0.05, float(WATCH_STATUS_TIMEOUT_S))
+            status_deadline = time.monotonic() + status_timeout
+            while not done.is_set():
+                if hasattr(child, "poll"):
+                    rc = child.poll()
+                    if rc is not None:
+                        return rc
+                self._poll_owned_pgid(child)
+                now = time.monotonic()
+                if now >= status_deadline:
+                    meta = self._watch_meta.get(id(child))
+                    if meta is not None:
+                        meta["status_timed_out"] = True
+                    print(
+                        f"ccswap opencode-ultra run: stopping, status check for credit key {key_id} timed out",
+                        file=sys.stderr,
+                    )
+                    self._close_heartbeat(child)
+                    self._stop(child, pgid=pgid, owned_pgid=self._poll_owned_pgid(child))
+                    return 3
+                if now - last_beat >= beat_interval:
                     self._pulse_heartbeat(child)
-            try:
-                row = self.key_status(key_id)
-            except Exception:  # noqa: BLE001 - counted below; the ceiling cannot be enforced blind
+                    last_beat = now
+                wait_s = min(
+                    0.05,
+                    max(0.0, status_deadline - now),
+                    max(0.0, beat_interval - (now - last_beat)),
+                )
+                done.wait(timeout=wait_s)
+
+            if hasattr(child, "poll"):
+                rc = child.poll()
+                if rc is not None:
+                    return rc
+            now = time.monotonic()
+            if now - last_beat >= beat_interval:
+                self._pulse_heartbeat(child)
+                last_beat = now
+
+            if "error" in outcome:
                 status_failures += 1
                 if status_failures >= WATCH_MAX_STATUS_FAILURES:
                     print(
@@ -1814,10 +2209,11 @@ class GeminiCreditKeys:
                         file=sys.stderr,
                     )
                     self._close_heartbeat(child)
-                    self._stop(child, pgid=pgid)
+                    self._stop(child, pgid=pgid, owned_pgid=self._poll_owned_pgid(child))
                     return 3
                 continue
             status_failures = 0
+            row = outcome["row"]
             if row["disabled"] or row["status"] != STATUS_OK:
                 reason = "disabled" if row["disabled"] else row["status"]
                 print(
@@ -1826,24 +2222,35 @@ class GeminiCreditKeys:
                     file=sys.stderr,
                 )
                 self._close_heartbeat(child)
-                self._stop(child, pgid=pgid)
+                self._stop(child, pgid=pgid, owned_pgid=self._poll_owned_pgid(child))
                 return 3
 
     @classmethod
-    def _stop(cls, child: subprocess.Popen, *, pgid: int | None = None, sig: int = signal.SIGTERM) -> None:
+    def _stop(
+        cls,
+        child: subprocess.Popen,
+        *,
+        pgid: int | None = None,
+        owned_pgid: int | None = None,
+        sig: int = signal.SIGTERM,
+    ) -> None:
         if pgid is None:
             pgid = cls._isolated_pgid(child)
         target_sig = signal.SIGTERM if sig == getattr(signal, "SIGTSTP", None) else sig
-        cls._signal_target(child, target_sig, pgid=pgid)
-        try:
-            child.wait(timeout=WATCH_KILL_GRACE_S)
-        except subprocess.TimeoutExpired:
-            cls._signal_target(child, signal.SIGKILL, pgid=pgid)
-            with contextlib.suppress(OSError):
-                child.wait()
-        if pgid is not None and pgid > 0 and pgid != os.getpgrp():
-            with contextlib.suppress(ProcessLookupError, PermissionError, OSError):
-                os.killpg(pgid, signal.SIGKILL)
+        guardian_timed_out = False
+        if hasattr(child, "poll") and child.poll() is None:
+            cls._signal_target(child, target_sig, pgid=pgid)
+            if target_sig != signal.SIGKILL and hasattr(signal, "SIGCONT"):
+                cls._signal_target(child, signal.SIGCONT, pgid=pgid)
+            try:
+                child.wait(timeout=WATCH_KILL_GRACE_S)
+            except subprocess.TimeoutExpired:
+                guardian_timed_out = True
+                cls._signal_target(child, signal.SIGKILL, pgid=pgid)
+                with contextlib.suppress(OSError):
+                    child.wait()
+        cls._stop_pgid(pgid, sig=signal.SIGKILL)
+        cls._stop_pgid(owned_pgid, sig=signal.SIGKILL if guardian_timed_out else target_sig)
 
 
 def _error_message(text: str) -> str:
