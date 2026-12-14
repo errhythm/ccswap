@@ -392,6 +392,46 @@ class TestResolveByAlias:
         assert email == "account2@example.com"
 
 
+class TestResolveFromOneRead:
+    """resolve_account answers from a single read of the account list."""
+
+    @pytest.mark.parametrize("identifier", ["account2@example.com", "dev"])
+    @pytest.mark.parametrize("reads_before_swap", [1, 2, 3])
+    def test_resolve_account_answers_from_one_read(
+        self,
+        temp_home: Path,
+        sample_sequence_data: dict,
+        monkeypatch,
+        identifier: str,
+        reads_before_swap: int,
+    ):
+        """A swap in another terminal lands right after one read of the account
+        list. Whichever read that is, the email and organisation returned are
+        those of the account asked for, never the one the swap put in its slot."""
+        sample_sequence_data["accounts"]["1"]["organizationUuid"] = "org-1"
+        sample_sequence_data["accounts"]["2"]["organizationUuid"] = "org-2"
+        sample_sequence_data["accounts"]["2"]["alias"] = "dev"
+        switcher = ClaudeAccountSwitcher()
+        switcher._setup_directories()
+        switcher._write_json(switcher.sequence_file, sample_sequence_data)
+
+        read = switcher._get_sequence_data
+        reads: list[int] = []
+
+        def read_then_swap():
+            data = read()
+            reads.append(1)
+            if len(reads) == reads_before_swap:
+                switcher.swap_accounts("1", "2")
+            return data
+
+        monkeypatch.setattr(switcher, "_get_sequence_data", read_then_swap)
+
+        _, email, org_uuid = switcher.resolve_account(identifier)
+
+        assert (email, org_uuid) == ("account2@example.com", "org-2")
+
+
 class TestAliasCommand:
     """Test ClaudeAccountSwitcher.set_alias()/unset_alias()/list_aliases()."""
 
