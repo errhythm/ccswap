@@ -1137,3 +1137,23 @@ class TestUsageDetailsJson:
         assert "binding" not in usage_to_json(passed)
         live = {"five_hour": {"pct": 5.0, "resets_at": "2099-01-01T00:00:00+00:00"}, "binding": "5h"}
         assert usage_to_json(live)["binding"] == "5h"
+
+    def test_30d_scoped_window_duration_and_no_weekly_pace(self):
+        from ccswap.json_output import usage_to_json, usage_windows
+
+        now = 1_700_000_000.0
+        resets_at = (datetime.fromtimestamp(now, tz=timezone.utc) + timedelta(days=10)).isoformat()
+        usage = {
+            "spend": {"used": 42.5, "limit": 180.0, "pct": 23.6, "currency": "USD"},
+            "scoped": [{"name": "30d Ultra", "window": "30d", "pct": 23.6, "resets_at": resets_at}],
+        }
+        projected = usage_to_json(usage, fetched_at=now)
+        assert projected["spend"]["used"] == 42.5
+        assert projected["scoped"][0]["window"] == "30d"
+        assert "aheadOfPace" not in projected["scoped"][0]
+
+        windows = usage_windows(usage, fetched_at=now)
+        assert len(windows) == 1
+        assert windows[0]["label"] == "30d Ultra"
+        assert windows[0]["durationS"] == 30 * 86400
+        assert "aheadOfPace" not in windows[0]

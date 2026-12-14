@@ -62,7 +62,7 @@ def test_one_section_per_provider_in_order():
     labels = [s.label for s in PROVIDERS.values()]
     headers = [r.label.split("  ·")[0] for r in rows if r.action is None and not r.children
                and r.label.split("  ·")[0] in labels]
-    assert headers == ["Claude Code", "Codex", "Antigravity"]
+    assert headers == ["Claude Code", "Codex", "Antigravity", "OpenCode Ultra"]
     sw = [r for r in rows if r.action == "switch_to"]
     assert [(r.args, r.state) for r in sw] == [
         (("claude", 1), True), (("codex", 1), True), (("codex", 2), False), (("agy", 1), True)]
@@ -93,7 +93,7 @@ def test_usage_only_provider_has_no_switch_action(monkeypatch):
 def test_title_shows_submenu_and_auto_toggles():
     rows = mc.menu_spec(Fake())
     (title,) = _find(rows, "Title shows")
-    assert [c.label for c in title.children] == ["Auto", "Claude Code", "Codex", "Antigravity"]
+    assert [c.label for c in title.children] == ["Auto", "Claude Code", "Codex", "Antigravity", "OpenCode Ultra"]
     assert [c.args[1] for c in title.children if c.state] == ["codex"]
     toggles = [r for r in _walk(rows) if r.action == "set_auto"]
     assert [(r.args, r.state) for r in toggles] == [(("claude", False), True), (("codex", True), False)]

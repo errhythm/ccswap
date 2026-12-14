@@ -42,6 +42,8 @@ USAGE_RELOGIN_REQUIRED = "re-login needed"
 # (stash the foreign credential, restore the slot's backup), so autoswitch
 # should treat the active as unknown-headroom and fail over.
 USAGE_FOREIGN_CREDENTIAL = "foreign credential"
+USAGE_PILOT_EXPIRED = "pilot expired"
+USAGE_REFRESH_CONFLICT = "refresh conflict"
 
 
 def _window_to_json(entry: dict) -> dict:
@@ -217,6 +219,7 @@ def usage_to_json(usage: dict, fetched_at: float | None = None) -> dict:
 
 _DURATION_5H_S = 5 * 3600
 _DURATION_7D_S = 7 * 24 * 3600
+_DURATION_30D_S = 30 * 24 * 3600
 
 
 def usage_windows(usage: dict, fetched_at: float | None = None) -> list[dict]:
@@ -247,7 +250,11 @@ def usage_windows(usage: dict, fetched_at: float | None = None) -> list[dict]:
         add("weekly", "Weekly", usage["weekly"], _DURATION_7D_S, None)
     for entry in usage.get("scoped", ()):
         # An Antigravity window we don't know has no known length: null, and no weekly pace.
-        duration = {"5h": _DURATION_5H_S, "weekly": _DURATION_7D_S}.get(entry.get("window", "weekly"))
+        duration = {
+            "5h": _DURATION_5H_S,
+            "weekly": _DURATION_7D_S,
+            "30d": _DURATION_30D_S,
+        }.get(entry.get("window", "weekly"))
         if "group" in entry:
             window = entry.get("window", "weekly")
             # Groups can share a bucket, so the group is part of the id.
@@ -453,6 +460,10 @@ def usage_fields(
         return "relogin_required", None
     if entry == USAGE_FOREIGN_CREDENTIAL:
         return "foreign_credential", None
+    if entry == USAGE_PILOT_EXPIRED:
+        return "pilot_expired", None
+    if entry == USAGE_REFRESH_CONFLICT:
+        return "refresh_conflict", None
     if isinstance(entry, str):
         return "no_credentials", None
     return "unavailable", None

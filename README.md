@@ -56,6 +56,8 @@ Codex accounts work the same way: run `codex login`, then `ccswap codex add`.
 
 For personal Google Antigravity accounts, sign in with `agy`, then run `ccswap agy add`. Use `ccswap agy usage` for every quota group and `ccswap agy switch 2` to change the shared login. Set `ccswap config set autoswitch.antigravity true` and `ccswap auto` switches it for you on the Gemini quota. Existing CLI, App and IDE sessions may need a restart. [Antigravity accounts](docs/antigravity.md)
 
+For OpenCode with several personal Google AI Ultra accounts, run `ccswap opencode-ultra login` once per account. Each account gets its own isolated OpenCode data directory, and `ccswap opencode-ultra run --auto-pick -- <args>` launches OpenCode on one that has not hit its monthly 402. [OpenCode Ultra accounts](docs/opencode-ultra.md)
+
 You usually don't need to restart Claude Code after a switch. Codex always needs one. See [restarts](https://github.com/errhythm/ccswap/blob/main/docs/how-it-works.md#restarts-and-session-behavior).
 
 ## Common tasks
@@ -94,6 +96,7 @@ Optional [five-hour window warming](docs/auto-switching.md#optional-five-hour-wi
 - [Session mode](https://github.com/errhythm/ccswap/blob/main/docs/session-mode.md)
 - [Codex accounts](https://github.com/errhythm/ccswap/blob/main/docs/codex.md)
 - [Antigravity accounts](docs/antigravity.md)
+- [OpenCode Ultra accounts](docs/opencode-ultra.md)
 - [Dashboard and menu bar](https://github.com/errhythm/ccswap/blob/main/docs/dashboard.md)
 - [T3 Code hub](docs/hub.md): show ccswap quota in T3 Code as a CLIProxyAPI hub
 - [Extra-usage guard](docs/guard.md): a local proxy that stops Claude Code before it bills paid extra usage

@@ -166,19 +166,19 @@ async def test_arrow_keys_step_the_tabs_and_wrap_without_saving(tmp_path):
         await settle(pilot)
         assert app._view == "codex"  # startup shows the saved view
         seen = []
-        for _ in range(4):
+        for _ in range(5):
             await pilot.press("right")
             await settle(pilot)
             seen.append(app._view)
-        assert seen == ["agy", "combined", "claude", "codex"]  # wraps
+        assert seen == ["agy", "opencode-ultra", "combined", "claude", "codex"]  # wraps
         await pilot.press("left")
         await settle(pilot)
         assert app._view == "claude"
         await pilot.press("left", "left")
         await settle(pilot)
-        assert app._view == "agy"  # wraps backwards
+        assert app._view == "opencode-ultra"  # wraps backwards
         shown = [p.provider for p in app.screen.query("ProviderPanel") if p.display]
-        assert shown == ["agy"] or shown == []
+        assert shown == ["opencode-ultra"] or shown == []
     assert _saved(tmp_path) == before
 
 
@@ -588,10 +588,10 @@ async def test_sidebar_shows_at_120_cols_and_hides_below_live(tmp_path):
         assert sidebar.display and sidebar.region.width == 44
         assert "#1 → #2 at 90% of 5h" in str(app.screen.query_one("#up-next").render())
         assert "#2 → #1" in str(app.screen.query_one("#recent-switches").render())
-        app.step_view(-1)  # Antigravity: the log has no switches of its own
+        app.step_view(-1)  # OpenCode Ultra: manual switching only, no switches logged
         await settle(pilot)
         assert str(app.screen.query_one("#recent-switches").render()) == "no switches logged yet"
-        assert str(app.screen.query_one("#up-next").render()) == "Antigravity  manual switching only"
+        assert str(app.screen.query_one("#up-next").render()) == "OpenCode  manual switching only"
         app.step_view(1)
         await settle(pilot)
         for width, shown in ((119, False), (120, True), (100, False), (80, False), (125, True)):
@@ -1440,7 +1440,7 @@ async def test_star_hint_in_the_header_star_key_and_settings_row(tmp_path, monke
         await settle(pilot)
         header = app.screen.query_one(HeaderBar)
         assert str(header.render()).rstrip().endswith("★ star on GitHub *")
-        await pilot.resize_terminal(80, 24)
+        await pilot.resize_terminal(96, 24)
         await settle(pilot)
         assert str(header.render()).rstrip().endswith("★ star on GitHub *")  # still fits
         app.mask_accounts = True

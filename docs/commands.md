@@ -173,3 +173,5 @@ The verbs follow the provider's capabilities:
   account out of rotation.
 
 Codex keeps its own parser (`run`, `redeem-reset`, and so on).
+OpenCode Ultra (`ccswap opencode-ultra`) also keeps its own parser (`login`, `run`,
+`doctor`, `record-402`, and so on); see [OpenCode Ultra accounts](opencode-ultra.md).

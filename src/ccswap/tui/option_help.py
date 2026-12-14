@@ -11,7 +11,7 @@ OPTION_HELP = {
     "quit": "Close this app. Any auto-switch engine started by this app stops; separately running auto processes are not stopped.",
     "back": "Return to the previous menu without changing a setting.",
     "setting:theme": "Cycle dark, light and auto. Auto follows the terminal background.",
-    "setting:view": "Cycle all providers, Claude Code only, Codex only and Antigravity only. This filters the dashboard, Switch and Watch lists; administrative menus still show all accounts.",
+    "setting:view": "Cycle all providers, Claude Code only, Codex only, Antigravity only and OpenCode Ultra only. This filters the dashboard, Switch and Watch lists; administrative menus still show all accounts.",
     "setting:quota": "Count up as quota is used or count down as quota runs out.",
     "setting:quotaLabels": "Choose whether to add “used” or “left” after the percentage.",
     "setting:mask": "Hide account emails and organization names in supported displays. This does not remove credentials or change the active login.",

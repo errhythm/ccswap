@@ -67,7 +67,7 @@ def test_agy_uses_generic_parser(provider_factory, capsys):
 
 
 def test_fake_provider_in_list_json_and_own_list(fake_provider, provider_factory, capsys):
-    for pid in ("codex", "agy"):
+    for pid in ("codex", "agy", "opencode-ultra"):
         provider_factory(pid, MagicMock(**{"return_value.list_payload.return_value": {"accounts": []}}))
     run_main("list", "--json")
     out = json.loads(capsys.readouterr().out)
@@ -75,6 +75,10 @@ def test_fake_provider_in_list_json_and_own_list(fake_provider, provider_factory
     assert "fake" in [p["id"] for p in out["providers"]]
     run_main("fake", "list")
     assert capsys.readouterr().out == "fake accounts\n"
+
+
+def test_opencode_ultra_uses_custom_cli():
+    assert providers.get("opencode-ultra").cli is not None
 
 
 def test_provider_choice_comes_from_registry(fake_provider, capsys):

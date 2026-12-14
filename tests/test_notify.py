@@ -247,6 +247,7 @@ def test_dry_run_engine_gets_no_notifier(tmp_path: Path):
 def test_title_names_the_provider():
     assert notify.event_title("switch", "codex") == "Codex: Auto-switched account"
     assert notify.event_title("all-exhausted", "agy") == "Antigravity: All accounts exhausted"
+    assert notify.event_title("account-exhausted", "opencode-ultra") == "OpenCode Ultra: Account exhausted"
     assert notify.event_title("spend-active", "claude") == "Claude Code: Extra usage spend started"
     assert notify.event_title("spend-increase", "claude") == "Claude Code: Extra usage spend increased"
 
