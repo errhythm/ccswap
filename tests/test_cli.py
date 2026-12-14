@@ -1029,7 +1029,7 @@ class TestRunCommand:
             switcher = SimpleNamespace(
                 backup_dir=Path.cwd(),
                 _logger=None,
-                slot_for_directory=lambda cwd: (None, None),
+                account_for_directory=lambda cwd: (None, None, ""),
                 _is_running_in_container=lambda: True,
             )
             argv = ["cswap", "run", "--", sys.argv[1], "--output-format", "stream-json"]
@@ -2390,7 +2390,9 @@ class TestAliasCommand:
 class TestRunAutoResolve:
     """`cswap run` with no account resolves the cwd's directory mapping."""
 
-    def _fake_manager(self, calls):
+    def _fake_manager(self, calls, identities=None):
+        identities = [] if identities is None else identities
+
         class FakeSessionManager:
             def __init__(self, switcher):
                 pass
@@ -2403,8 +2405,10 @@ class TestRunAutoResolve:
                 share_history=None,
                 require_session=False,
                 *, quiet=False,
+                expected_identity=None,
             ):
                 calls.append(("run", identifier, claude_args, share, share_history))
+                identities.append(expected_identity)
 
             def exec_default(self, claude_args):
                 calls.append(("exec_default", claude_args))
@@ -2417,8 +2421,8 @@ class TestRunAutoResolve:
         sw._get_sequence_data_migrated.return_value = seq
         # Use the real resolvers, not MagicMock auto-attrs.
         sw._find_account_slot = ClaudeAccountSwitcher._find_account_slot
-        sw.slot_for_directory = (
-            lambda d: ClaudeAccountSwitcher.slot_for_directory(sw, d)
+        sw.account_for_directory = (
+            lambda d: ClaudeAccountSwitcher.account_for_directory(sw, d)
         )
         return sw
 
@@ -2440,15 +2444,18 @@ class TestRunAutoResolve:
             },
             "sequence": [2],
         }
-        calls = []
+        calls, identities = [], []
         monkeypatch.chdir(repo)
-        with patch("ccswap.session.SessionManager", self._fake_manager(calls)), \
+        with patch("ccswap.session.SessionManager",
+                   self._fake_manager(calls, identities)), \
              patch("ccswap.cli.ClaudeAccountSwitcher",
                    return_value=self._fake_switcher(backup, seq)), \
              patch("os.geteuid", return_value=1000, create=True), \
              patch.object(sys, "argv", ["claude-swap", "run"]):
             cli.main()
         assert ("run", "2", [], True, None) in calls
+        # The mapping's identity goes along, so a renumbered slot is refused.
+        assert identities == [("work@co.com", "org-1")]
 
     def test_mapped_subdir_inherits(self, tmp_path, monkeypatch):
         from ccswap.mappings import MappingStore
@@ -2720,7 +2727,9 @@ class TestRunAutoResolve:
         )
         monkeypatch.setattr(
             session_mod.SessionManager, "setup_session",
-            lambda self, ident, share, share_history=None, quiet=False: (backup / "sessions" / "2", "2", "other@x.com"),
+            lambda self, ident, share, share_history=None, quiet=False, expected_identity=None: (
+                backup / "sessions" / "2", "2", "other@x.com"
+            ),
         )
 
         # Direct-launch fast path (active account): --quiet suppresses the direct-launch notice.

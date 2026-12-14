@@ -1295,6 +1295,9 @@ class ClaudeAccountSwitcher:
     def _post_backup_write(self, account_num: str, email: str) -> None:
         """Invalidate the slot's session profile after backup credentials change.
 
+        Called only for a write that left the profile behind (see
+        ``_write_account_credentials``).
+
         Backup credentials changed (re-login via --add-account, --add-token,
         import, switch backing up, or a usage-refresh rotation): a session profile
         seeded from the old credentials may now hold a stale or rotated-out token
@@ -1328,11 +1331,31 @@ class ClaudeAccountSwitcher:
     def _write_account_credentials(
         self, account_num: str, email: str, credentials: str
     ) -> None:
-        """Write account credentials to backup, then invalidate the slot's session.
+        """Write account credentials to backup, then invalidate the slot's
+        session profile when the write left it behind.
+
+        The profile is behind only when the backup now holds a refresh token
+        the profile does not. Two writes therefore leave its login alone:
+
+        - One that keeps the backup's refresh token (the same bytes, or a new
+          access token for the same login). The profile is no further behind
+          than it was, and a stale marker it already has stays.
+        - One that gives the backup the refresh token the profile holds. The
+          backup caught up with the profile, so a stale marker is cleared.
+
+        Invalidating on either would discard a profile level with or ahead of
+        the backup: once a running claude has refreshed inside its profile,
+        that profile holds the only valid generation, and the next run would
+        seed it from a spent refresh token instead.
+
+        Neither case is assumed from a failed read. A previous backup that
+        cannot be read counts as changed, and the profile's login is read
+        strictly: with its Keychain item unreadable, the plaintext seed beside
+        it may be older than the login claude holds.
 
         The store performs the pure write and raises on failure *before* returning,
-        so ``_post_backup_write`` (the session-invalidation chokepoint) runs exactly
-        once and only after a successful write.
+        so ``_post_backup_write`` (the session-invalidation chokepoint) runs at
+        most once and only after a successful write.
 
         PAST THE STORE WRITE, NOTHING MAY RAISE. The write ADVANCES the slot,
         and every caller reads an exception from this method as "the persist
@@ -1359,8 +1382,34 @@ class ClaudeAccountSwitcher:
         ``Exception`` disarmed exactly that guard for every write routing
         through here.
         """
+        previous, previous_unreadable = self._read_account_credentials_ex(
+            account_num, email
+        )
+        written = oauth.credential_fingerprint(credentials)
+        keeps_refresh_token = (
+            bool(previous)
+            and not previous_unreadable
+            and oauth.credential_fingerprint(previous) == written
+        )
         self._store._write_account_credentials(account_num, email, credentials)
+        if keeps_refresh_token:
+            return
         try:
+            from ccswap.session import (
+                clear_session_stale,
+                read_config_dir_credentials,
+            )
+
+            session_dir = self._session_dir(account_num, email)
+            try:
+                profile = read_config_dir_credentials(
+                    str(session_dir), strict_keychain=True
+                )
+            except CredentialReadError:
+                profile = None
+            if profile and oauth.credential_fingerprint(profile) == written:
+                clear_session_stale(session_dir)
+                return
             self._post_backup_write(account_num, email)
         except OSError:
             from ccswap.session import mark_session_stale
@@ -1610,6 +1659,11 @@ class ClaudeAccountSwitcher:
         Nothing has moved yet at the call sites, so an unreadable verdict
         aborts here rather than committing a swap/move that silently drops
         the slot's live refresh token in favor of an empty destination.
+
+        A login an earlier refresh got and could not save is adopted into the
+        backup first (``_adopt_stashed_successor``): it is set aside under the
+        slot number the caller is about to change, and the backup it replaces
+        holds a spent refresh token. Unreadable set-aside logins abort too.
         """
         creds, unreadable = self._read_account_credentials_ex(account_num, email)
         if unreadable:
@@ -1618,7 +1672,49 @@ class ClaudeAccountSwitcher:
                 "read (keychain unavailable?); nothing was changed. Retry "
                 "once it is readable again."
             )
-        return creds
+        try:
+            adopted = self._adopt_stashed_successor(account_num, email, creds)
+        except CredentialReadError as e:
+            raise ConfigError(
+                "The logins set aside by earlier refreshes could not be read, "
+                f"so whether Account-{account_num} has a newer login waiting "
+                "cannot be told. Nothing was changed. Retry once they are "
+                "readable again, or see `ccswap unclaimed`."
+            ) from e
+        return adopted or creds
+
+    def _ensure_no_refresh_in_flight(self, account_num: str, action: str) -> None:
+        """Refuse a swap or move while the slot's stored login is being
+        refreshed. The caller holds ``self.lock_file``.
+
+        A refresh saves its new login under the slot number it started with,
+        and only while that slot still stores the login it sent
+        (``consume_backup_grant``). After a swap or move in between, the new
+        login is set aside for the old number where nothing adopts it, and
+        the account's new slot keeps a spent refresh token.
+
+        The gate holds the consume lock from before it reads the stored login
+        (under ``self.lock_file``) until it has dealt with the reply, so with
+        ``self.lock_file`` held here a free consume lock means no refresh has
+        read what it will send. The lock is tried once, never waited for: a
+        refresh that holds it needs ``self.lock_file`` to finish. A lock file
+        that cannot be opened refuses too.
+        """
+        consume_lock = FileLock(self.credentials_dir / f".consume-{account_num}.lock")
+        try:
+            free = consume_lock.acquire(timeout=0)
+        except OSError as e:
+            raise ConfigError(
+                f"Account-{account_num}'s refresh lock could not be opened "
+                f"({e.strerror or e}), so whether its stored login is being "
+                "refreshed cannot be told. Nothing was changed."
+            ) from e
+        if not free:
+            raise LockError(
+                f"Account-{account_num}'s stored login is being refreshed "
+                f"right now. Nothing was changed; retry {action} in a moment."
+            )
+        consume_lock.release()
 
     def _swap_accounts_locked(self, first: str, second: str) -> tuple[str, str]:
         """Body of :meth:`swap_accounts`; the caller holds ``self.lock_file``.
@@ -1655,6 +1751,8 @@ class ClaudeAccountSwitcher:
         # under a running process.
         self._ensure_no_live_session(num_a, email_a, "--swap-accounts")
         self._ensure_no_live_session(num_b, email_b, "--swap-accounts")
+        self._ensure_no_refresh_in_flight(num_a, "--swap-accounts")
+        self._ensure_no_refresh_in_flight(num_b, "--swap-accounts")
 
         # A profile that rotated past its backup advances the backup first:
         # the backup is what moves, and the profile's Keychain item is deleted
@@ -2115,6 +2213,7 @@ class ClaudeAccountSwitcher:
         # Relocating backups/session under a live session-mode claude would
         # pull state out from under a running process.
         self._ensure_no_live_session(num_src, email, "--move-account")
+        self._ensure_no_refresh_in_flight(num_src, "--move-account")
 
         # Same as swap: the backup is what moves, and the profile's Keychain
         # item is deleted with the old slot key, so a profile that rotated
@@ -2209,38 +2308,52 @@ class ClaudeAccountSwitcher:
         self._logger.info(f"Moved slot: {num_src} ({email}) -> {target}")
 
     def slot_for_directory(self, directory: str | Path) -> tuple[str | None, str | None]:
-        """Resolve a directory to its mapped account slot, for `cswap run`.
+        """Resolve a directory to its mapped account slot.
 
         Returns (slot, email): (None, None) when no mapping covers the
         directory, (None, email) when a mapping exists but its account was
         removed, and (slot, email) when the mapping resolves.
+        """
+        slot, email, _ = self.account_for_directory(directory)
+        return slot, email
+
+    def account_for_directory(
+        self, directory: str | Path
+    ) -> tuple[str | None, str | None, str]:
+        """Resolve a directory to its mapped account, for `ccswap run`.
+
+        Returns (slot, email, organizationUuid), shaped like
+        ``slot_for_directory`` with the organisation added ("" when no
+        mapping covers the directory). The slot is only where the account
+        sat when this was read: a later swap or move renumbers it, so a
+        caller that acts on the slot hands the identity along with it.
         """
         from ccswap.mappings import MappingStore, entry_accounts
         from ccswap.session import pick_mapped_slot
 
         match = MappingStore(self.backup_dir).resolve(directory)
         if match is None:
-            return None, None
+            return None, None, ""
         _, entry = match
         accounts = entry_accounts(entry)
         seq = self._get_sequence_data_migrated() or {}
         found = [
-            (slot, email)
+            (slot, (email, org))
             for email, org in accounts
             if (slot := self._find_account_slot(seq, email, org))
         ]
         if not found:
-            return None, accounts[0][0]
+            return None, accounts[0][0], accounts[0][1]
         try:
             slot, why = pick_mapped_slot(self, [s for s, _ in found])
         except Exception:  # a launch must not fail on the picker, as with run.autoPick
             self._logger.debug("mapped-account picker failed", exc_info=True)
             slot, why = found[0][0], None
-        if why is None and dict(found)[slot] != accounts[0][0]:
+        if why is None and dict(found)[slot][0] != accounts[0][0]:
             why = f"first mapped account {accounts[0][0]} is no longer saved, using account {slot}"
         if why:
             print(dimmed(f"ccswap run: {why}"))
-        return slot, dict(found)[slot]
+        return slot, *dict(found)[slot]
 
     def list_mappings(self) -> None:
         """Print all directory → account mappings (for `cswap map`)."""

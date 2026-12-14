@@ -94,7 +94,8 @@ def test_the_file_backend_on_macos_still_reads_the_keychain(switcher):
     run, _ = _login_as("old@x.com")
     with patch("ccswap.session.read_config_dir_credentials", return_value=_creds("kc")) as read:
         _relogin(switcher, "2", run)
-    assert read.call_args.kwargs == {"strict_keychain": False, "use_keychain": True}
+    # The first read is the login capture; the backup write reads the profile after it.
+    assert read.call_args_list[0].kwargs == {"strict_keychain": False, "use_keychain": True}
     assert switcher._read_account_credentials("2", "old@x.com") == _creds("kc")
 
 

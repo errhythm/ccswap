@@ -268,8 +268,13 @@ def _run_launch(args: argparse.Namespace, tail: list[str]) -> None:
 
         # No account given: resolve from the current directory's mapping unless
         # --auto-pick was explicitly requested on the command line.
-        slot, email = (None, None) if args.auto_pick else switcher.slot_for_directory(os.getcwd())
-        if slot is not None:
+        # The mapping names an account; the slot is only where it sat a
+        # moment ago, so the identity goes along and run refuses another one.
+        slot, email, org_uuid = (
+            (None, None, "") if args.auto_pick
+            else switcher.account_for_directory(os.getcwd())
+        )
+        if slot is not None and email is not None:
             _refuse_session_in_file_backend(switcher)
             manager.run(
                 slot,
@@ -278,6 +283,7 @@ def _run_launch(args: argparse.Namespace, tail: list[str]) -> None:
                 share_history=args.share_history,
                 require_session=args.require_session,
                 quiet=args.quiet,
+                expected_identity=(email, org_uuid),
             )
             return  # only reachable in tests
         if email is not None:
