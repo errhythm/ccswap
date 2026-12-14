@@ -2206,38 +2206,52 @@ class ClaudeAccountSwitcher:
         self._logger.info(f"Moved slot: {num_src} ({email}) -> {target}")
 
     def slot_for_directory(self, directory: str | Path) -> tuple[str | None, str | None]:
-        """Resolve a directory to its mapped account slot, for `cswap run`.
+        """Resolve a directory to its mapped account slot.
 
         Returns (slot, email): (None, None) when no mapping covers the
         directory, (None, email) when a mapping exists but its account was
         removed, and (slot, email) when the mapping resolves.
+        """
+        slot, email, _ = self.account_for_directory(directory)
+        return slot, email
+
+    def account_for_directory(
+        self, directory: str | Path
+    ) -> tuple[str | None, str | None, str]:
+        """Resolve a directory to its mapped account, for `ccswap run`.
+
+        Returns (slot, email, organizationUuid), shaped like
+        ``slot_for_directory`` with the organisation added ("" when no
+        mapping covers the directory). The slot is only where the account
+        sat when this was read: a later swap or move renumbers it, so a
+        caller that acts on the slot hands the identity along with it.
         """
         from ccswap.mappings import MappingStore, entry_accounts
         from ccswap.session import pick_mapped_slot
 
         match = MappingStore(self.backup_dir).resolve(directory)
         if match is None:
-            return None, None
+            return None, None, ""
         _, entry = match
         accounts = entry_accounts(entry)
         seq = self._get_sequence_data_migrated() or {}
         found = [
-            (slot, email)
+            (slot, (email, org))
             for email, org in accounts
             if (slot := self._find_account_slot(seq, email, org))
         ]
         if not found:
-            return None, accounts[0][0]
+            return None, accounts[0][0], accounts[0][1]
         try:
             slot, why = pick_mapped_slot(self, [s for s, _ in found])
         except Exception:  # a launch must not fail on the picker, as with run.autoPick
             self._logger.debug("mapped-account picker failed", exc_info=True)
             slot, why = found[0][0], None
-        if why is None and dict(found)[slot] != accounts[0][0]:
+        if why is None and dict(found)[slot][0] != accounts[0][0]:
             why = f"first mapped account {accounts[0][0]} is no longer saved, using account {slot}"
         if why:
             print(dimmed(f"ccswap run: {why}"))
-        return slot, dict(found)[slot]
+        return slot, *dict(found)[slot]
 
     def list_mappings(self) -> None:
         """Print all directory → account mappings (for `cswap map`)."""
