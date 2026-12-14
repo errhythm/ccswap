@@ -319,3 +319,82 @@ class TestTuiToggle:
                 await settle(pilot)
                 assert calls == [(tmp_path, "claude.mod", True)]
                 assert labels()["claude:claude.mod"] == "on"
+
+
+class TestDisableAccountDialog:
+    KEY = "claude.disableAccountDialog"
+    ENV = "CLAUDE_CODE_DISABLE_ACCOUNT_DIALOG"
+
+    def test_set_true_writes_env_and_false_removes_only_ours(self, env):
+        path, root = env
+        _write(path, {"model": "opus", "env": {"A": "1"}})
+        set_setting(root, self.KEY, "true")
+        assert _read(path) == {"model": "opus", "env": {"A": "1", self.ENV: "1"}}
+        assert _read(root / "settings.json")["claude"]["disableAccountDialog"] is True
+        set_setting(root, self.KEY, "false")
+        assert _read(path) == {"model": "opus", "env": {"A": "1"}}
+
+    def test_false_drops_an_env_block_it_emptied_and_keeps_a_foreign_value(self, env):
+        path, root = env
+        set_setting(root, self.KEY, "true")
+        set_setting(root, self.KEY, "false")
+        assert _read(path) == {}
+        _write(path, {"env": {self.ENV: "yes"}})
+        set_setting(root, self.KEY, "false")
+        assert _read(path) == {"env": {self.ENV: "yes"}}
+
+    def test_failed_claude_write_rolls_our_setting_back(self, env):
+        path, root = env
+        path.write_text("{not json", encoding="utf-8")
+        with pytest.raises(ConfigError):
+            set_setting(root, self.KEY, "true")
+        assert not (root / "settings.json").exists()
+        assert path.read_text(encoding="utf-8") == "{not json"
+
+    def test_os_error_on_claude_write_rolls_our_setting_back(self, env, monkeypatch):
+        import ccswap.claude_integration as ci
+
+        _, root = env
+
+        def boom(_value):
+            raise PermissionError("read-only ~/.claude")
+
+        monkeypatch.setattr(ci, "apply_disable_account_dialog", boom)
+        with pytest.raises(OSError):
+            set_setting(root, self.KEY, "true")
+        assert not (root / "settings.json").exists()
+
+    def test_unset_removes_entry_only_when_we_stored_true(self, env):
+        from ccswap.settings import unset_setting
+
+        path, root = env
+        _write(path, {"env": {self.ENV: "1"}})  # set by hand
+        set_setting(root, self.KEY, "false")
+        assert unset_setting(root, self.KEY)
+        assert _read(path) == {}  # false removed the "1" entry
+        _write(path, {"env": {self.ENV: "1"}})
+        set_setting(root, self.KEY, "true")
+        assert unset_setting(root, self.KEY)
+        assert "env" not in _read(path)
+
+    def test_unset_of_false_leaves_a_hand_added_entry(self, env):
+        from ccswap.settings import unset_setting
+
+        path, root = env
+        set_setting(root, self.KEY, "false")
+        _write(path, {"env": {self.ENV: "1"}})
+        assert unset_setting(root, self.KEY)
+        assert _read(path) == {"env": {self.ENV: "1"}}
+
+    def test_hint_due(self, env, monkeypatch):
+        path, root = env
+        monkeypatch.delenv(self.ENV, raising=False)
+        assert ci.account_dialog_hint_due(root)
+        monkeypatch.setenv(self.ENV, "1")
+        assert not ci.account_dialog_hint_due(root)
+        monkeypatch.delenv(self.ENV)
+        _write(path, {"env": {self.ENV: "1"}})
+        assert not ci.account_dialog_hint_due(root)
+        _write(path, {})
+        set_setting(root, self.KEY, "false")
+        assert not ci.account_dialog_hint_due(root)

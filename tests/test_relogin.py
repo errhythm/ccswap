@@ -94,7 +94,8 @@ def test_the_file_backend_on_macos_still_reads_the_keychain(switcher):
     run, _ = _login_as("old@x.com")
     with patch("ccswap.session.read_config_dir_credentials", return_value=_creds("kc")) as read:
         _relogin(switcher, "2", run)
-    assert read.call_args.kwargs == {"strict_keychain": False, "use_keychain": True}
+    # The first read is the login capture; the backup write reads the profile after it.
+    assert read.call_args_list[0].kwargs == {"strict_keychain": False, "use_keychain": True}
     assert switcher._read_account_credentials("2", "old@x.com") == _creds("kc")
 
 
@@ -168,3 +169,18 @@ def test_a_setup_token_slot_is_refused_before_any_login(switcher):
     with pytest.raises(ConfigError, match="holds a token"):
         _relogin(switcher, "2", run)
     assert calls == []
+
+
+def test_the_live_login_not_the_label_decides_which_account_is_active(switcher):
+    # .claude.json names slot 1, but the live login is slot 2's.
+    with patch.object(
+        ClaudeAccountSwitcher, "live_login_account", return_value=("old@x.com", ORG)
+    ):
+        run, calls = _login_as("old@x.com")
+        with pytest.raises(ConfigError, match="active login"):
+            _relogin(switcher, "2", run)
+        assert calls == []
+
+        run, _ = _login_as("live@x.com")
+        _relogin(switcher, "1", run, {"uuid": "u", "email": "live@x.com", "organizationUuid": ORG})
+        assert switcher._read_account_credentials("1", "live@x.com") == _creds("new")

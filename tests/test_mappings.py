@@ -322,4 +322,4 @@ def test_run_launches_the_first_mapped_account_when_the_picker_fails(tmp_path, m
     sw._find_account_slot.side_effect = lambda seq, email, org: {"a@x.com": "4", "b@x.com": "1"}[email]
     MappingStore(sw.backup_dir).set_accounts(tmp_path, [("a@x.com", ""), ("b@x.com", "")])
     monkeypatch.setattr(session, "pick_mapped_slot", MagicMock(side_effect=OSError("keychain")))
-    assert ClaudeAccountSwitcher.slot_for_directory(sw, tmp_path) == ("4", "a@x.com")
+    assert ClaudeAccountSwitcher.account_for_directory(sw, tmp_path) == ("4", "a@x.com", "")

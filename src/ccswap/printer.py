@@ -24,12 +24,14 @@ _PALETTES: dict[str, dict[str, str]] = {
         "muted": "\033[38;5;250m",  # soft gray -- readable, but quieter than normal
         "red": "\033[31m",
         "yellow": "\033[33m",
+        "green": "\033[32m",
     },
     "light": {
         "accent": "\033[38;2;149;76;42m",  # #954c2a burnt sienna
         "muted": "\033[38;2;99;93;85m",  # #635d55
         "red": "\033[38;2;173;49;40m",  # #ad3128
         "yellow": "\033[38;2;121;89;17m",  # #795911 deep ochre
+        "green": "\033[38;2;61;107;61m",  # #3d6b3d forest green
     },
 }
 
@@ -169,6 +171,25 @@ def bold_accent(text: str) -> str:
 def yellowed(text: str) -> str:
     """Yellow for warning-toned text (string form; ``warning()`` prints)."""
     return _style(text, _pal("yellow"))
+
+
+# Severity bands: amber from 70% used, red from 90% (the auto-switch default).
+USAGE_WARN_PCT = 70.0
+USAGE_CRIT_PCT = 90.0
+USAGE_BAR_WIDTH = 10
+
+
+def usage_cell(text: str, used: float, shown: float) -> str:
+    """A usage figure coloured by how much is *used*, followed by a bar filled to
+    ``shown`` (the used or remaining pct being displayed). Plain ``text`` when
+    colours are off. Ends by restoring ``muted`` because rows are muted-wrapped."""
+    if not colors_enabled():
+        return text
+    color = _pal("red" if used >= USAGE_CRIT_PCT else "yellow" if used >= USAGE_WARN_PCT else "green")
+    filled = min(USAGE_BAR_WIDTH, max(0, round(shown / 100 * USAGE_BAR_WIDTH)))
+    filled = max(filled, 1) if shown > 0 else filled
+    bar = _style("━" * filled, color) + _style("─" * (USAGE_BAR_WIDTH - filled), _DIM)
+    return f"{_style(text, color)}  {bar}{_pal('muted')}"
 
 
 # --- Line printers (call print() internally) ---

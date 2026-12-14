@@ -37,6 +37,7 @@ class QuotaLabels(StrEnum):
 class QuotaDisplay:
     direction: QuotaDirection = QuotaDirection.USED
     labels: QuotaLabels = QuotaLabels.LEFT
+    bars: bool = True  # ui.usageBars: draw a bar per window (colour terminals only)
 
     def percent(self, used: float) -> float:
         return self.direction.percent(used)
@@ -47,6 +48,16 @@ class QuotaDisplay:
         word = "left" if self.direction == QuotaDirection.REMAINING else "used"
         figure = f"{self.percent(used):{width}{number_format}}%"
         return f"{figure} {word}" if self.labels.includes(word) else figure
+
+    def cell(self, used: float | None, *, width: int = 0) -> str:
+        """``label`` plus, on a colour terminal with bars on, a severity-coloured
+        bar. Plain ``label`` text everywhere else (piped, NO_COLOR, bars off)."""
+        from ccswap.printer import usage_cell  # printer imports nothing from here
+
+        text = self.label(used, width=width)
+        if not self.bars or not isinstance(used, (int, float)):
+            return text
+        return usage_cell(text, used, self.percent(used))
 
     def switch_point(self, used: float) -> str:
         return self.label(used, number_format=".10g")

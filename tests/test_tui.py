@@ -2968,11 +2968,11 @@ class TestMaskToggle:
             await settle(pilot)
             from ccswap.tui.widgets import AccountsPanel
 
-            assert "Mask off" in footer_labels(app.screen)
+            assert "Mask off" in await footer_after(pilot)
             assert "alice@acme.com" in app.screen.query_one(AccountsPanel).render_text().plain
             await pilot.press("m")
             await settle(pilot)
-            assert "Mask on" in footer_labels(app.screen)
+            assert "Mask on" in await footer_after(pilot)
             assert "Mask off" not in footer_labels(app.screen)
             plain = app.screen.query_one(AccountsPanel).render_text().plain
             assert "alice@acme.com" not in plain

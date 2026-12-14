@@ -45,6 +45,53 @@ class TestResetSortKey:
         assert reset_sort_key([], "reset", NOW) == float("inf")
 
 
+class TestUsableSortKey:
+    def test_usable_then_blocked_by_last_reset_then_unknown_end_then_no_reading(self):
+        usable = [("5h", 99.0, _at(1)), ("7d", 10.0, _at(9))]
+        soon = [("5h", 100.0, _at(1)), ("7d", 10.0, _at(9))]
+        both_full = [("5h", 100.0, _at(1)), ("7d", 100.0, _at(5))]
+        no_end = [("5h", 100.0, None)]
+        passed = [("5h", 100.0, _at(-1))]  # reading predates the reset: not blocked
+        keys = [reset_sort_key(w, "usable", NOW) for w in (usable, soon, both_full, no_end, [])]
+        assert keys == sorted(keys) and len(set(keys)) == 5
+        assert reset_sort_key(passed, "usable", NOW) == reset_sort_key(usable, "usable", NOW)
+        assert reset_sort_key(both_full, "usable", NOW) == NOW + 5 * 3600
+
+
+def test_claude_list_usable_first_orders_by_availability(
+    temp_home, mock_claude_config, sample_sequence_data
+):
+    sample_sequence_data["accounts"]["3"] = {**sample_sequence_data["accounts"]["2"], "email": "c@x.com"}
+    switcher = ClaudeAccountSwitcher()
+    switcher._setup_directories()
+    switcher._write_json(switcher.sequence_file, sample_sequence_data)
+    full = lambda h: {"five_hour": {"pct": 100.0, "resets_at": _at(h)}}  # noqa: E731
+    entries = {
+        "1": UsageEntry(last_good=full(2)),
+        "2": UsageEntry(last_good=full(1)),
+        "3": UsageEntry(last_good=_usage(4, 30)),
+    }
+    infos = [(int(n), f"{n}@x.com", "", "", n == "1", "", "") for n in ("1", "2", "3")]
+    with patch.object(switcher, "_build_accounts_info", return_value=infos), \
+         patch.object(switcher, "_collect_usage_entries", return_value=entries), \
+         patch.object(switcher, "_plans_for_pass", return_value={}), \
+         patch.object(switcher._usage_store, "clock", return_value=NOW):
+        payload = switcher.list_payload("usable")
+    assert [a["number"] for a in payload["accounts"]] == [3, 2, 1]
+
+
+def test_usable_first_cli_rules(capsys):
+    for argv, message in (
+        (["--usable-first", "--status"], "--usable-first can only be used with 'list'"),
+        (["list", "--usable-first", "--sort", "reset"], "cannot be combined with --sort"),
+    ):
+        with patch.object(sys, "argv", ["ccswap", *argv]):
+            with pytest.raises(SystemExit) as excinfo:
+                cli.main()
+        assert excinfo.value.code == 2
+        assert message in capsys.readouterr().err
+
+
 @pytest.mark.parametrize("sort, order", [("reset", [3, 1, 2]), ("5h", [3, 2, 1]), ("7d", [1, 2, 3])])
 def test_claude_list_sorts_by_next_reset(temp_home, mock_claude_config, sample_sequence_data, sort, order):
     sample_sequence_data["accounts"]["3"] = {**sample_sequence_data["accounts"]["2"], "email": "c@x.com"}

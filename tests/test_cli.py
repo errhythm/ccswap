@@ -869,6 +869,26 @@ class TestRunCommand:
         calls = self._dispatch(["run", "2", "--quiet"])
         assert ("run", "2", [], True, None, False, True) in calls
 
+    @pytest.mark.parametrize("argv, identifier, claude_args", [
+        (["2"], "2", ["remote-control"]),
+        (["a@b.c", "laptop"], "a@b.c", ["remote-control", "--name", "laptop"]),
+        (["2", "-n", "laptop", "-w", "-c"], "2",
+         ["remote-control", "--name", "laptop", "--continue", "--spawn", "worktree"]),
+        (["2", "--capacity", "4"], "2", ["remote-control", "--capacity", "4"]),
+        (["2", "laptop", "--spawn", "worktree", "--", "-d"], "2",
+         ["remote-control", "--name", "laptop", "--spawn", "worktree", "-d"]),
+    ])
+    @pytest.mark.parametrize("verb", ["rc", "remote-control"])
+    def test_rc_is_run_with_remote_control_in_front(self, verb, argv, identifier, claude_args):
+        calls = self._dispatch([verb, *argv])
+        assert ("run", identifier, claude_args, True, None, False, False) in calls
+
+    def test_rc_rejects_a_name_given_twice_and_extra_positionals(self):
+        for argv in (["rc", "2", "x", "-n", "y"], ["rc", "2", "x", "y"]):
+            with pytest.raises(SystemExit) as excinfo:
+                self._dispatch(argv)
+            assert excinfo.value.code == 2
+
     def test_run_by_email(self):
         calls = self._dispatch(["run", "user@example.com"])
         assert ("run", "user@example.com", [], True, None, False, False) in calls
@@ -1029,7 +1049,7 @@ class TestRunCommand:
             switcher = SimpleNamespace(
                 backup_dir=Path.cwd(),
                 _logger=None,
-                slot_for_directory=lambda cwd: (None, None),
+                account_for_directory=lambda cwd: (None, None, ""),
                 _is_running_in_container=lambda: True,
             )
             argv = ["cswap", "run", "--", sys.argv[1], "--output-format", "stream-json"]
@@ -1443,6 +1463,16 @@ class TestAutoCommand:
 
     def test_loop_mode_returns_loop_exit(self, temp_home):
         assert self._run([], temp_home) == 0
+
+    def test_loop_prints_account_dialog_hint_once_and_not_for_json_once_or_dry_run(
+        self, temp_home, monkeypatch, capsys
+    ):
+        monkeypatch.delenv("CLAUDE_CODE_DISABLE_ACCOUNT_DIALOG", raising=False)
+        self._run([], temp_home)
+        assert "claude.disableAccountDialog" in capsys.readouterr().err
+        for argv in (["--json"], ["--once"], ["--dry-run"]):
+            self._run(argv, temp_home)
+            assert "disableAccountDialog" not in capsys.readouterr().err
         assert self.FakeEngine.instances  # loop path constructed the engine
 
     def test_flags_override_settings_json(self, temp_home):
@@ -2390,7 +2420,9 @@ class TestAliasCommand:
 class TestRunAutoResolve:
     """`cswap run` with no account resolves the cwd's directory mapping."""
 
-    def _fake_manager(self, calls):
+    def _fake_manager(self, calls, identities=None):
+        identities = [] if identities is None else identities
+
         class FakeSessionManager:
             def __init__(self, switcher):
                 pass
@@ -2403,8 +2435,10 @@ class TestRunAutoResolve:
                 share_history=None,
                 require_session=False,
                 *, quiet=False,
+                expected_identity=None,
             ):
                 calls.append(("run", identifier, claude_args, share, share_history))
+                identities.append(expected_identity)
 
             def exec_default(self, claude_args):
                 calls.append(("exec_default", claude_args))
@@ -2414,11 +2448,12 @@ class TestRunAutoResolve:
     def _fake_switcher(self, backup, seq):
         sw = MagicMock()
         sw.backup_dir = backup
+        sw.lock_file = backup / ".lock"  # run() takes it before the exec
         sw._get_sequence_data_migrated.return_value = seq
         # Use the real resolvers, not MagicMock auto-attrs.
         sw._find_account_slot = ClaudeAccountSwitcher._find_account_slot
-        sw.slot_for_directory = (
-            lambda d: ClaudeAccountSwitcher.slot_for_directory(sw, d)
+        sw.account_for_directory = (
+            lambda d: ClaudeAccountSwitcher.account_for_directory(sw, d)
         )
         return sw
 
@@ -2440,15 +2475,18 @@ class TestRunAutoResolve:
             },
             "sequence": [2],
         }
-        calls = []
+        calls, identities = [], []
         monkeypatch.chdir(repo)
-        with patch("ccswap.session.SessionManager", self._fake_manager(calls)), \
+        with patch("ccswap.session.SessionManager",
+                   self._fake_manager(calls, identities)), \
              patch("ccswap.cli.ClaudeAccountSwitcher",
                    return_value=self._fake_switcher(backup, seq)), \
              patch("os.geteuid", return_value=1000, create=True), \
              patch.object(sys, "argv", ["claude-swap", "run"]):
             cli.main()
         assert ("run", "2", [], True, None) in calls
+        # The mapping's identity goes along, so a renumbered slot is refused.
+        assert identities == [("work@co.com", "org-1")]
 
     def test_mapped_subdir_inherits(self, tmp_path, monkeypatch):
         from ccswap.mappings import MappingStore
@@ -2707,6 +2745,8 @@ class TestRunAutoResolve:
         )
         sw._account_kind.return_value = "oauth"
         sw._get_current_account.return_value = ("active@x.com", "org-1")
+        # The default login is the account the config names.
+        sw.live_login_account.side_effect = lambda labelled: labelled
 
         def fake_exec(self, claude_bin, claude_args, env):
             raise _ExecCalled(claude_bin, claude_args, env)
@@ -2720,7 +2760,9 @@ class TestRunAutoResolve:
         )
         monkeypatch.setattr(
             session_mod.SessionManager, "setup_session",
-            lambda self, ident, share, share_history=None, quiet=False: (backup / "sessions" / "2", "2", "other@x.com"),
+            lambda self, ident, share, share_history=None, quiet=False, expected_identity=None: (
+                backup / "sessions" / "2", "2", "other@x.com"
+            ),
         )
 
         # Direct-launch fast path (active account): --quiet suppresses the direct-launch notice.

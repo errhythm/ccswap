@@ -322,6 +322,56 @@ def uninstall_mod() -> str:
     return f"Claude Code mod off. {RELOAD_HINT}"
 
 
+# -- account dialog -----------------------------------------------------------
+
+DISABLE_ACCOUNT_DIALOG_ENV = "CLAUDE_CODE_DISABLE_ACCOUNT_DIALOG"
+
+
+def apply_disable_account_dialog(disable: bool) -> bool:
+    """Set or remove the env entry in Claude Code's settings.json; True if it changed.
+
+    Removing only touches an entry with the value ccswap writes ("1"), so a
+    value someone set by hand stays. An emptied ``env`` block goes with it.
+    """
+    path = claude_settings_path()
+    data, text = _read_claude_settings(path)
+    env = data.get("env")
+    if env is not None and not isinstance(env, dict):
+        raise ConfigError(f'{path}: "env" is not a JSON object; fix it first')
+    if disable:
+        if env is not None and env.get(DISABLE_ACCOUNT_DIALOG_ENV) == "1":
+            return False
+        data["env"] = {**(env or {}), DISABLE_ACCOUNT_DIALOG_ENV: "1"}
+    else:
+        if not env or env.get(DISABLE_ACCOUNT_DIALOG_ENV) != "1":
+            return False
+        del env[DISABLE_ACCOUNT_DIALOG_ENV]
+        if not env:
+            del data["env"]
+    _write_claude_settings(path, data, text)
+    return True
+
+
+def account_dialog_hint_due(backup_root: Path) -> bool:
+    """Whether `ccswap auto` should mention claude.disableAccountDialog at start.
+
+    Not once the variable is set (here or in the environment) or the user
+    answered with an explicit false.
+    """
+    from ccswap.settings import _read_raw
+
+    section = _read_raw(settings_path(backup_root)).get("claude")
+    if isinstance(section, dict) and section.get("disableAccountDialog") is False:
+        return False
+    if os.environ.get(DISABLE_ACCOUNT_DIALOG_ENV):
+        return False
+    try:
+        env = json.loads(claude_settings_path().read_text(encoding="utf-8")).get("env")
+    except (OSError, ValueError, AttributeError):
+        return True
+    return not (isinstance(env, dict) and env.get(DISABLE_ACCOUNT_DIALOG_ENV))
+
+
 # -- settings surface ---------------------------------------------------------
 
 def is_enabled(dotted_key: str) -> bool:

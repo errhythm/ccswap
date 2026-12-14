@@ -65,6 +65,7 @@ from typing import TYPE_CHECKING, NoReturn
 from ccswap import macos_keychain, oauth, spawn
 from ccswap.claude_locks import proper_lockfile
 from ccswap.exceptions import (
+    AccountNotFoundError,
     ClaudeCodeLockTimeout,
     CredentialReadError,
     LockError,
@@ -269,6 +270,16 @@ AUTH_OVERRIDE_ENV_VARS = (
     "CLAUDE_CODE_OAUTH_TOKEN_FILE_DESCRIPTOR",
     "CLAUDE_CODE_API_KEY_FILE_DESCRIPTOR",
 )
+
+# Moves Claude Code's credential store, and only that, away from the config
+# home: while it is defined (even empty) the ``.credentials.json`` file and the
+# Keychain item resolve from it, not from ``CLAUDE_CONFIG_DIR`` (see
+# ``paths.get_credentials_path``). Claude Code exports it to the shells it
+# starts, so a `ccswap run N` typed inside a running claude inherits it, and a
+# claude started in a session profile would then read that other store's login
+# instead of the profile's own. It is dropped from the probe and launch env with
+# a warning. The same-account fast path keeps it.
+CREDENTIAL_STORE_ENV_VAR = "CLAUDE_SECURESTORAGE_CONFIG_DIR"
 
 # `claude auth status` is a local check (no API call) but spawns the full CLI.
 _AUTH_STATUS_TIMEOUT = 10.0
@@ -673,6 +684,66 @@ def _record_launch_lease(backup_dir: Path, slot: str, now: float) -> None:
     ]
     pruned.append({"slot": slot, "ts": now})
     atomic_write_json(lease_path, pruned)
+
+
+_LAUNCH_RESERVATION_TTL_S = 15.0
+
+
+def _launch_reservations_path(backup_dir: Path) -> Path:
+    return backup_dir / "sessions" / ".launch-reservations.json"
+
+
+def reserve_launch(backup_dir: Path, slot: str, pid: int) -> None:
+    """Hold ``slot`` for a launch about to exec claude into its profile.
+
+    The caller holds ``switcher.lock_file`` and has just checked that the slot
+    still holds the launch's account. Swap and move check the reservation
+    under that lock (:func:`launch_reserved_pids`), so between this write and
+    claude's own session record no swap or move can relocate the profile.
+    """
+    from ccswap.process_detection import is_pid_alive
+
+    now = time.time()
+    path = _launch_reservations_path(backup_dir)
+    _mkdir_private(path.parent)
+    try:
+        raw = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        raw = []
+    kept = [
+        e for e in (raw if isinstance(raw, list) else [])
+        if isinstance(e, dict)
+        and isinstance(e.get("pid"), int)
+        and isinstance(e.get("ts"), (int, float))
+        and now - float(e["ts"]) < _LAUNCH_RESERVATION_TTL_S
+        and is_pid_alive(e["pid"])
+    ]
+    kept.append({"slot": slot, "pid": pid, "ts": now})
+    atomic_write_json(path, kept)
+
+
+def launch_reserved_pids(backup_dir: Path, slot: str) -> list[int]:
+    """PIDs of launches still holding ``slot``: unexpired, process alive.
+
+    shortcut: a launch slower than 15 s from reservation to claude's session
+    record is unguarded after that; raise the TTL if launches get that slow.
+    """
+    from ccswap.process_detection import is_pid_alive
+
+    now = time.time()
+    try:
+        raw = json.loads(_launch_reservations_path(backup_dir).read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return []
+    return [
+        e["pid"] for e in (raw if isinstance(raw, list) else [])
+        if isinstance(e, dict)
+        and e.get("slot") == slot
+        and isinstance(e.get("pid"), int)
+        and isinstance(e.get("ts"), (int, float))
+        and now - float(e["ts"]) < _LAUNCH_RESERVATION_TTL_S
+        and is_pid_alive(e["pid"])
+    ]
 
 
 def _unexpired_usage_floor(last_good: dict) -> dict | None:
@@ -1093,8 +1164,14 @@ def _adds_nothing(target: Path, candidate: Path) -> bool:
 
 
 def _probe_env(session_dir: Path) -> dict[str, str]:
-    """Env for the auth-status probe: session config dir, auth overrides dropped."""
-    env = {k: v for k, v in os.environ.items() if k not in AUTH_OVERRIDE_ENV_VARS}
+    """Env for a claude that runs in a session profile.
+
+    Session config dir, with the auth overrides and the credential-store
+    override dropped. The auth-status probe and the launch both use it, so the
+    launch reads the store the probe validated: the profile's own.
+    """
+    dropped = {*AUTH_OVERRIDE_ENV_VARS, CREDENTIAL_STORE_ENV_VAR}
+    env = {k: v for k, v in os.environ.items() if k not in dropped}
     env["CLAUDE_CONFIG_DIR"] = str(session_dir)
     return env
 
@@ -1134,6 +1211,7 @@ class SessionManager:
         require_session: bool = False,
         *,
         quiet: bool = False,
+        expected_identity: tuple[str, str] | None = None,
     ) -> NoReturn:
         """Launch Claude Code as the given account in the current terminal.
 
@@ -1146,6 +1224,12 @@ class SessionManager:
         terminal to one account per session needs the isolation guaranteed,
         and a session on the default login is the one thing an account
         switch can later pull out from under it.
+
+        ``expected_identity`` is the ``(email, organizationUuid)`` a caller
+        settled on before it turned the account into ``identifier``, as the
+        directory mapping does. Swap and move renumber slots, so when a later
+        read finds another account under ``identifier``, or none, nothing is
+        launched and a ``SessionError`` says to retry.
 
         Notices on the way are printed plainly. `cswap run` sends them to
         stderr, because stdout is claude's (``cli._run_launch``).
@@ -1163,7 +1247,11 @@ class SessionManager:
         requested_history = share_history
         share_history = self._resolve_share_history(requested_history)
 
-        account_num, email, org_uuid = self.switcher.resolve_account(identifier)
+        account_num, email, org_uuid = self._resolve_expecting(
+            identifier, expected_identity
+        )
+        # setup_session must find this same account under ``identifier``.
+        identity = (email, org_uuid)
         # Guard before the same-account direct-launch fast path below (which
         # _exec's claude and never returns) — and before setup_session.
         self._ensure_not_api_key(account_num, email)
@@ -1177,9 +1265,12 @@ class SessionManager:
         # session for this account would copy, so it is read from the
         # default profile rather than from the preset directory.
         if config_dir_preset:
-            current = self._default_login_identity()
+            labelled = self._default_login_identity()
         else:
-            current = self.switcher._get_current_account()
+            labelled = self.switcher._get_current_account()
+        # The config only names an account; the login itself says which
+        # account the default login is.
+        current = self._default_login_account(labelled)
         # A default login with no usable token cannot run claude, and holds no
         # refresh token a session could spend twice, so the account's session
         # profile is the launch that works.
@@ -1238,10 +1329,26 @@ class SessionManager:
                 f"override the selected account inside Claude Code.",
                 file=sys.stderr,
             )
+        # Defined, not truthy: an empty value selects the default login's store.
+        if CREDENTIAL_STORE_ENV_VAR in os.environ:
+            warning(
+                f"Ignoring {CREDENTIAL_STORE_ENV_VAR} for this session: it would "
+                "make Claude Code read its login from another credential store "
+                "than the selected account's profile.",
+                file=sys.stderr,
+            )
 
         session_dir, account_num, email = self.setup_session(
-            identifier, share, requested_history, quiet=quiet
+            identifier, share, requested_history, quiet=quiet,
+            expected_identity=identity,
         )
+        # setup_session's last check of the slot can run without the lock (its
+        # reuse path), and a swap or move before the exec would hand this
+        # launch another account's profile: check once more and reserve the
+        # slot under the lock that swap and move take.
+        with FileLock(self.switcher.lock_file, timeout=_BOOTSTRAP_LOCK_TIMEOUT):
+            self._resolve_expecting(account_num, identity)
+            reserve_launch(self.switcher.backup_dir, account_num, os.getpid())
 
         if not quiet:
             print(
@@ -1249,11 +1356,7 @@ class SessionManager:
                 f"{muted('[session mode]')}",
                 file=sys.stderr,
             )
-        env = {
-            k: v for k, v in os.environ.items() if k not in AUTH_OVERRIDE_ENV_VARS
-        }
-        env["CLAUDE_CONFIG_DIR"] = str(session_dir)
-        self._exec(claude_bin, claude_args, env=env)
+        self._exec(claude_bin, claude_args, env=_probe_env(session_dir))
 
     def _history_on_the_fast_path(
         self, session_dir: Path, share_history: bool, *, quiet: bool = False
@@ -1320,6 +1423,28 @@ class SessionManager:
             return None
         return oauth["emailAddress"], oauth.get("organizationUuid", "") or ""
 
+    def _default_login_account(
+        self, labelled: tuple[str, str] | None
+    ) -> tuple[str, str] | None:
+        """``(email, org_uuid)`` of the managed account whose login the
+        default profile holds, or None.
+
+        ``labelled`` is the account the default profile's config names. The
+        two differ when another host signed in to a different account
+        rewrote that config (``switcher._active_slot``): plain claude would
+        then run as the login's account, and a session for the login's
+        account would be a second copy of the default login.
+
+        Read from the default profile, whatever ``CLAUDE_CONFIG_DIR`` says,
+        like ``_default_login_signed_out``.
+        """
+        preset = os.environ.pop("CLAUDE_CONFIG_DIR", None)
+        try:
+            return self.switcher.live_login_account(labelled)
+        finally:
+            if preset is not None:
+                os.environ["CLAUDE_CONFIG_DIR"] = preset
+
     def _default_login_signed_out(self) -> bool:
         """True only when the default login certainly holds no usable token.
 
@@ -1341,9 +1466,7 @@ class SessionManager:
         A non-empty ``CLAUDE_SECURESTORAGE_CONFIG_DIR`` answers False too.
         Claude Code (2.1.322) then resolves its credential store from that
         value, and the plaintext half of this read does not follow it, so
-        an empty result would say nothing about the login claude uses. A
-        session launched instead would inherit the override and read that
-        same store, not its own profile.
+        an empty result would say nothing about the login claude uses.
         """
         from ccswap import oauth as _oauth
         from ccswap.credentials import looks_like_api_key
@@ -1425,20 +1548,65 @@ class SessionManager:
                 "Use 'ccswap --switch-to' to make it your default login instead."
             )
 
+    @staticmethod
+    def _account_changed_error(identifier: str, email: str) -> SessionError:
+        """The refusal to launch another account than the launch settled on."""
+        where = f"slot {identifier}" if identifier.isdigit() else f"'{identifier}'"
+        return SessionError(
+            f"The account this launch settled on ({email}) is not what "
+            f"{where} names now. The accounts changed while the launch was "
+            "being prepared, for example by `ccswap swap` or `ccswap move` in "
+            "another terminal. Nothing was launched. Check `ccswap list`, "
+            "then run the command again."
+        )
+
+    def _resolve_expecting(
+        self, identifier: str, expected_identity: tuple[str, str] | None
+    ) -> tuple[str, str, str]:
+        """``switcher.resolve_account``, held against the settled account.
+
+        Without ``expected_identity`` it is ``resolve_account``, errors
+        included. With one, another account under ``identifier`` or none
+        means the slots changed in between: a ``SessionError`` says to retry.
+        Email and organisation are compared exactly, since a personal account
+        ("" org) can share its email with an organisation account.
+        """
+        try:
+            account_num, email, org_uuid = self.switcher.resolve_account(identifier)
+        except AccountNotFoundError:
+            if expected_identity is None:
+                raise
+            raise self._account_changed_error(
+                identifier, expected_identity[0]
+            ) from None
+        if expected_identity is not None and (email, org_uuid) != expected_identity:
+            raise self._account_changed_error(account_num, expected_identity[0])
+        return account_num, email, org_uuid
+
     # -- bootstrap -------------------------------------------------------
 
     def setup_session(
         self, identifier: str, share: bool, share_history: bool | None = None,
         *, quiet: bool = False,
+        expected_identity: tuple[str, str] | None = None,
     ) -> tuple[Path, str, str]:
         """Ensure a valid session profile exists; returns (dir, num, email).
 
         ``share_history`` is read like ``run``'s: ``None`` means
         ``run.shareHistory`` decides.
+
+        ``expected_identity`` is the ``(email, organizationUuid)`` the caller
+        resolved ``identifier`` to; another account there by now, or none,
+        stops the setup. Either way the slot is read again before a profile
+        is reused and, under the lock, before one is seeded, because the
+        profile path and the backup are both keyed by the slot number.
         """
         self._quiet = quiet
         share_history = self._resolve_share_history(share_history)
-        account_num, email, org_uuid = self.switcher.resolve_account(identifier)
+        account_num, email, org_uuid = self._resolve_expecting(
+            identifier, expected_identity
+        )
+        identity = (email, org_uuid)
         # Defense-in-depth: also guard here (run() guards before its fast path).
         self._ensure_not_api_key(account_num, email)
         session_dir = session_dir_for(self.switcher.backup_dir, account_num, email)
@@ -1452,6 +1620,9 @@ class SessionManager:
 
         # Cheap reuse check without the lock: most launches hit this.
         if not stale and self._is_session_valid(session_dir, email, org_uuid):
+            # The probe passes a profile of the same email's other account,
+            # which a swap of the two leaves at this path: read the slot again.
+            self._resolve_expecting(account_num, identity)
             self._sync_sharing(session_dir, share, share_history)
             return session_dir, account_num, email
 
@@ -1530,6 +1701,10 @@ class SessionManager:
                 )
 
         with FileLock(self.switcher.lock_file, timeout=_BOOTSTRAP_LOCK_TIMEOUT):
+            # Swap and move renumber slots under this lock, and the backup
+            # _bootstrap reads is keyed by slot: once the slot holds the
+            # resolved account here, it keeps it until the release.
+            self._resolve_expecting(account_num, identity)
             # Re-evaluate the marker under the lock, then re-check validity:
             # another `cswap run` may have bootstrapped while we waited.
             if is_session_stale(session_dir) and profile_is_quiescent(session_dir):

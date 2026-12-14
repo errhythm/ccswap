@@ -31,6 +31,7 @@
 
 - Keeps several Claude Code and Codex CLI logins side by side and switches the active one with `ccswap switch 2` or `ccswap codex switch 2`.
 - Shows every account's 5-hour, 7-day and Codex weekly usage with reset times in `ccswap list`. A `last read 2h ago (http-429)` line above an account's numbers means its latest check failed, and a row reading `?   reset <time>` (a bare `?` in the menu bar) is a window that has reset since the numbers were read.
+- On a colour terminal `ccswap list` and `ccswap status` draw a severity-coloured usage bar per window; `ccswap config set ui.usageBars off` turns them off (piped output, `--json` and `NO_COLOR` never get bars).
 - `ccswap auto` switches to the account with the most quota left once the active one crosses 90%, before the rate limit hits.
 - `ccswap run 2` starts Claude Code as account 2 in one terminal only, so two accounts work in parallel.
 - A full-screen dashboard (`ccswap`) on macOS, Linux and Windows, and an optional macOS menu bar app.
@@ -46,8 +47,11 @@ uv tool install ccswap     # or: pipx install ccswap
 ccswap add
 # Log in with the next account, then:
 ccswap add
+# Or add an account without leaving the current login (paste the code back):
+ccswap login
 
 ccswap list       # every account's usage and reset times
+ccswap list --usable-first  # usable accounts first, then those at a limit by when they free up
 ccswap switch 2   # or: ccswap switch --strategy best
 ccswap auto       # or let it switch for you before a limit is hit
 ```
@@ -64,11 +68,11 @@ You usually don't need to restart Claude Code after a switch. Codex always needs
 
 **Switch by quota.** `ccswap switch --strategy best` picks the account with the most quota left. `--strategy consume-first` picks the one whose weekly limit resets soonest, so none of it expires unused. [All switch options](https://github.com/errhythm/ccswap/blob/main/docs/commands.md#switch-accounts)
 
-**Switch automatically.** `ccswap auto` polls every 60 seconds and is safe to run while Claude Code works. Thresholds, per-model limits, cron mode and strategies are in [auto-switching](https://github.com/errhythm/ccswap/blob/main/docs/auto-switching.md).
+**Switch automatically.** `ccswap auto` polls every 60 seconds and is safe to run while Claude Code works. Thresholds, per-model limits, cron mode and strategies are in [auto-switching](https://github.com/errhythm/ccswap/blob/main/docs/auto-switching.md). To let open Claude Code sessions carry on after a switch without asking, run `ccswap config set claude.disableAccountDialog true`.
 
 Optional [five-hour window warming](docs/auto-switching.md#optional-five-hour-window-warming) sends a minimal Haiku prompt for idle Claude accounts. It uses subscription quota and is disabled by default.
 
-**Two accounts at once.** `ccswap run 2` launches Claude Code as account 2 in this terminal only. `ccswap map 2 ~/work` makes a bare `ccswap run` pick account 2 in that folder. [Session mode](https://github.com/errhythm/ccswap/blob/main/docs/session-mode.md)
+**Two accounts at once.** `ccswap run 2` launches Claude Code as account 2 in this terminal only. `ccswap map 2 ~/work` makes a bare `ccswap run` pick account 2 in that folder. `ccswap rc 2 laptop` is short for `ccswap run 2 -- remote-control --name laptop` (Remote Control; `-w` and `-c` are shortcuts). [Session mode](https://github.com/errhythm/ccswap/blob/main/docs/session-mode.md)
 
 **Codex sessions.** `ccswap codex run 2` launches an account in a private home; the default login runs plain Codex. [Codex session mode](https://github.com/errhythm/ccswap/blob/main/docs/codex.md#session-mode-codex-run)
 
