@@ -1154,7 +1154,8 @@ class GeminiCreditKeys:
                 state = self.read_state(key_id)
                 state.update(updates)
                 prior_ok = _parse_iso(state.get("okAt")) or 0.0
-                if prior_ok > now:
+                # A live request can succeed after this probe started.
+                if prior_ok > self._clock():
                     prior_ok = 0.0
                 state["okAt"] = _iso(max(prior_ok, now))
                 # Only clear failures recorded before this probe started; a failure a live

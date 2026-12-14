@@ -1011,6 +1011,25 @@ def test_record_spend_rejects_negative_zero_and_nonfinite_cost(temp_home, tmp_pa
     assert pool.record_spend("a", model="gemini-4-neon", cost_usd=0.004)["added"] == 1
 
 
+def test_probe_preserves_a_success_after_an_in_flight_failure(temp_home, tmp_path):
+    now = [1_796_930_000.0]
+
+    def prober(key):
+        now[0] += 10
+        pool.mark("a", "invalid-key", at=now[0])
+        now[0] += 10
+        pool.mark("a", "ok", at=now[0])
+        return 200, OK_200
+
+    sw = _switcher(prober)
+    pool = sw.credit_keys
+    pool._clock = lambda: now[0]
+    _enroll(sw, tmp_path, "a", KEY_A)
+    now[0] += 10
+    pool.probe("a", force=True)
+    assert gc._parse_iso(pool.read_state("a")["okAt"]) == now[0]
+
+
 def test_successful_probe_keeps_a_failure_recorded_while_it_was_in_flight(temp_home, tmp_path):
     pool_box = {}
     now = [1_796_930_000.0]
