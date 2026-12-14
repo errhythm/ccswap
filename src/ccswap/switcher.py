@@ -3190,7 +3190,9 @@ class ClaudeAccountSwitcher:
             "Refresh starting for account %s (%s).",
             account_num, _fingerprint_head(consumed_fp),
         )
-        result = oauth.try_refresh_oauth_credentials(refresh_input)
+        result = oauth.try_refresh_oauth_credentials(
+            refresh_input, timeout_s=oauth.OAUTH_REFRESH_TIMEOUT_S
+        )
         if result.error is not None or not result.credentials:
             self._logger.info(
                 "Refresh for account %s ended without a successor (%s).",

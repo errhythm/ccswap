@@ -204,5 +204,5 @@ def test_refresh_does_not_consume_uncertain_profile(
         assert switcher._read_account_credentials("2", "test@example.com") == backup
         assert (profile / ".credentials.json").read_text(encoding="utf-8") == newer
     else:
-        refresh.assert_called_once_with(newer)
+        refresh.assert_called_once_with(newer, timeout_s=oauth.OAUTH_REFRESH_TIMEOUT_S)
         assert switcher._read_account_credentials("2", "test@example.com") == newer
