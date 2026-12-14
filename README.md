@@ -48,6 +48,7 @@ ccswap add
 ccswap add
 
 ccswap list       # every account's usage and reset times
+ccswap list --usable-first  # usable accounts first, then those at a limit by when they free up
 ccswap switch 2   # or: ccswap switch --strategy best
 ccswap auto       # or let it switch for you before a limit is hit
 ```

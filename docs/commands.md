@@ -101,6 +101,7 @@ ccswap list                      # Every provider's accounts with quota and rese
 ccswap list --provider codex     # Restrict to one provider (claude|codex|agy|all, any registered provider)
 ccswap list --token-status       # Add source-labelled OAuth token diagnostics
 ccswap list --sort reset         # Soonest reset first; 5h or 7d sorts by that window only
+ccswap list --usable-first       # Usable accounts first, then those at a limit by when they free up
 ccswap status                    # Show current account
 ccswap add --slot 3              # Add account to a specific slot (prompts before overwrite)
 ccswap add --alias dev           # Add account and give it a short alias

@@ -63,6 +63,7 @@ module only.
 
 from __future__ import annotations
 
+import sys
 import random
 from collections.abc import Callable, Mapping
 from datetime import datetime
@@ -242,8 +243,11 @@ def reset_sort_key(
 
     ``windows`` is ``(label, pct, resets_at)`` as a provider reports them;
     ``7d`` also matches Codex's and Antigravity's ``Weekly``, and ``reset``
-    takes any account window. No reset sorts last.
+    takes any account window. No reset sorts last. ``usable`` (``list
+    --usable-first``) is :func:`usable_sort_key`.
     """
+    if sort == "usable":
+        return usable_sort_key(windows, now)
     wanted = {"5h": ("5h",), "7d": ("7d", "weekly")}.get(sort, ("5h", "7d", "weekly"))
     resets = [
         ts
@@ -253,6 +257,29 @@ def reset_sort_key(
         and ts > now
     ]
     return min(resets, default=float("inf"))
+
+
+def usable_sort_key(
+    windows: list[tuple[str, float, str | None]], now: float
+) -> float:
+    """Sort key for ``list --usable-first``: when the account can serve requests.
+
+    Usable now sorts first, then accounts at a limit by the reset of the last
+    full window (a window whose reset has passed blocks nothing), then those
+    at a limit with no readable reset, then accounts with no reading at all.
+    """
+    if not windows:
+        return float("inf")
+    blocked_until = []
+    for _, pct, resets_at in windows:
+        if pct < 100.0:
+            continue
+        ts = parse_reset_ts(resets_at)
+        if ts is None:
+            return sys.float_info.max
+        if ts > now:
+            blocked_until.append(ts)
+    return max(blocked_until, default=float("-inf"))
 
 
 def scoped_probe_after(

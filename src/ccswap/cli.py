@@ -2891,6 +2891,7 @@ Flags combine with subcommands:
   %(prog)s switch --strategy consume-first  # use the soonest-resetting weekly quota first
   %(prog)s switch user@example.com
   %(prog)s list --token-status
+  %(prog)s list --usable-first               # who can be used now, then who frees up next
   %(prog)s list --json
   %(prog)s import-usage usage.json --hold 600  # adopt another machine's list --json
   %(prog)s add --slot 3                      # add to a specific slot
@@ -2948,6 +2949,14 @@ The original flag spellings (%(prog)s --switch, %(prog)s --list, ...) keep worki
             "With 'list': order each provider's accounts by their next reset, "
             "soonest first. 'reset' takes the soonest of the 5h and weekly "
             "resets; '5h' or '7d' uses only that window."
+        ),
+    )
+    parser.add_argument(
+        "--usable-first",
+        action="store_true",
+        help=(
+            "With 'list': accounts usable now first, then those at a limit by "
+            "when it resets, then those with no reading"
         ),
     )
     parser.add_argument(
@@ -3212,6 +3221,13 @@ The original flag spellings (%(prog)s --switch, %(prog)s --list, ...) keep worki
 
     if args.sort and not args.list:
         parser.error("--sort can only be used with 'list'")
+
+    if args.usable_first:
+        if not args.list:
+            parser.error("--usable-first can only be used with 'list'")
+        if args.sort:
+            parser.error("--usable-first cannot be combined with --sort")
+        args.sort = "usable"  # same ordering path as --sort, see poll_policy.usable_sort_key
 
     if args.token_status and args.provider not in ("claude", "all"):
         parser.error("--token-status applies only to Claude Code")
