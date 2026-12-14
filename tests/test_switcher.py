@@ -2463,6 +2463,23 @@ class TestUsageFetchStamps:
         assert stamps["2"] is None
 
 
+@pytest.fixture
+def locked_reads_follow_the_stand_in():
+    """Under its locks the active refresh reads the live store through
+    ``_read_active_credentials``, to see how the read went. The tests that
+    use this stand in for the store through ``_read_credentials``; here that
+    read answers from the stand-in, as a read with nothing wrong. A test
+    about a read that went wrong patches ``_read_active_credentials`` on its
+    own switcher."""
+
+    def read(switcher):
+        return ActiveCredentials(switcher._read_credentials(), False)
+
+    with patch.object(ClaudeAccountSwitcher, "_read_active_credentials", read):
+        yield
+
+
+@pytest.mark.usefixtures("locked_reads_follow_the_stand_in")
 class TestActiveAccountRefresh:
     """`_fetch_active_usage`: an expired active token is refreshed under
     Claude Code's own lock protocol — owner or no owner. CC 2.1.218 adopts an
@@ -2512,6 +2529,50 @@ class TestActiveAccountRefresh:
             "ccswap.oauth.fetch_oauth_profile", return_value=None
         ):
             yield
+
+
+    @pytest.mark.parametrize(
+        "failure", ["read-error", "keychain-unreadable", "fallback-file-answered"]
+    )
+    def test_first_locked_read_that_did_not_see_the_store_consumes_nothing(
+        self, temp_home: Path, mock_claude_config: Path,
+        sample_sequence_data: dict, failure: str,
+    ):
+        """In the last case the Keychain read failed and the fallback file
+        answered with an expired login that matches the slot's backup. Both
+        can be the predecessor of what the Keychain holds, so its refresh
+        token is not sent."""
+        from ccswap.json_output import USAGE_KEYCHAIN_UNAVAILABLE
+
+        switcher = self._switcher(sample_sequence_data)
+        first_read, sentinel = {
+            "read-error": (ActiveCredentials(None, False), USAGE_TOKEN_EXPIRED),
+            "keychain-unreadable": (
+                ActiveCredentials("", True, True), USAGE_KEYCHAIN_UNAVAILABLE,
+            ),
+            "fallback-file-answered": (
+                ActiveCredentials(self._EXPIRED, False, True),
+                USAGE_KEYCHAIN_UNAVAILABLE,
+            ),
+        }[failure]
+
+        with patch.object(
+                 switcher, "_read_active_credentials", return_value=first_read
+             ), \
+             patch.object(
+                 switcher, "_read_account_credentials", return_value=self._EXPIRED
+             ), \
+             patch.object(switcher, "_write_credentials") as write_live, \
+             patch.object(switcher, "_write_account_credentials") as write_backup, \
+             patch("ccswap.oauth.try_refresh_oauth_credentials") as refresh:
+            result = switcher._fetch_active_usage(
+                "1", "test@example.com", self._EXPIRED
+            )
+
+        refresh.assert_not_called()
+        write_live.assert_not_called()
+        write_backup.assert_not_called()
+        assert result.sentinel == sentinel
 
     def test_expired_refreshes_under_locks_and_persists_both_stores(
         self, temp_home: Path, mock_claude_config: Path, sample_sequence_data: dict
@@ -3991,6 +4052,7 @@ class TestActiveAccountRefresh:
         mock_fetch.assert_not_called()
 
 
+@pytest.mark.usefixtures("locked_reads_follow_the_stand_in")
 class TestRefreshActiveAhead:
     """`refresh_active_ahead`: the active login is refreshed once its token is
     inside the lead window but outside Claude Code's 5-minute buffer, through
@@ -4027,9 +4089,16 @@ class TestRefreshActiveAhead:
         refresh = refresh or MagicMock(
             return_value=oauth.RefreshOutcome(self._REFRESHED, None)
         )
+        reads: list[int] = []
+
+        def read_active():
+            # The first read is the caller's; later ones are under the locks.
+            value = live if not reads or under_lock is None else under_lock
+            reads.append(1)
+            return ActiveCredentials(value, False, degraded)
+
         with patch.object(
-                 switcher, "_read_active_credentials",
-                 return_value=ActiveCredentials(live, False, degraded),
+                 switcher, "_read_active_credentials", side_effect=read_active,
              ), \
              patch.object(switcher, "_read_credentials",
                           return_value=live if under_lock is None else under_lock), \
@@ -10573,6 +10642,7 @@ class TestStashAndRetentionStore:
         )
 
 
+@pytest.mark.usefixtures("locked_reads_follow_the_stand_in")
 class TestActiveRefreshProvenance:
     """_fetch_active_usage must not rotate-and-persist an unattributed
     credential — same hazard class as the switch-time blind backup."""
@@ -16450,6 +16520,80 @@ class TestActiveSlotFromLogin:
         assert live_read.call_count == 1
         assert (rows["2"][4], rows["2"][5]) == (True, live)
         assert (rows["1"][4], rows["1"][5]) == (False, self._backup(s, "1"))
+
+    # -- refresh -----------------------------------------------------------
+
+    def test_expired_login_is_renewed_under_a_relabelled_config(
+        self, temp_home, sample_sequence_data
+    ):
+        """The expired login says it is slot 2's while the config names slot
+        1: it is renewed and saved as slot 2's, and slot 1's backup stays."""
+        live = self._login("rt-2", "uuid-2", expires_at=1_000)
+        renewed = self._login("rt-2-renewed", "uuid-2")
+        s = self._switcher(sample_sequence_data, live, backups={"2": live})
+        asked: dict[str, str] = {}
+
+        def fetch(account_num, email, creds, **kwargs):
+            asked[account_num] = creds
+            return oauth.UsageOutcome({"five_hour": {"pct": 22}})
+
+        with patch(
+            "ccswap.oauth.try_refresh_oauth_credentials",
+            return_value=oauth.RefreshOutcome(renewed, None),
+        ) as refresh, patch(
+            "ccswap.oauth.try_fetch_usage_for_account", side_effect=fetch
+        ):
+            entries = s.usage_entries_by_account()
+        assert refresh.call_args.args[0] == live
+        assert asked["2"] == renewed
+        assert entries["2"].decision_value()["five_hour"]["pct"] == 22
+        assert self._backup(s, "2") == renewed
+        assert s._read_credentials() == renewed
+        assert self._backup(s, "1") == self._login("rt-stored-1")
+
+    def test_login_replaced_before_the_lock_is_not_read_as_the_slots(
+        self, temp_home, sample_sequence_data
+    ):
+        """The usage pass read slot 2's expired login. By the time it holds
+        the lock the store holds slot 1's, and the config still names slot 2:
+        slot 1's login is not renewed for slot 2."""
+        read = self._login("rt-2", "uuid-2", expires_at=1_000)
+        s = self._switcher(
+            sample_sequence_data, self._login("rt-1", "uuid-1"),
+            label="2", backups={"2": read},
+        )
+        with patch(
+            "ccswap.oauth.try_refresh_oauth_credentials"
+        ) as refresh, patch(
+            "ccswap.oauth.try_fetch_usage_for_account"
+        ) as fetch:
+            record = s._fetch_active_usage("2", self._EMAILS["2"], read)
+        assert record.sentinel == USAGE_TOKEN_EXPIRED
+        refresh.assert_not_called()
+        fetch.assert_not_called()
+        assert self._backup(s, "2") == read
+
+    @pytest.mark.parametrize("case", ["login-without-ids", "slot-without-uuid"])
+    def test_config_decides_the_refresh_when_the_ids_settle_nothing(
+        self, temp_home, sample_sequence_data, case
+    ):
+        """Slot 2's expired login under a config that names slot 1 is left to
+        Claude Code when the login carries no ids, or slot 2 records no uuid
+        to hold them against."""
+        if case == "slot-without-uuid":
+            del sample_sequence_data["accounts"]["2"]["uuid"]
+        live = self._login(
+            "rt-2", None if case == "login-without-ids" else "uuid-2",
+            expires_at=1_000,
+        )
+        s = self._switcher(sample_sequence_data, live, backups={"2": live})
+        with patch(
+            "ccswap.oauth.try_refresh_oauth_credentials"
+        ) as refresh:
+            record = s._fetch_active_usage("2", self._EMAILS["2"], live)
+        assert record.sentinel == USAGE_TOKEN_EXPIRED
+        refresh.assert_not_called()
+        assert s._read_credentials() == live
 
     # -- status ------------------------------------------------------------
 
