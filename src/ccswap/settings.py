@@ -1717,7 +1717,7 @@ def _mirror_account_dialog(path: Path, before: str | None, value: bool) -> None:
 
     try:
         apply_disable_account_dialog(value)
-    except ConfigError:
+    except (ConfigError, OSError):
         if before is None:
             path.unlink(missing_ok=True)
         else:

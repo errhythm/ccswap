@@ -351,6 +351,19 @@ class TestDisableAccountDialog:
         assert not (root / "settings.json").exists()
         assert path.read_text(encoding="utf-8") == "{not json"
 
+    def test_os_error_on_claude_write_rolls_our_setting_back(self, env, monkeypatch):
+        import ccswap.claude_integration as ci
+
+        _, root = env
+
+        def boom(_value):
+            raise PermissionError("read-only ~/.claude")
+
+        monkeypatch.setattr(ci, "apply_disable_account_dialog", boom)
+        with pytest.raises(OSError):
+            set_setting(root, self.KEY, "true")
+        assert not (root / "settings.json").exists()
+
     def test_unset_removes_entry_only_when_we_stored_true(self, env):
         from ccswap.settings import unset_setting
 
