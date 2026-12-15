@@ -294,16 +294,17 @@ try:
 
     # Only borrow the terminal from our foreground supervisor. A background
     # command must never take it from the shell or another foreground job.
+    supervisor = None
     if os.isatty(0):
         try:
             foreground = os.tcgetpgrp(0)
             supervisor = os.getpgid(os.getppid())
         except OSError:
-            pass  # stdin may be a tty without being our controlling terminal
+            supervisor = None  # stdin may be a tty without being our controlling terminal
         else:
+            # The guardian is in a separate background process group.
+            signal.signal(signal.SIGTTOU, signal.SIG_IGN)
             if foreground == supervisor:
-                # The guardian is in a separate background process group.
-                signal.signal(signal.SIGTTOU, signal.SIG_IGN)
                 if termios is not None:
                     with contextlib.suppress(OSError, termios.error):
                         saved_termios = termios.tcgetattr(0)
@@ -316,7 +317,70 @@ try:
                     previous_fg = foreground
                     # A fast child may already be stopped on its first read.
                     _kill_group(signal.SIGCONT)
+
+    # Job control. The child runs in its own process group, so the shell never
+    # sees it stop (Ctrl+Z, or a read while backgrounded). Pass a stop holding
+    # the terminal up to the supervisor's job, and resume the child once the
+    # shell gives that job the terminal again (fg).
+    try:
+        job_control = supervisor is not None and supervisor != os.getsid(0)
+    except OSError:
+        job_control = False
+    child_stopped = False
+    awaiting_shell = False
+
+    def _on_child_stopped():
+        global previous_fg, saved_termios, child_stopped, awaiting_shell, last_beat
+        try:
+            fg = os.tcgetpgrp(0)
+        except OSError:
+            return
+        if fg == pgid:
+            if not job_control:
+                # No shell job to suspend (the supervisor shares the session
+                # leader's group); resume instead of freezing the terminal.
+                _kill_group(signal.SIGCONT)
+                child_stopped = False
+                return
+            _kill_group(signal.SIGSTOP)  # OpenCode stops only itself; stop its tools too
+            os.tcsetpgrp(0, supervisor)
+            if saved_termios is not None and termios is not None:
+                with contextlib.suppress(OSError, termios.error):
+                    termios.tcsetattr(0, termios.TCSANOW, saved_termios)
+            awaiting_shell = True
+            with contextlib.suppress(OSError):
+                os.killpg(supervisor, signal.SIGSTOP)
+            # Drop beats sent before the stop, so the next one means fg or bg ran.
+            while select.select([read_fd], [], [], 0)[0] and os.read(read_fd, 4096):
+                pass
+        elif fg != supervisor:
+            awaiting_shell = False  # the shell has taken the terminal back
+        elif not awaiting_shell:
+            if termios is not None:
+                with contextlib.suppress(OSError, termios.error):
+                    saved_termios = termios.tcgetattr(0)
+            os.tcsetpgrp(0, pgid)
+            previous_fg = supervisor
+            _kill_group(signal.SIGCONT)
+            child_stopped = False
+            last_beat = time.monotonic()
+
     while True:
+        if proc.returncode is None and hasattr(os, "WUNTRACED"):
+            try:
+                wpid, status = os.waitpid(proc.pid, os.WNOHANG | os.WUNTRACED | os.WCONTINUED)
+            except ChildProcessError:
+                wpid = 0
+            if wpid:
+                if os.WIFSTOPPED(status):
+                    child_stopped = True
+                elif os.WIFCONTINUED(status):
+                    child_stopped = False
+                else:
+                    proc.returncode = os.waitstatus_to_exitcode(status)
+        if child_stopped and supervisor is not None:
+            with contextlib.suppress(OSError):
+                _on_child_stopped()
         rc = proc.poll()
         if rc is not None:
             if _pgid_alive():
@@ -332,11 +396,12 @@ try:
             _terminate_tree(stop_sig[0])
             sys.exit(128 + stop_sig[0])
         remaining = hb_timeout - (time.monotonic() - last_beat)
-        if remaining <= 0:
+        # A stopped child spends nothing, and a suspended supervisor cannot beat.
+        if remaining <= 0 and not child_stopped:
             _terminate_tree(signal.SIGTERM)
             sys.exit(3)
         try:
-            ready, _, _ = select.select([read_fd], [], [], min(0.05, remaining))
+            ready, _, _ = select.select([read_fd], [], [], 0.05 if child_stopped else min(0.05, remaining))
         except (InterruptedError, OSError):
             ready = []
         if ready:
@@ -348,6 +413,7 @@ try:
                 _terminate_tree(signal.SIGTERM)
                 sys.exit(3)
             last_beat = time.monotonic()
+            awaiting_shell = False
 finally:
     with contextlib.suppress(OSError):
         os.close(read_fd)
@@ -2164,6 +2230,7 @@ class GeminiCreditKeys:
             worker.start()
             status_timeout = max(0.05, float(WATCH_STATUS_TIMEOUT_S))
             status_deadline = time.monotonic() + status_timeout
+            last_tick = time.monotonic()
             while not done.is_set():
                 if hasattr(child, "poll"):
                     rc = child.poll()
@@ -2171,6 +2238,10 @@ class GeminiCreditKeys:
                         return rc
                 self._poll_owned_pgid(child)
                 now = time.monotonic()
+                if now - last_tick > 1.0:
+                    # We were stopped (Ctrl+Z, then fg); the pause is not the check's fault.
+                    status_deadline += now - last_tick
+                last_tick = now
                 if now >= status_deadline:
                     meta = self._watch_meta.get(id(child))
                     if meta is not None:

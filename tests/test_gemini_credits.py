@@ -1810,6 +1810,161 @@ def test_guardian_hands_off_and_restores_foreground_terminal(raw):
     )
 
 
+_SUSPENDING_CHILD = textwrap.dedent("""
+    import os, signal, sys
+    print("ready", flush=True)
+    os.kill(os.getpid(), signal.SIGTSTP)  # what OpenCode does on Ctrl+Z
+    print("resumed", flush=True)
+    assert sys.stdin.readline() == "hello\\n"
+    assert os.tcgetpgrp(0) == os.getpgrp()
+""")
+
+
+def test_guardian_resumes_a_suspended_child_without_job_control():
+    # The supervisor leads the session, so there is no shell job to stop.
+    supervisor = textwrap.dedent("""
+        import fcntl, os, subprocess, sys, termios
+        master, slave = os.openpty()
+        fcntl.ioctl(slave, termios.TIOCSCTTY, 0)
+        read_fd, write_fd = os.pipe()
+        guardian = subprocess.Popen(
+            [sys.executable, "-I", "-c", sys.argv[1], str(read_fd), "5", "0.1",
+             sys.executable, "-I", "-c", sys.argv[2]],
+            stdin=slave, stdout=subprocess.PIPE, pass_fds=(read_fd,), process_group=0,
+        )
+        os.close(read_fd)
+        assert guardian.stdout.readline().strip() == b"ready"
+        assert guardian.stdout.readline().strip() == b"resumed"
+        os.write(master, b"hello\\n")
+        assert guardian.wait(timeout=5) == 0
+    """)
+    subprocess.run(
+        [sys.executable, "-I", "-c", supervisor, gc._CHILD_GUARDIAN_CODE, _SUSPENDING_CHILD],
+        start_new_session=True,
+        timeout=10,
+        check=True,
+    )
+
+
+def test_guardian_suspends_the_shell_job_on_ctrl_z_and_resumes_on_fg():
+    # A stand-in shell: it runs the supervisor as a job, then does what fg does.
+    supervisor = textwrap.dedent("""
+        import os, subprocess, sys, time
+        while os.tcgetpgrp(0) != os.getpgrp():
+            time.sleep(0.01)
+        read_fd, write_fd = os.pipe()
+        guardian = subprocess.Popen(
+            [sys.executable, "-I", "-c", sys.argv[1], str(read_fd), "5", "0.1",
+             sys.executable, "-I", "-c", sys.argv[2]],
+            pass_fds=(read_fd,), process_group=0,
+        )
+        os.close(read_fd)
+        sys.exit(guardian.wait())
+    """)
+    shell = textwrap.dedent("""
+        import fcntl, os, select, signal, subprocess, sys, termios, time
+        master, slave = os.openpty()
+        fcntl.ioctl(slave, termios.TIOCSCTTY, 0)
+        signal.signal(signal.SIGTTOU, signal.SIG_IGN)
+        job = subprocess.Popen([sys.executable, "-I", "-c", *sys.argv[1:]], bufsize=0,
+                               stdin=slave, stdout=subprocess.PIPE, process_group=0)
+        os.tcsetpgrp(slave, job.pid)
+        assert job.stdout.readline().strip() == b"ready"
+        _, status = os.waitpid(job.pid, os.WUNTRACED)
+        assert os.WIFSTOPPED(status), status
+        os.tcsetpgrp(slave, os.getpgrp())
+        time.sleep(0.3)
+        assert not select.select([job.stdout], [], [], 0)[0], "child resumed while suspended"
+        os.tcsetpgrp(slave, job.pid)
+        os.killpg(job.pid, signal.SIGCONT)
+        assert job.stdout.readline().strip() == b"resumed"
+        os.write(master, b"hello\\n")
+        _, status = os.waitpid(job.pid, 0)
+        job.returncode = os.waitstatus_to_exitcode(status)
+        assert job.returncode == 0, job.returncode
+    """)
+    subprocess.run(
+        [sys.executable, "-I", "-c", shell, supervisor, gc._CHILD_GUARDIAN_CODE, _SUSPENDING_CHILD],
+        start_new_session=True,
+        timeout=15,
+        check=True,
+    )
+
+
+def test_guardian_resumes_a_backgrounded_child_on_fg():
+    # `ccswap ... &`: the child stops on its first terminal read, outlives the
+    # heartbeat timeout while stopped, and gets the terminal on fg.
+    child = textwrap.dedent("""
+        import sys
+        assert sys.stdin.readline() == "hello\\n"
+        print("got it", flush=True)
+    """)
+    supervisor = textwrap.dedent("""
+        import os, subprocess, sys, time
+        read_fd, write_fd = os.pipe()
+        guardian = subprocess.Popen(
+            [sys.executable, "-I", "-c", sys.argv[1], str(read_fd), "1", "0.1",
+             sys.executable, "-I", "-c", sys.argv[2]],
+            pass_fds=(read_fd,), process_group=0,
+        )
+        os.close(read_fd)
+        while guardian.poll() is None:
+            os.write(write_fd, b".")
+            time.sleep(0.3)
+        sys.exit(guardian.returncode)
+    """)
+    shell = textwrap.dedent("""
+        import fcntl, os, signal, subprocess, sys, termios, time
+        master, slave = os.openpty()
+        fcntl.ioctl(slave, termios.TIOCSCTTY, 0)
+        signal.signal(signal.SIGTTOU, signal.SIG_IGN)
+        job = subprocess.Popen([sys.executable, "-I", "-c", *sys.argv[1:]], bufsize=0,
+                               stdin=slave, stdout=subprocess.PIPE, process_group=0)
+        time.sleep(2.5)
+        assert job.poll() is None, job.returncode
+        os.tcsetpgrp(slave, job.pid)
+        os.killpg(job.pid, signal.SIGCONT)
+        os.write(master, b"hello\\n")
+        assert job.stdout.readline().strip() == b"got it"
+        assert job.wait(timeout=5) == 0
+    """)
+    subprocess.run(
+        [sys.executable, "-I", "-c", shell, supervisor, gc._CHILD_GUARDIAN_CODE, child],
+        start_new_session=True,
+        timeout=20,
+        check=True,
+    )
+
+
+def test_guardian_still_enforces_heartbeats_on_a_child_that_keeps_stopping():
+    # Each self-stop is resumed (no job control); that must not reset the deadline.
+    child = textwrap.dedent("""
+        import os, signal, time
+        for _ in range(20):
+            time.sleep(0.2)
+            os.kill(os.getpid(), signal.SIGTSTP)
+    """)
+    supervisor = textwrap.dedent("""
+        import fcntl, os, subprocess, sys, termios
+        master, slave = os.openpty()
+        fcntl.ioctl(slave, termios.TIOCSCTTY, 0)
+        read_fd, write_fd = os.pipe()  # never written: a hung supervisor
+        guardian = subprocess.Popen(
+            [sys.executable, "-I", "-c", sys.argv[1], str(read_fd), "0.5", "0.1",
+             sys.executable, "-I", "-c", sys.argv[2]],
+            stdin=slave, pass_fds=(read_fd,), process_group=0,
+        )
+        os.close(read_fd)
+        assert guardian.wait(timeout=3) == 3
+    """)
+    subprocess.run(
+        [sys.executable, "-I", "-c", supervisor, gc._CHILD_GUARDIAN_CODE, child],
+        start_new_session=True,
+        timeout=10,
+        check=True,
+    )
+
+
 # ----------------------------------------------------------------------
 # Maintainer review regressions on a5c81865
 # ----------------------------------------------------------------------
