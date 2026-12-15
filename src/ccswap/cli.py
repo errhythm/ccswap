@@ -1309,6 +1309,7 @@ def _agy_run_launch(args: argparse.Namespace, tail: list[str]) -> None:
                 record_lease=True,
                 hard_ceiling=hard_ceiling,
                 gates=_codex_gates(settings, "agy"),
+                strategy=settings.strategy,
             )
             if picked is not None:
                 num, pick_email, count, used = picked
