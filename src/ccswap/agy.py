@@ -1148,8 +1148,9 @@ class AgyAccountSwitcher:
         record_lease: bool = True,
         hard_ceiling: float | None = None,
         gates: dict[str, float] | None = None,
+        strategy: str = "best",
     ) -> tuple[str, str, int, float | None] | None:
-        """Pick the healthiest saved Antigravity account below ``threshold`` from cache.
+        """Pick a saved Antigravity account below ``threshold`` from cache.
 
         ``gates`` maps a lowercased window label (``"5h"``, ``"weekly"``) to its
         own threshold, the same per-window gates AgyAutoSwitchEngine applies;
@@ -1161,8 +1162,17 @@ class AgyAccountSwitcher:
         45s usage polls. Running agy sessions are not counted, so after 15s the
         pick is lowest usage only. The returned count is the number of unexpired
         leases on the picked account, not live sessions.
+
+        ``strategy="consume-first"`` (the autoswitch setting) drains one account
+        at a time instead: soonest weekly reset hour first, then the most weekly
+        quota already used, then slot order. Leases do not spread launches under
+        it; they still count against the reserve gates, so a burst cannot push
+        the drained account past its threshold.
         """
         from ccswap.agy_autoswitch import MAX_USAGE_AGE_S, gemini_windows
+        from ccswap.poll_policy import parse_reset_ts
+
+        consume_first = strategy == "consume-first"
 
         data, caches = self.read_cached_accounts()
         accounts = data.get("accounts") or {}
@@ -1235,15 +1245,28 @@ class AgyAccountSwitcher:
                         continue
                     if not is_standby:
                         regular_found = True
+                    if consume_first:
+                        weekly = [(pct, reset) for label, pct, reset in windows if label == "Weekly"]
+                        reset_ts = parse_reset_ts(weekly[0][1]) if weekly and fresh else None
+                        reset_hour = (
+                            int(reset_ts // 3600) if reset_ts is not None and reset_ts > now
+                            else float("inf")
+                        )
+                        weekly_used = weekly[0][0] if weekly and fresh else 0.0
+                        # Same hour = tie, as in the autoswitch engine's consume-first.
+                        primary, secondary = reset_hour, -weekly_used
+                    else:
+                        primary, secondary = count, used if used is not None else 0.0
                     ranked.append((
                         is_standby,
                         used is None,
-                        count,
-                        used if used is not None else 0.0,
+                        primary,
+                        secondary,
                         order,
                         num,
                         str(meta.get("email", "")),
                         used,
+                        count,
                     ))
                 if regular_found:
                     ranked = [r for r in ranked if not r[0]]
@@ -1260,7 +1283,7 @@ class AgyAccountSwitcher:
                 ranked = _rank(hard_ceiling, 0.0, 0.0, require_known=True, window_gates=strict)
             if not ranked:
                 return None
-            _, _, count, _, _, num, email, used = min(ranked, key=lambda r: r[:5])
+            *_, num, email, used, count = min(ranked, key=lambda r: r[:5])
             if write_lease:
                 pruned.append({"slot": num, "ts": now})
                 atomic_write_text(
