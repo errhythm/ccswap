@@ -116,6 +116,30 @@ def test_add_decodes_go_keyring_value_without_changing_native_login(provider):
     assert macos_keychain.get_password("gemini", "antigravity") == encoded
 
 
+def test_unified_keychain_item_wins_over_stale_legacy_item(provider):
+    # agy 1.5.30+: the live login moves to "antigravity-unified" and the old
+    # item stays behind without id_token_email (issue #106).
+    stale = {"auth_method": "consumer", "token": auth()["token"], "writer_id": "synthetic"}
+    macos_keychain.set_password("gemini", "antigravity", json.dumps(stale))
+    macos_keychain.set_password("gemini", "antigravity-unified", json.dumps(auth(unified=True)))
+    provider.add_account()
+    macos_keychain.set_password("gemini", "antigravity-unified", json.dumps(auth("two@example.com")))
+    provider.add_account()
+
+    provider.switch_to("1")
+
+    assert json.loads(macos_keychain.get_password("gemini", "antigravity-unified")) == auth(unified=True)
+    assert json.loads(macos_keychain.get_password("gemini", "antigravity")) == stale
+    assert provider.status()["activeAccountNumber"] == 1
+
+
+def test_switch_without_unified_item_writes_legacy_item(provider):
+    two_accounts(provider)
+    provider.switch_to("1")
+    assert read_native() == auth()
+    assert macos_keychain.get_password("gemini", "antigravity-unified") is None
+
+
 @pytest.mark.parametrize("encoded", [
     "go-keyring-base64:not-base64!",
     "go-keyring-base64:/w==",
