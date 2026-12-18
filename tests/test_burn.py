@@ -884,3 +884,84 @@ class TestCachedDiskReadersAndCoordinator:
         burn = BurnSettings(enabled=True, peers=_peers())
         assert unpolled_burn_providers(burn, AutoSwitchSettings(antigravity=False, codex_auto=False)) == ("agy", "codex")
         assert unpolled_burn_providers(burn, AutoSwitchSettings(antigravity=True, codex_auto=True)) == ()
+
+    def test_read_cached_agy_ignores_inflight_poll_journal_but_keeps_stale_and_conflict(self, tmp_path: Path):
+        import os
+
+        agy_dir = tmp_path / "agy"
+        agy_dir.mkdir()
+        (agy_dir / "accounts.json").write_text(
+            json.dumps(
+                {
+                    "version": 1,
+                    "activeAccountNumber": 1,
+                    "accounts": {
+                        "1": {"email": "inflight@example.com"},
+                        "2": {"email": "stale@example.com"},
+                        "3": {"email": "conflict@example.com"},
+                    },
+                }
+            ),
+            encoding="utf-8",
+        )
+        # 1: Active in-flight poll journal (fresh mtime inside ccswap-agy-*)
+        live_dir = agy_dir / "ccswap-agy-live123" / ".gemini" / "antigravity-cli"
+        live_dir.mkdir(parents=True)
+        live_token = live_dir / "antigravity-oauth-token"
+        live_token.write_text("{}", encoding="utf-8")
+        os.utime(live_token, (NOW - 3.0, NOW - 3.0))
+        (agy_dir / "usage-1.json").write_text(
+            json.dumps(
+                {
+                    "fetchedAt": NOW - 60.0,
+                    "attemptedAt": NOW - 60.0,
+                    "error": None,
+                    "recovery": {"kind": "refresh-persistence", "path": str(live_token)},
+                    "lastGood": _agy_acc().usage.last_good,
+                }
+            ),
+            encoding="utf-8",
+        )
+        # 2: Stale refresh-persistence (mtime 120s old > 2*45s) -> still recovery-required
+        stale_dir = agy_dir / "ccswap-agy-stale456" / ".gemini" / "antigravity-cli"
+        stale_dir.mkdir(parents=True)
+        stale_token = stale_dir / "antigravity-oauth-token"
+        stale_token.write_text("{}", encoding="utf-8")
+        os.utime(stale_token, (NOW - 120.0, NOW - 120.0))
+        (agy_dir / "usage-2.json").write_text(
+            json.dumps(
+                {
+                    "fetchedAt": NOW - 60.0,
+                    "attemptedAt": NOW - 60.0,
+                    "error": None,
+                    "recovery": {"kind": "refresh-persistence", "path": str(stale_token)},
+                    "lastGood": _agy_acc().usage.last_good,
+                }
+            ),
+            encoding="utf-8",
+        )
+        # 3: Real refresh-conflict (even if fresh) -> still recovery-required
+        conflict_file = agy_dir / "refresh-conflict-3-123.json"
+        conflict_file.write_text("{}", encoding="utf-8")
+        os.utime(conflict_file, (NOW - 2.0, NOW - 2.0))
+        (agy_dir / "usage-3.json").write_text(
+            json.dumps(
+                {
+                    "fetchedAt": NOW - 60.0,
+                    "attemptedAt": NOW - 60.0,
+                    "error": None,
+                    "recovery": {"kind": "refresh-conflict", "path": str(conflict_file)},
+                    "lastGood": _agy_acc().usage.last_good,
+                }
+            ),
+            encoding="utf-8",
+        )
+
+        snap = read_cached_agy_snapshot(tmp_path, NOW)
+        by_num = {a.number: a for a in snap.accounts}
+        assert by_num["1"].usage.recovery is None
+        assert by_num["1"].switchable is True
+        assert by_num["2"].usage.recovery is not None
+        assert by_num["2"].switchable is False
+        assert by_num["3"].usage.recovery is not None
+        assert by_num["3"].switchable is False

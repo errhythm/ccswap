@@ -677,9 +677,36 @@ def read_cached_codex_snapshot(backup_root: Path, now: float) -> AccountsSnapsho
     return AccountsSnapshot(active, tuple(snaps), now)
 
 
+def _is_inflight_agy_journal(
+    agy_dir: Path, recovery_path: str, now: float, usage_timeout: float
+) -> bool:
+    """True if ``recovery_path`` is an active in-flight ``agy usage`` poll journal.
+
+    ``AgyAccountSwitcher._invoke_usage`` writes a transient ``refresh-persistence``
+    marker into ``usage-<N>.json`` before every ``agy usage --json`` poll and clears
+    it seconds later on completion. A concurrent read-only burn tick must not mistake
+    that live poll journal for a crashed recovery and eject Antigravity.
+    """
+    try:
+        root = agy_dir.resolve()
+        candidate = Path(recovery_path)
+        if candidate.is_symlink():
+            return False
+        resolved = candidate.resolve()
+        if not resolved.is_relative_to(root):
+            return False
+        parts = resolved.relative_to(root).parts
+        if not parts or not parts[0].startswith("ccswap-agy-"):
+            return False
+        mtime = resolved.stat().st_mtime
+    except OSError:
+        return False
+    return mtime <= now + 5.0 and (now - mtime) < 2.0 * usage_timeout
+
+
 def read_cached_agy_snapshot(backup_root: Path, now: float) -> AccountsSnapshot:
     """Read Antigravity's roster and ``usage-*.json`` files without reconcile/cleanup side effects."""
-    from ccswap.agy import AgyAccountSwitcher, AgyError
+    from ccswap.agy import AgyAccountSwitcher, AgyError, _USAGE_TIMEOUT
 
     agy_dir = Path(backup_root) / "agy"
     data = _read_json_dict(agy_dir / "accounts.json")
@@ -704,6 +731,13 @@ def read_cached_agy_snapshot(backup_root: Path, now: float) -> AccountsSnapshot:
             fetched = cached.get("fetchedAt")
             raw_rec = cached.get("recovery")
             recovery = UsageRecovery(**raw_rec) if isinstance(raw_rec, dict) else None
+            if (
+                recovery is not None
+                and recovery.kind == "refresh-persistence"
+                and isinstance(cached.get("lastGood"), dict)
+                and _is_inflight_agy_journal(agy_dir, recovery.path, now, _USAGE_TIMEOUT)
+            ):
+                recovery = None
             entry = UsageEntry(
                 last_good=cached.get("lastGood"),
                 fetched_at=fetched if isinstance(fetched, (int, float)) else None,
