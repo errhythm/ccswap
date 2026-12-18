@@ -597,7 +597,7 @@ def read_cached_agy_snapshot(backup_root: Path, now: float) -> AccountsSnapshot:
     from ccswap.agy import AgyAccountSwitcher, AgyError
 
     agy_dir = Path(backup_root) / "agy"
-    data = _read_json_dict(agy_dir / "sequence.json")
+    data = _read_json_dict(agy_dir / "accounts.json")
     accounts_map = data.get("accounts") if data else None
     if not isinstance(accounts_map, dict):
         return AccountsSnapshot(None, (), now)

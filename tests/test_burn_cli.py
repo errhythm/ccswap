@@ -76,8 +76,8 @@ def _seed_cached_stores(backup_root: Path, now: float) -> None:
     # Antigravity
     agy_dir = backup_root / "agy"
     agy_dir.mkdir(parents=True, exist_ok=True)
-    (agy_dir / "sequence.json").write_text(
-        json.dumps({"activeAccountNumber": 1, "accounts": {"1": {"email": "l@example.com"}}}),
+    (agy_dir / "accounts.json").write_text(
+        json.dumps({"version": 1, "accounts": {"1": {"email": "l@example.com"}}}),
         encoding="utf-8",
     )
     (agy_dir / "usage-1.json").write_text(

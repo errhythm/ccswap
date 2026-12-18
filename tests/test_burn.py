@@ -507,11 +507,11 @@ class TestCachedDiskReadersAndCoordinator:
         assert xsnap.accounts[0].usage.last_good is not None
         assert xsnap.accounts[0].usage.last_good["weekly"]["pct"] == 10.0
 
-        # Antigravity sequence + usage-1.json (read-only, no tempdir cleanup or reconcile)
+        # Antigravity accounts.json + usage-1.json (read-only, no tempdir cleanup or reconcile)
         agy_dir = tmp_path / "agy"
         agy_dir.mkdir()
-        (agy_dir / "sequence.json").write_text(
-            json.dumps({"activeAccountNumber": 1, "accounts": {"1": {"email": "a@example.com"}}}),
+        (agy_dir / "accounts.json").write_text(
+            json.dumps({"version": 1, "accounts": {"1": {"email": "a@example.com"}}}),
             encoding="utf-8",
         )
         (agy_dir / "usage-1.json").write_text(
