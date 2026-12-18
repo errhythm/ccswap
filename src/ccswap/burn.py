@@ -17,7 +17,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
-from ccswap import agy_autoswitch, codex_autoswitch, oauth, pace
+from ccswap import agy_autoswitch, codex_autoswitch, oauth
 from ccswap.burn_state import BurnState
 from ccswap.codex_usage_store import read_usage as read_codex_usage
 from ccswap.models import AccountSnapshot, AccountsSnapshot
@@ -35,9 +35,17 @@ from ccswap.usage_store import UsageEntry, UsageRecovery, UsageStore
 
 _logger = logging.getLogger("ccswap")
 
-# Floor remaining days at 6 hours so the final minutes of a cycle do not
-# divide by near-zero and distort urgency comparisons.
+# Floor remaining days at 6 hours in the urgency denominator so the final minutes
+# of a cycle do not divide by near-zero; actual days_left is preserved for display.
 MIN_DAYS_LEFT = 0.25
+
+# Minimum headroom below the weekly switch gate before treating an account as urgent
+# (prevents churning onto a peer within 2 points of tripping its gate).
+MIN_BURNABLE_HEADROOM_PCT = 2.0
+
+# Minimum rolling reset-time lead (1 hour) for an earlier-expiring urgent peer to
+# preempt the active urgent peer unconditionally once min_hold_seconds passes.
+MIN_RESET_LEAD_S = 3600.0
 
 
 @dataclass(frozen=True)
@@ -49,7 +57,7 @@ class AccountBurnScore:
     usable: bool
     urgent: bool = False
     urgency: float = 0.0
-    projected_unused_pct: float = 0.0
+    burnable_pct: float = 0.0
     used_pct: float | None = None
     remaining_pct: float | None = None
     resets_at: float | None = None
@@ -67,7 +75,7 @@ class PeerEvaluation:
     t3_reason: str | None = None
     urgent: bool = False
     urgency: float = 0.0
-    projected_unused_pct: float = 0.0
+    burnable_pct: float = 0.0
     remaining_pct: float | None = None
     resets_at: float | None = None
     days_left: float | None = None
@@ -90,7 +98,7 @@ class PeerEvaluation:
             "t3Reason": self.t3_reason,
             "urgent": self.urgent,
             "urgency": round(self.urgency, 2),
-            "projectedUnusedPct": round(self.projected_unused_pct, 2),
+            "burnablePct": round(self.burnable_pct, 2),
             "remainingPct": round(self.remaining_pct, 2) if self.remaining_pct is not None else None,
             "daysLeft": round(self.days_left, 3) if self.days_left is not None else None,
             "resetsAt": self.resets_at,
@@ -144,32 +152,35 @@ def _running_window(window: object, now: float) -> tuple[float, float, dict] | N
 
 def _score_weekly_window(
     acc: AccountSnapshot,
-    window: dict,
     used_pct: float,
     reset_ts: float,
-    fetched_at: float,
     now: float,
+    weekly_gate: float,
     min_unused_pct: float,
+    *,
+    remaining_override: float | None = None,
+    burnable_override: float | None = None,
 ) -> AccountBurnScore:
-    remaining_pct = max(0.0, min(100.0, 100.0 - used_pct))
-    days_left = max((reset_ts - now) / 86400.0, MIN_DAYS_LEFT)
-    pace_result = pace.compute_pace(window, fetched_at=fetched_at)
-    if pace_result is None:
-        projected_unused = 0.0
-        urgency = 0.0
-        urgent = False
-    else:
-        projected_total = pace.projected_total_pct(pace_result)
-        projected_unused = max(0.0, 100.0 - projected_total)
-        urgency = projected_unused / days_left
-        urgent = projected_unused >= min_unused_pct
+    remaining_pct = (
+        max(0.0, min(100.0, remaining_override))
+        if remaining_override is not None
+        else max(0.0, min(100.0, 100.0 - used_pct))
+    )
+    burnable_pct = (
+        max(0.0, min(remaining_pct, burnable_override))
+        if burnable_override is not None
+        else max(0.0, min(remaining_pct, weekly_gate - used_pct))
+    )
+    days_left = max(0.0, (reset_ts - now) / 86400.0)
+    urgency = burnable_pct / max(days_left, MIN_DAYS_LEFT)
+    urgent = (remaining_pct >= min_unused_pct) and (burnable_pct >= MIN_BURNABLE_HEADROOM_PCT)
     return AccountBurnScore(
         number=acc.number,
         email=acc.email,
         usable=True,
         urgent=urgent,
         urgency=urgency,
-        projected_unused_pct=projected_unused,
+        burnable_pct=burnable_pct,
         used_pct=used_pct,
         remaining_pct=remaining_pct,
         resets_at=reset_ts,
@@ -218,12 +229,28 @@ def _score_claude_account(
         if pct >= gates.for_label(label):
             return _unusable(acc, f"gate-blocked:{label}")
 
+    cap = caps.get(acc.number)
+    gate_7d = gates.for_label("7d")
     raw_seven = _running_window(decision_val.get("seven_day"), now)
     if raw_seven is not None and raw_seven[0] >= 100.0:
         return _unusable(acc, "weekly-full")
 
-    target_window: tuple[float, float, dict] | None = None
+    # Compute account-wide 7d remaining/burnable in actual weekly percentage units
+    # (consistent across capped Claude, uncapped Claude, Codex, and Antigravity).
+    seven_actual_rem: float | None = None
+    seven_actual_burnable: float | None = None
+    if raw_seven is not None:
+        if cap is not None:
+            cap_limit = min(100.0, float(cap))
+            effective_7d_gate = cap_limit * (gate_7d / 100.0)
+            seven_actual_rem = max(0.0, min(100.0, cap_limit - raw_seven[0]))
+            seven_actual_burnable = max(0.0, min(seven_actual_rem, effective_7d_gate - raw_seven[0]))
+        else:
+            seven_actual_rem = max(0.0, min(100.0, 100.0 - raw_seven[0]))
+            seven_actual_burnable = max(0.0, min(seven_actual_rem, gate_7d - raw_seven[0]))
+
     if peer.model_window:
+        target_window: tuple[float, float, dict] | None = None
         scoped = capped_usage.get("scoped")
         if isinstance(scoped, list):
             wanted = peer.model_window.strip().lower()
@@ -233,16 +260,41 @@ def _score_claude_account(
                     break
         if target_window is None:
             return _unusable(acc, f"missing-model-window:{peer.model_window}")
-    else:
-        target_window = _running_window(capped_usage.get("seven_day"), now)
-        if target_window is None:
-            return _unusable(acc, "no-running-weekly")
+        used_pct, reset_ts, _ = target_window
+        target_gate = gates.for_label(peer.model_window)
+        if used_pct >= target_gate:
+            return _unusable(acc, f"gate-blocked:{peer.model_window}")
+        rem = max(0.0, min(100.0, 100.0 - used_pct))
+        burnable = max(0.0, min(rem, target_gate - used_pct))
+        if seven_actual_rem is not None and seven_actual_burnable is not None:
+            rem = min(rem, seven_actual_rem)
+            burnable = min(burnable, seven_actual_burnable)
+        return _score_weekly_window(
+            acc,
+            used_pct,
+            reset_ts,
+            now,
+            target_gate,
+            burn.min_unused_pct,
+            remaining_override=rem,
+            burnable_override=burnable,
+        )
 
-    used_pct, reset_ts, win_dict = target_window
-    if used_pct >= gates.for_label("7d"):
+    capped_seven = _running_window(capped_usage.get("seven_day"), now)
+    if capped_seven is None or raw_seven is None:
+        return _unusable(acc, "no-running-weekly")
+    capped_used_pct, reset_ts, _ = capped_seven
+    if capped_used_pct >= gate_7d:
         return _unusable(acc, "gate-blocked:7d")
     return _score_weekly_window(
-        acc, win_dict, used_pct, reset_ts, acc.usage.fetched_at, now, burn.min_unused_pct
+        acc,
+        raw_seven[0],
+        reset_ts,
+        now,
+        gate_7d,
+        burn.min_unused_pct,
+        remaining_override=seven_actual_rem,
+        burnable_override=seven_actual_burnable,
     )
 
 
@@ -271,11 +323,12 @@ def _score_codex_account(
     weekly = _running_window(decision_val.get("weekly"), now)
     if weekly is None:
         return _unusable(acc, "no-running-weekly")
-    used_pct, reset_ts, win_dict = weekly
-    if used_pct >= gates.get("weekly", auto.threshold):
+    used_pct, reset_ts, _ = weekly
+    weekly_gate = gates.get("weekly", auto.threshold)
+    if used_pct >= weekly_gate:
         return _unusable(acc, "gate-blocked:weekly")
     return _score_weekly_window(
-        acc, win_dict, used_pct, reset_ts, acc.usage.fetched_at, now, burn.min_unused_pct
+        acc, used_pct, reset_ts, now, weekly_gate, burn.min_unused_pct
     )
 
 
@@ -312,9 +365,10 @@ def _score_agy_account(
                 weekly_tuple = (used_pct, reset_ts, {"pct": used_pct, "resets_at": resets_at})
     if weekly_tuple is None:
         return _unusable(acc, "no-running-weekly")
-    used_pct, reset_ts, win_dict = weekly_tuple
+    used_pct, reset_ts, _ = weekly_tuple
+    weekly_gate = gates.get("weekly", auto.threshold)
     return _score_weekly_window(
-        acc, win_dict, used_pct, reset_ts, fetched_at, now, burn.min_unused_pct
+        acc, used_pct, reset_ts, now, weekly_gate, burn.min_unused_pct
     )
 
 
@@ -362,9 +416,9 @@ def evaluate_peer(
         usable_accounts,
         key=lambda s: (
             s.urgent,
-            s.urgency,
-            s.projected_unused_pct,
             -(s.resets_at if s.resets_at is not None else float("inf")),
+            s.burnable_pct,
+            s.remaining_pct if s.remaining_pct is not None else -1.0,
         ),
     )
     return PeerEvaluation(
@@ -374,7 +428,7 @@ def evaluate_peer(
         t3_reason=t3_reason,
         urgent=winner.urgent,
         urgency=winner.urgency,
-        projected_unused_pct=winner.projected_unused_pct,
+        burnable_pct=winner.burnable_pct,
         remaining_pct=winner.remaining_pct,
         resets_at=winner.resets_at,
         days_left=winner.days_left,
@@ -438,9 +492,9 @@ def evaluate_burn(
     urgent_sorted = sorted(
         (ev for ev in eligible if ev.urgent),
         key=lambda ev: (
-            -ev.urgency,
-            -ev.projected_unused_pct,
             ev.resets_at if ev.resets_at is not None else float("inf"),
+            -ev.burnable_pct,
+            0 if ev.peer.id == burn.home_peer else 1,
             peer_index[ev.peer.id],
         ),
     )
@@ -448,47 +502,78 @@ def evaluate_burn(
     if urgent_sorted:
         candidate = urgent_sorted[0]
         candidate_status = "active"
+        days_str = f"{candidate.days_left:.1f}d" if candidate.days_left is not None else "?"
+        rem_str = f"{candidate.remaining_pct:.0f}%" if candidate.remaining_pct is not None else "?"
         candidate_reason = (
-            f"{candidate.peer.id} projected {candidate.projected_unused_pct:.0f}% unused "
-            f"(urgency {candidate.urgency:.1f})"
+            f"{candidate.peer.id} resets soonest in {days_str} "
+            f"({rem_str} left, {candidate.burnable_pct:.0f}% burnable)"
         )
     elif burn.home_peer and burn.home_peer in by_id:
         candidate = by_id[burn.home_peer]
         candidate_status = "home"
-        candidate_reason = f"no peer above {burn.min_unused_pct:.0f}% projected waste; home default {candidate.peer.id}"
+        candidate_reason = f"no peer above {burn.min_unused_pct:.0f}% remaining; home default {candidate.peer.id}"
     elif state.active_peer and state.active_peer in by_id:
         candidate = by_id[state.active_peer]
         candidate_status = "home"
-        candidate_reason = f"no peer above waste threshold; keeping {candidate.peer.id}"
+        candidate_reason = f"no peer above remaining threshold; keeping {candidate.peer.id}"
     else:
         candidate = eligible[0]
         candidate_status = "home"
-        candidate_reason = f"no peer above waste threshold; defaulting to {candidate.peer.id}"
+        candidate_reason = f"no peer above remaining threshold; defaulting to {candidate.peer.id}"
 
-    # Finalize primary with anti-flap hysteresis (bypassed immediately if active peer left eligible).
+    # Finalize primary with anti-flap hysteresis (bypassed immediately if active peer left
+    # eligible, became non-urgent while candidate is urgent, or candidate expires within hold).
     final_primary = candidate
     status = candidate_status
     reason = candidate_reason
     active_ev = by_id.get(state.active_peer) if state.active_peer else None
     if active_ev is not None and candidate.peer.id != active_ev.peer.id:
-        if state.switched_at is not None and (now - state.switched_at) < burn.min_hold_seconds:
+        active_reset = active_ev.resets_at if active_ev.resets_at is not None else float("inf")
+        cand_reset = candidate.resets_at if candidate.resets_at is not None else float("inf")
+        reset_lead_s = active_reset - cand_reset
+        in_hold = (
+            state.switched_at is not None
+            and (now - state.switched_at) < burn.min_hold_seconds
+        )
+        bypass_hold = (
+            (not active_ev.urgent and candidate.urgent)
+            or (
+                candidate.urgent
+                and candidate.resets_at is not None
+                and (candidate.resets_at - now) <= burn.min_hold_seconds
+                and reset_lead_s >= MIN_RESET_LEAD_S
+            )
+        )
+        if in_hold and not bypass_hold:
             final_primary = active_ev
             status = "held-hysteresis"
             rem = int(burn.min_hold_seconds - (now - state.switched_at))
             reason = f"holding {active_ev.peer.id} ({rem}s left in hold window)"
-        elif candidate.urgent and active_ev.urgent and (candidate.urgency - active_ev.urgency) < burn.min_urgency_gain:
+        elif (
+            candidate.urgent
+            and active_ev.urgent
+            and reset_lead_s < MIN_RESET_LEAD_S
+            and (candidate.urgency - active_ev.urgency) < burn.min_urgency_gain
+        ):
             final_primary = active_ev
             status = "held-hysteresis"
             reason = (
-                f"holding {active_ev.peer.id} (lead {candidate.urgency - active_ev.urgency:.1f} "
-                f"< {burn.min_urgency_gain:.1f})"
+                f"holding {active_ev.peer.id} (reset lead {max(0, int(reset_lead_s))}s "
+                f"< {int(MIN_RESET_LEAD_S)}s, urgency gain "
+                f"{candidate.urgency - active_ev.urgency:.1f} < {burn.min_urgency_gain:.1f})"
             )
 
     # Select distinct fallback strictly AFTER primary is finalized.
     remaining_urgent = [ev for ev in urgent_sorted if ev.peer.id != final_primary.peer.id]
-    remaining_other = [
-        ev for ev in eligible if ev.peer.id != final_primary.peer.id and not ev.urgent
-    ]
+    remaining_other = sorted(
+        (ev for ev in eligible if ev.peer.id != final_primary.peer.id and not ev.urgent),
+        key=lambda ev: (
+            ev.resets_at if ev.resets_at is not None else float("inf"),
+            -ev.burnable_pct,
+            0 if ev.peer.id == burn.home_peer else 1,
+            peer_index[ev.peer.id],
+        ),
+    )
     if remaining_urgent:
         final_fallback: BurnPeer | None = remaining_urgent[0].peer
     elif remaining_other:

@@ -107,11 +107,11 @@ The input is `ccswap list --json` output (merged or `--provider claude`). Each r
 
 Configure opt-in cross-provider expiring-credit routing with `ccswap config set` and `ccswap burn add-peer`:
 
-- `burn.enabled` (default `false`): activate cross-provider burn routing once at least 2 peers are configured.
-- `burn.homePeer` (default unset): preferred peer id to return to when no eligible peer exceeds `burn.minUnusedPct`.
-- `burn.minUnusedPct` (default `15`, range `5`-`95`): minimum projected unused weekly percentage at reset before overriding the home default.
-- `burn.minUrgencyGain` (default `10`, range `0`-`100`): minimum urgency score lead required to switch between two urgent peers.
-- `burn.minHoldSeconds` (default `1800`, range `0`-`86400`): minimum seconds to hold an active usable peer before switching again (bypassed immediately if the active peer becomes unusable).
+- `burn.enabled` (default `false`): activate cross-provider burn routing once at least 2 peers are configured. Peers with remaining weekly quota at or above `burn.minUnusedPct` (and at least 2% burnable headroom before their weekly gate) are ranked earliest-reset-first (EDF). Driving accounts shown in status are advisory; T3 Code selects the peer instance and model while each provider launcher or autoswitch manages account selection.
+- `burn.homePeer` (default unset): preferred peer id to return to when no eligible peer has urgent remaining weekly quota (and used as tie-breaker on equal reset timestamps).
+- `burn.minUnusedPct` (default `15`, range `5`-`95`): minimum remaining weekly percentage (actual weekly units, including under Claude `weeklyCaps`) before treating a peer as urgent.
+- `burn.minUrgencyGain` (default `10`, range `0`-`100`): minimum daily burn-rate lead (`burnablePct / max(daysLeft, 0.25)`) required to switch between two urgent peers whose resets are within a rolling 1-hour window (unlike Claude's within-provider clock-hour bucketing or Codex's exact-timestamp comparison); an urgent peer resetting at least 1 hour sooner preempts unconditionally once `burn.minHoldSeconds` elapses.
+- `burn.minHoldSeconds` (default `1800`, range `0`-`86400`): minimum seconds to hold an active usable peer before switching again (bypassed immediately if the active peer becomes ineligible, drops out of urgency while another peer is urgent, or an urgent peer resetting at least 1 hour sooner expires within the hold window).
 - `burn.manualOverrideCooldownSeconds` (default `7200`, range `0`-`604800`): seconds to pause T3 Code sync after detecting a manual edit to `defaultModelSelection`.
 - `burn.t3Sync` (default `false`): atomically reconcile `defaultModelSelection` and `fallbackModelSelection` in T3 Code's `settings.json`.
 - `burn.t3SettingsPath` (default `~/.t3/userdata/settings.json`): override path to T3 Code's `settings.json`.

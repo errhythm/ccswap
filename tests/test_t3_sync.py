@@ -192,7 +192,7 @@ class TestT3SettingsSync:
 
         written = json.loads(t3_file.read_text(encoding="utf-8"))
         assert written["defaultModelSelection"] == peer_to_model_selection(_peers()[0])
-        assert written["fallbackModelSelection"] == peer_to_model_selection(_peers()[2])
+        assert written["fallbackModelSelection"] == peer_to_model_selection(_peers()[1])
         assert written["projectSettingsOverrides"] == _base_t3_settings()["projectSettingsOverrides"]
         assert written["promptSuggestionsEnabled"] is True
         # Parent dir mode and file mode must NOT be clobbered to 0o700 / 0o600
@@ -335,11 +335,11 @@ class TestT3SettingsSync:
             manual_override_cooldown_seconds=3600,
             peers=_peers(),
         )
-        # F1: Neon urgent -> switches default to neon, fallback to codex
+        # F1: Neon urgent -> switches default to neon, fallback to claude (94h < codex 114h)
         r1 = sync_t3_settings(t3_file, burn, AutoSwitchSettings(), _live_snaps(), BurnState(), NOW)
         assert r1.status == "synced"
         assert r1.decision.primary is not None and r1.decision.primary.id == "neon"
-        assert r1.decision.fallback is not None and r1.decision.fallback.id == "codex"
+        assert r1.decision.fallback is not None and r1.decision.fallback.id == "claude"
 
         # F2: User manually switches to claude -> pauses for cooldown
         raw = json.loads(t3_file.read_text(encoding="utf-8"))
@@ -349,7 +349,7 @@ class TestT3SettingsSync:
         assert r2.status == "paused-manual-override"
         assert json.loads(t3_file.read_text(encoding="utf-8"))["defaultModelSelection"]["instanceId"] == "claudeAgent"
 
-        # F3: After cooldown + all peers reset (first 24h suppressed, none urgent) -> reverts to homePeer (codex)
+        # F3: After cooldown + all peers non-urgent (<15% remaining) -> reverts to homePeer (codex)
         fresh_t = NOW + 5000
         iso_fresh = datetime.fromtimestamp(fresh_t + 162 * 3600.0, tz=timezone.utc).isoformat()
         calm_snaps = {
@@ -365,7 +365,7 @@ class TestT3SettingsSync:
                                     {
                                         "name": "Gemini Models", "group": "Gemini Models",
                                         "window": "weekly", "bucket_id": "g-w", "bucket_name": "Gemini",
-                                        "pct": 0.0, "resets_at": iso_fresh,
+                                        "pct": 87.0, "resets_at": iso_fresh,
                                     }
                                 ]
                             },
@@ -382,7 +382,7 @@ class TestT3SettingsSync:
                         number="1", email="c@example.com", org_name="personal", org_uuid="o1",
                         is_active=True, kind="oauth", switchable=True,
                         usage=UsageEntry(
-                            last_good={"seven_day": {"pct": 0.0, "resets_at": iso_fresh}},
+                            last_good={"seven_day": {"pct": 87.0, "resets_at": iso_fresh}},
                             fetched_at=fresh_t - 20.0, age_s=20.0,
                         ),
                     ),
@@ -396,7 +396,7 @@ class TestT3SettingsSync:
                         number="1", email="x@example.com", org_name="Pro", org_uuid="a1",
                         is_active=True, kind="oauth", switchable=True,
                         usage=UsageEntry(
-                            last_good={"weekly": {"pct": 0.0, "resets_at": iso_fresh}},
+                            last_good={"weekly": {"pct": 87.0, "resets_at": iso_fresh}},
                             fetched_at=fresh_t - 20.0, age_s=20.0,
                         ),
                     ),

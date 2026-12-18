@@ -155,6 +155,14 @@ class TestBurnCli:
             assert status["t3Sync"] is False
             assert status["decision"]["primary"] == "neon"
             assert status["decision"]["fallback"] == "codex"
+            assert all("burnablePct" in p for p in status["decision"]["peers"])
+            assert all("projectedUnusedPct" not in p for p in status["decision"]["peers"])
+
+            # Human status shows reset time and burnable headroom (not projected unused)
+            cli._burn_command(["status", "--cached"])
+            human = capsys.readouterr().out
+            assert "resets" in human and "burnable" in human
+            assert "unused~" not in human
 
             # Remove peer works and rejects unknown peer
             cli._burn_command(["remove-peer", "neon", "--json"])
@@ -210,11 +218,12 @@ class TestBurnCli:
             assert dry["plannedDefault"]["instanceId"] == "antigravity"
             assert json.loads(t3_file.read_text(encoding="utf-8"))["defaultModelSelection"]["instanceId"] == "codex"
 
-            # Real sync writes T3 settings
+            # Real sync writes T3 settings and exposes burnablePct in sync JSON
             cli._burn_command(["sync", "--cached", "--json"])
             real = json.loads(capsys.readouterr().out)
             assert real["status"] == "synced"
             assert real["wrote"] is True
+            assert all("burnablePct" in p for p in real["decision"]["peers"])
             assert json.loads(t3_file.read_text(encoding="utf-8"))["defaultModelSelection"]["instanceId"] == "antigravity"
 
             # clear-override resets pause state

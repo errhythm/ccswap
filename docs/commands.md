@@ -179,7 +179,7 @@ OpenCode Ultra (`ccswap opencode-ultra`) also keeps its own parser (`login`, `ru
 
 ### Cross-provider burn routing (`ccswap burn`)
 
-Rank an explicit opt-in pool of interchangeable models (`claude`, `codex`, `agy`) by projected expiring weekly waste and optionally keep T3 Code's `defaultModelSelection` and `fallbackModelSelection` pointed at the most urgent peers:
+Rank an explicit opt-in pool of interchangeable models (`claude`, `codex`, `agy`) by earliest weekly reset first (EDF) among peers with remaining weekly quota above `burn.minUnusedPct` and at least 2% headroom before their weekly gate, and optionally keep T3 Code's `defaultModelSelection` and `fallbackModelSelection` pointed at the soonest-expiring peers:
 
 ```bash
 ccswap burn add-peer neon --provider agy --instance antigravity --model gemini-4-neon --option thought_level=high

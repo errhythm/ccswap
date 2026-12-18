@@ -714,15 +714,15 @@ SETTING_SPECS: dict[str, SettingSpec] = {
         ),
         SettingSpec(
             "burn", "homePeer", "home_peer", "string",
-            help="Preferred peer id to return to when no eligible peer is projected to waste credits",
+            help="Preferred peer id to return to when no eligible peer has urgent remaining weekly quota",
         ),
         SettingSpec(
             "burn", "minUnusedPct", "min_unused_pct", "float", 5.0, 95.0,
-            help="Minimum projected unused weekly percentage at reset to trigger burn override",
+            help="Minimum remaining weekly percentage to treat a peer as urgent for earliest-reset burn routing",
         ),
         SettingSpec(
             "burn", "minUrgencyGain", "min_urgency_gain", "float", 0.0, 100.0,
-            help="Minimum urgency score lead required to switch between two urgent peers",
+            help="Minimum daily burn-rate lead (%/day) required to switch between urgent peers resetting within 1h",
         ),
         SettingSpec(
             "burn", "minHoldSeconds", "min_hold_seconds", "int", 0, 86400,

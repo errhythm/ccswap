@@ -2766,7 +2766,7 @@ def _burn_command(argv: list[str]) -> None:
                 tag = "URGENT" if ev.urgent else "ok"
                 print(
                     f" {marker} {ev.peer.id:<10} {ev.peer.provider:<6} {ev.peer.instance_id}/{ev.peer.model} "
-                    f"[{tag}] unused~{ev.projected_unused_pct:.0f}% urgency={ev.urgency:.1f} ({rem}, {days}){acct}"
+                    f"[{tag}] resets {days}, {rem} ({ev.burnable_pct:.0f}% burnable, {ev.urgency:.1f}%/d){acct}"
                 )
             else:
                 why = ev.t3_reason if not ev.t3_eligible else ev.unusable_reason
