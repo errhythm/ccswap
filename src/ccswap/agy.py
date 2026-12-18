@@ -1172,8 +1172,9 @@ class AgyAccountSwitcher:
         keeps only the gates stricter than ``threshold``, as ``ccswap run`` does.
 
         Ranks by cached usage. A short file-locked launch lease (15s) spreads
-        simultaneous ``ccswap agy run`` calls across accounts without blocking on
-        45s usage polls. Running agy sessions are not counted, so after 15s the
+        simultaneous ``ccswap agy run`` calls across accounts. A pending refresh
+        journal can make the picker wait for an in-flight quota poll.
+        Running agy sessions are not counted, so after 15s the
         pick is lowest usage only. The returned count is the number of unexpired
         leases on the picked account, not live sessions.
 
@@ -1189,6 +1190,13 @@ class AgyAccountSwitcher:
         consume_first = strategy == "consume-first"
 
         data, caches = self.read_cached_accounts()
+        # A poll journals refresh-persistence under the account lock before
+        # running agy. Don't skip a healthy account or use the higher ceiling
+        # just because we saw that temporary marker. A marker that survives
+        # the locked reread is real recovery and still excludes the account.
+        if any((c.get("recovery") or {}).get("kind") == "refresh-persistence" for c in caches.values()):
+            with self._lock():
+                data, caches = self.read_cached_accounts()
         accounts = data.get("accounts") or {}
         if not accounts:
             return None
