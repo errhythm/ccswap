@@ -899,6 +899,7 @@ class TestCachedDiskReadersAndCoordinator:
                         "1": {"email": "inflight@example.com"},
                         "2": {"email": "stale@example.com"},
                         "3": {"email": "conflict@example.com"},
+                        "4": {"email": "reconciling@example.com"},
                     },
                 }
             ),
@@ -922,12 +923,12 @@ class TestCachedDiskReadersAndCoordinator:
             ),
             encoding="utf-8",
         )
-        # 2: Stale refresh-persistence (mtime 120s old > 2*45s) -> still recovery-required
+        # 2: Stale refresh-persistence (mtime 240s old > 2*45s + 120s grace) -> still recovery-required
         stale_dir = agy_dir / "ccswap-agy-stale456" / ".gemini" / "antigravity-cli"
         stale_dir.mkdir(parents=True)
         stale_token = stale_dir / "antigravity-oauth-token"
         stale_token.write_text("{}", encoding="utf-8")
-        os.utime(stale_token, (NOW - 120.0, NOW - 120.0))
+        os.utime(stale_token, (NOW - 240.0, NOW - 240.0))
         (agy_dir / "usage-2.json").write_text(
             json.dumps(
                 {
@@ -957,6 +958,25 @@ class TestCachedDiskReadersAndCoordinator:
             encoding="utf-8",
         )
 
+        # 4: Interrupted poll awaiting _reconcile_interrupted on next 60s tick (mtime 120s old, < 210s)
+        reconcile_dir = agy_dir / "ccswap-agy-rec789" / ".gemini" / "antigravity-cli"
+        reconcile_dir.mkdir(parents=True)
+        reconcile_token = reconcile_dir / "antigravity-oauth-token"
+        reconcile_token.write_text("{}", encoding="utf-8")
+        os.utime(reconcile_token, (NOW - 120.0, NOW - 120.0))
+        (agy_dir / "usage-4.json").write_text(
+            json.dumps(
+                {
+                    "fetchedAt": NOW - 60.0,
+                    "attemptedAt": NOW - 60.0,
+                    "error": None,
+                    "recovery": {"kind": "refresh-persistence", "path": str(reconcile_token)},
+                    "lastGood": _agy_acc().usage.last_good,
+                }
+            ),
+            encoding="utf-8",
+        )
+
         snap = read_cached_agy_snapshot(tmp_path, NOW)
         by_num = {a.number: a for a in snap.accounts}
         assert by_num["1"].usage.recovery is None
@@ -965,3 +985,5 @@ class TestCachedDiskReadersAndCoordinator:
         assert by_num["2"].switchable is False
         assert by_num["3"].usage.recovery is not None
         assert by_num["3"].switchable is False
+        assert by_num["4"].usage.recovery is None
+        assert by_num["4"].switchable is True

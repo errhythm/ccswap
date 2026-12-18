@@ -677,15 +677,23 @@ def read_cached_codex_snapshot(backup_root: Path, now: float) -> AccountsSnapsho
     return AccountsSnapshot(active, tuple(snaps), now)
 
 
+# Extra grace beyond agy's 2*_USAGE_TIMEOUT (90s) orphan wait so an interrupted
+# poll journal has time to be auto-reconciled on agy_engine's next 60s tick
+# before burn routing falsely ejects Antigravity.
+_AGY_RECONCILE_GRACE_S = 120.0
+
+
 def _is_inflight_agy_journal(
     agy_dir: Path, recovery_path: str, now: float, usage_timeout: float
 ) -> bool:
-    """True if ``recovery_path`` is an active in-flight ``agy usage`` poll journal.
+    """True if ``recovery_path`` is an active in-flight or reconciling ``agy usage`` journal.
 
     ``AgyAccountSwitcher._invoke_usage`` writes a transient ``refresh-persistence``
     marker into ``usage-<N>.json`` before every ``agy usage --json`` poll and clears
-    it seconds later on completion. A concurrent read-only burn tick must not mistake
-    that live poll journal for a crashed recovery and eject Antigravity.
+    it seconds later on completion. If the daemon restarts mid-poll, ``agy`` waits
+    ``2 * _USAGE_TIMEOUT`` (90s) before ``_reconcile_interrupted`` clears it on the
+    next poll tick. A concurrent read-only burn tick must not mistake that transient
+    journal for a durable recovery failure and eject Antigravity.
     """
     try:
         root = agy_dir.resolve()
@@ -701,7 +709,7 @@ def _is_inflight_agy_journal(
         mtime = resolved.stat().st_mtime
     except OSError:
         return False
-    return mtime <= now + 5.0 and (now - mtime) < 2.0 * usage_timeout
+    return mtime <= now + 5.0 and (now - mtime) < (2.0 * usage_timeout + _AGY_RECONCILE_GRACE_S)
 
 
 def read_cached_agy_snapshot(backup_root: Path, now: float) -> AccountsSnapshot:
