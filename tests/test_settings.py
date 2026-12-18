@@ -15,6 +15,7 @@ import pytest
 
 from ccswap.exceptions import ConfigError
 from ccswap.settings import (
+    BurnSettings,
     ClaudeIntegrationSettings,
     MenuBarConfig,
     CredentialSettings,
@@ -412,6 +413,11 @@ class TestSettingSpecs:
         assert by_section["guard"] == {
             f.name for f in GuardSettings.__dataclass_fields__.values()
         }
+        assert by_section["burn"] == {
+            f.name
+            for f in BurnSettings.__dataclass_fields__.values()
+            if f.name != "peers"
+        }
 
     def test_defaults_match_dataclass(self):
         sources = {
@@ -427,6 +433,7 @@ class TestSettingSpecs:
             "notify": NotifySettings(),
             "guard": GuardSettings(),
             "history": HistorySettings(),
+            "burn": BurnSettings(),
         }
         for spec in SETTING_SPECS.values():
             assert spec.default == getattr(sources[spec.section], spec.field)
