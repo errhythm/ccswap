@@ -176,3 +176,20 @@ The verbs follow the provider's capabilities:
 Codex keeps its own parser (`run`, `redeem-reset`, and so on).
 OpenCode Ultra (`ccswap opencode-ultra`) also keeps its own parser (`login`, `run`,
 `doctor`, `record-402`, and so on); see [OpenCode Ultra accounts](opencode-ultra.md).
+
+### Cross-provider burn routing (`ccswap burn`)
+
+Rank an explicit opt-in pool of interchangeable models (`claude`, `codex`, `agy`) by projected expiring weekly waste and optionally keep T3 Code's `defaultModelSelection` and `fallbackModelSelection` pointed at the most urgent peers:
+
+```bash
+ccswap burn add-peer neon --provider agy --instance antigravity --model gemini-4-neon --option thought_level=high
+ccswap burn add-peer claude --provider claude --instance claudeAgent --model claude-opus-5-5
+ccswap burn add-peer codex --provider codex --instance codex --model gpt-6.3-astra --option reasoningEffort=high
+ccswap burn list-peers [--json]
+ccswap burn remove-peer <id>
+ccswap burn status [--cached] [--json]
+ccswap burn sync [--dry-run] [--cached] [--json]
+ccswap burn clear-override [--json]
+```
+
+Only models explicitly added with `add-peer` are ever evaluated. Providers not listed in `burn.peers` are ignored. When `burn.enabled` and `burn.t3Sync` are enabled, `ccswap auto` runs the burn coordinator on its own side loop using cached readings and never modifies `projectSettingsOverrides` or started T3 threads. If you manually edit `defaultModelSelection` in T3 Code, `ccswap` pauses sync for `burn.manualOverrideCooldownSeconds` (or until you run `ccswap burn clear-override`).

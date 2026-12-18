@@ -315,6 +315,48 @@ class MenuBarConfig:
     codex_auto_switch_enabled: bool = False
 
 
+BURN_PROVIDERS: tuple[str, ...] = ("claude", "codex", "agy")
+
+
+@dataclass(frozen=True)
+class BurnPeer:
+    """One opt-in interchangeable provider/model entry for cross-provider burn routing."""
+
+    id: str
+    provider: str
+    instance_id: str
+    model: str
+    options: tuple[tuple[str, str | bool], ...] = ()
+    model_window: str | None = None
+
+    def to_json(self) -> dict:
+        out: dict = {
+            "id": self.id,
+            "provider": self.provider,
+            "instanceId": self.instance_id,
+            "model": self.model,
+            "options": [{"id": k, "value": v} for k, v in self.options],
+        }
+        if self.model_window is not None:
+            out["modelWindow"] = self.model_window
+        return out
+
+
+@dataclass(frozen=True)
+class BurnSettings:
+    """Cross-provider expiring-credit burn routing settings (``burn`` section)."""
+
+    enabled: bool = False
+    home_peer: str | None = None
+    min_unused_pct: float = 15.0
+    min_urgency_gain: float = 10.0
+    min_hold_seconds: int = 1800
+    manual_override_cooldown_seconds: int = 7200
+    t3_sync: bool = False
+    t3_settings_path: str | None = None
+    peers: tuple[BurnPeer, ...] = ()
+
+
 _SECTION_DEFAULT_SOURCES = {
     "autoswitch": AutoSwitchSettings,
     "ui": UiSettings,
@@ -328,6 +370,7 @@ _SECTION_DEFAULT_SOURCES = {
     "menubar": MenuBarConfig,
     "telemetry": TelemetrySettings,
     "history": HistorySettings,
+    "burn": BurnSettings,
 }
 
 
@@ -665,6 +708,38 @@ SETTING_SPECS: dict[str, SettingSpec] = {
             "menubar", "codexAutoSwitch", "codex_auto_switch_enabled", "bool",
             help="Run Codex auto-switching inside the menu bar app",
         ),
+        SettingSpec(
+            "burn", "enabled", "enabled", "bool",
+            help="Enable cross-provider expiring-credit burn routing across opt-in peers",
+        ),
+        SettingSpec(
+            "burn", "homePeer", "home_peer", "string",
+            help="Preferred peer id to return to when no eligible peer is projected to waste credits",
+        ),
+        SettingSpec(
+            "burn", "minUnusedPct", "min_unused_pct", "float", 5.0, 95.0,
+            help="Minimum projected unused weekly percentage at reset to trigger burn override",
+        ),
+        SettingSpec(
+            "burn", "minUrgencyGain", "min_urgency_gain", "float", 0.0, 100.0,
+            help="Minimum urgency score lead required to switch between two urgent peers",
+        ),
+        SettingSpec(
+            "burn", "minHoldSeconds", "min_hold_seconds", "int", 0, 86400,
+            help="Minimum seconds to hold an active usable burn peer before switching again",
+        ),
+        SettingSpec(
+            "burn", "manualOverrideCooldownSeconds", "manual_override_cooldown_seconds", "int", 0, 604800,
+            help="Seconds to pause T3 Code sync after detecting a manual defaultModelSelection edit",
+        ),
+        SettingSpec(
+            "burn", "t3Sync", "t3_sync", "bool",
+            help="Automatically sync T3 Code's defaultModelSelection and fallbackModelSelection",
+        ),
+        SettingSpec(
+            "burn", "t3SettingsPath", "t3_settings_path", "string",
+            help="Path to T3 Code settings.json (default: ~/.t3/userdata/settings.json)",
+        ),
     )
 }
 
@@ -684,7 +759,7 @@ _AUTOSWITCH_KEYS: dict[str, str] = {
 _SECTION_KEYS: dict[str, tuple[str, ...]] = {
     section: tuple(
         spec.json_key for spec in SETTING_SPECS.values() if spec.section == section
-    )
+    ) + (("peers",) if section == "burn" else ())
     for section in _SECTION_DEFAULT_SOURCES
 }
 
@@ -1536,6 +1611,223 @@ def load_guard_settings(backup_root: Path) -> GuardSettings:
     return GuardSettings(**values)
 
 
+def _valid_peer_id(value: object) -> str:
+    if not isinstance(value, str):
+        raise ConfigError("burn peer id must be a string")
+    cleaned = value.strip().lower()
+    if not cleaned or not cleaned[0].isalnum() or any(
+        not (ch.isalnum() or ch in "-_.") for ch in cleaned
+    ):
+        raise ConfigError(
+            f"invalid burn peer id {value!r}; use lowercase letters, digits, '-', '_', or '.'"
+        )
+    return cleaned
+
+
+def validate_burn_option_entry(entry: object) -> tuple[str, str | bool]:
+    """Validate one T3 ModelSelection option dict ``{id, value}``."""
+    if not isinstance(entry, dict):
+        raise ConfigError("burn peer option must be an object with 'id' and 'value'")
+    opt_id = entry.get("id")
+    opt_val = entry.get("value")
+    if not isinstance(opt_id, str) or not opt_id.strip():
+        raise ConfigError("burn peer option 'id' must be a non-empty string")
+    if isinstance(opt_val, bool):
+        return (opt_id.strip(), opt_val)
+    if isinstance(opt_val, str) and opt_val.strip():
+        return (opt_id.strip(), opt_val.strip())
+    raise ConfigError(
+        f"burn peer option {opt_id!r} value must be a non-empty string or boolean"
+    )
+
+
+def parse_burn_option(raw: str) -> tuple[str, str | bool]:
+    """Parse CLI ``key=value`` into a validated T3 option pair."""
+    if "=" not in raw:
+        raise ConfigError(f"invalid --option {raw!r}; expected key=value")
+    key, val = raw.split("=", 1)
+    key = key.strip()
+    val_stripped = val.strip()
+    if not key or not val_stripped:
+        raise ConfigError(f"invalid --option {raw!r}; expected non-empty key=value")
+    low = val_stripped.lower()
+    if low == "true":
+        return (key, True)
+    if low == "false":
+        return (key, False)
+    return (key, val_stripped)
+
+
+def validate_burn_peer_dict(raw: object) -> BurnPeer:
+    """Strictly validate one peer entry from settings or CLI."""
+    if not isinstance(raw, dict):
+        raise ConfigError("burn peer entry must be a JSON object")
+    peer_id = _valid_peer_id(raw.get("id"))
+    provider = raw.get("provider")
+    if not isinstance(provider, str) or provider.strip().lower() not in BURN_PROVIDERS:
+        raise ConfigError(
+            f"burn peer {peer_id!r} provider must be one of: {', '.join(BURN_PROVIDERS)}"
+        )
+    provider = provider.strip().lower()
+    instance_id = raw.get("instanceId")
+    if not isinstance(instance_id, str) or not instance_id.strip():
+        raise ConfigError(f"burn peer {peer_id!r} instanceId must be a non-empty string")
+    model = raw.get("model")
+    if not isinstance(model, str) or not model.strip():
+        raise ConfigError(f"burn peer {peer_id!r} model must be a non-empty string")
+    raw_opts = raw.get("options", [])
+    if raw_opts is None:
+        raw_opts = []
+    if not isinstance(raw_opts, list):
+        raise ConfigError(f"burn peer {peer_id!r} options must be a list")
+    options = tuple(validate_burn_option_entry(item) for item in raw_opts)
+    raw_window = raw.get("modelWindow")
+    if raw_window is None or raw_window == "":
+        model_window = None
+    elif isinstance(raw_window, str) and raw_window.strip():
+        model_window = raw_window.strip()
+    else:
+        raise ConfigError(f"burn peer {peer_id!r} modelWindow must be a non-empty string")
+    return BurnPeer(
+        id=peer_id,
+        provider=provider,
+        instance_id=instance_id.strip(),
+        model=model.strip(),
+        options=options,
+        model_window=model_window,
+    )
+
+
+def _read_burn_bool(section: dict, key: str, default: bool) -> bool:
+    val = section.get(key)
+    if val is None:
+        return default
+    if isinstance(val, bool):
+        return val
+    _logger.warning("settings.json: burn.%s must be true or false, got %r; using %r", key, val, default)
+    return default
+
+
+def _read_burn_float(section: dict, key: str, default: float) -> float:
+    spec = SETTING_SPECS[f"burn.{key}"]
+    val = section.get(key)
+    if val is None:
+        return default
+    if isinstance(val, (int, float)) and not isinstance(val, bool) and math.isfinite(val):
+        num = float(val)
+        if spec.lo is not None and spec.hi is not None and spec.lo <= num <= spec.hi:
+            return num
+    _logger.warning(
+        "settings.json: burn.%s must be a number in [%s, %s], got %r; using %r",
+        key, spec.lo, spec.hi, val, default,
+    )
+    return default
+
+
+def _read_burn_int(section: dict, key: str, default: int) -> int:
+    spec = SETTING_SPECS[f"burn.{key}"]
+    val = section.get(key)
+    if val is None:
+        return default
+    if isinstance(val, int) and not isinstance(val, bool):
+        if spec.lo is not None and spec.hi is not None and spec.lo <= val <= spec.hi:
+            return val
+    _logger.warning(
+        "settings.json: burn.%s must be an integer in [%s, %s], got %r; using %r",
+        key, int(spec.lo) if spec.lo is not None else None,
+        int(spec.hi) if spec.hi is not None else None,
+        val, default,
+    )
+    return default
+
+
+def load_burn_settings(backup_root: Path) -> BurnSettings:
+    """Load the ``burn`` section; missing/corrupt/bad fields degrade safely to defaults."""
+    section = _read_raw(settings_path(backup_root)).get("burn")
+    default = BurnSettings()
+    if not isinstance(section, dict):
+        return default
+    enabled = _read_burn_bool(section, "enabled", default.enabled)
+    t3_sync = _read_burn_bool(section, "t3Sync", default.t3_sync)
+    min_unused = _read_burn_float(section, "minUnusedPct", default.min_unused_pct)
+    min_gain = _read_burn_float(section, "minUrgencyGain", default.min_urgency_gain)
+    min_hold = _read_burn_int(section, "minHoldSeconds", default.min_hold_seconds)
+    override_cd = _read_burn_int(
+        section,
+        "manualOverrideCooldownSeconds",
+        default.manual_override_cooldown_seconds,
+    )
+    raw_home = section.get("homePeer")
+    if raw_home is None:
+        home_peer = None
+    elif isinstance(raw_home, str) and raw_home.strip():
+        home_peer = raw_home.strip().lower()
+    else:
+        _logger.warning("settings.json: burn.homePeer must be a non-empty string; ignoring")
+        home_peer = None
+    raw_t3_path = section.get("t3SettingsPath")
+    if raw_t3_path is None:
+        t3_settings_path = None
+    elif isinstance(raw_t3_path, str) and raw_t3_path.strip():
+        t3_settings_path = raw_t3_path.strip()
+    else:
+        _logger.warning("settings.json: burn.t3SettingsPath must be a non-empty string; ignoring")
+        t3_settings_path = None
+    peers: list[BurnPeer] = []
+    seen_ids: set[str] = set()
+    raw_peers = section.get("peers")
+    if raw_peers is not None:
+        if not isinstance(raw_peers, list):
+            _logger.warning("settings.json: burn.peers must be a list; ignoring")
+        else:
+            for item in raw_peers:
+                try:
+                    peer = validate_burn_peer_dict(item)
+                except ConfigError as exc:
+                    _logger.warning("settings.json: skipping invalid burn peer (%s)", exc)
+                    continue
+                if peer.id in seen_ids:
+                    _logger.warning(
+                        "settings.json: skipping duplicate burn peer id %r", peer.id
+                    )
+                    continue
+                seen_ids.add(peer.id)
+                peers.append(peer)
+    return BurnSettings(
+        enabled=enabled,
+        home_peer=home_peer,
+        min_unused_pct=min_unused,
+        min_urgency_gain=min_gain,
+        min_hold_seconds=min_hold,
+        manual_override_cooldown_seconds=override_cd,
+        t3_sync=t3_sync,
+        t3_settings_path=t3_settings_path,
+        peers=tuple(peers),
+    )
+
+
+def save_burn_peers(backup_root: Path, peers: Sequence[BurnPeer]) -> None:
+    """Validate and persist ``burn.peers`` inside the active settings write path."""
+    validated: list[BurnPeer] = []
+    seen: set[str] = set()
+    for peer in peers:
+        checked = validate_burn_peer_dict(peer.to_json())
+        if checked.id in seen:
+            raise ConfigError(f"duplicate burn peer id {checked.id!r}")
+        seen.add(checked.id)
+        validated.append(checked)
+    path = settings_write_path(backup_root)
+    with settings_lock(backup_root):
+        raw = _read_raw_for_write(path)
+        raw["schemaVersion"] = raw.get("schemaVersion", SETTINGS_SCHEMA_VERSION)
+        section = raw.get("burn")
+        if not isinstance(section, dict):
+            section = {}
+        section["peers"] = [p.to_json() for p in validated]
+        raw["burn"] = section
+        atomic_write_json(path, raw)
+
+
 def save_settings(backup_root: Path, settings: AutoSwitchSettings) -> None:
     """Write the autoswitch section, preserving unknown keys and sections."""
     path = settings_write_path(backup_root)
@@ -1777,6 +2069,7 @@ def effective_settings(
         "notify": load_notify_settings(backup_root),
         "guard": load_guard_settings(backup_root),
         "history": load_history_settings(backup_root),
+        "burn": load_burn_settings(backup_root),
     }
     rows = []
     for spec in SETTING_SPECS.values():

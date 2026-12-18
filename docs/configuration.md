@@ -102,3 +102,17 @@ ccswap list --json | ssh laptop ccswap import-usage - --hold 600
 ### How it works: matching, holds & when a hold ends
 
 The input is `ccswap list --json` output (merged or `--provider claude`). Each row with `usageStatus: "ok"` is matched to a local account by email and organization, and adopted when it is newer than the reading already stored. Its age comes from `usageAgeSeconds`, so the two machines' clocks never have to agree; a script that delays the hand-over should add the delay to that field. `--hold SECONDS` keeps every collector on the receiving machine (`list`, `status`, `auto`, the dashboard, the menu bar) from fetching those accounts for that long, and the held reading stays trusted for switch decisions meanwhile. A hold never runs past the reading's earliest window reset (per-model windows included), nor past an hour after the reading was taken. Renew it with each hand-over, or lift it early with `--hold 0`; when it lapses, the machine goes back to fetching for itself.
+
+## Cross-provider burn routing (`burn`)
+
+Configure opt-in cross-provider expiring-credit routing with `ccswap config set` and `ccswap burn add-peer`:
+
+- `burn.enabled` (default `false`): activate cross-provider burn routing once at least 2 peers are configured.
+- `burn.homePeer` (default unset): preferred peer id to return to when no eligible peer exceeds `burn.minUnusedPct`.
+- `burn.minUnusedPct` (default `15`, range `5`-`95`): minimum projected unused weekly percentage at reset before overriding the home default.
+- `burn.minUrgencyGain` (default `10`, range `0`-`100`): minimum urgency score lead required to switch between two urgent peers.
+- `burn.minHoldSeconds` (default `1800`, range `0`-`86400`): minimum seconds to hold an active usable peer before switching again (bypassed immediately if the active peer becomes unusable).
+- `burn.manualOverrideCooldownSeconds` (default `7200`, range `0`-`604800`): seconds to pause T3 Code sync after detecting a manual edit to `defaultModelSelection`.
+- `burn.t3Sync` (default `false`): atomically reconcile `defaultModelSelection` and `fallbackModelSelection` in T3 Code's `settings.json`.
+- `burn.t3SettingsPath` (default `~/.t3/userdata/settings.json`): override path to T3 Code's `settings.json`.
+- `burn.peers`: managed via `ccswap burn add-peer` / `remove-peer` / `list-peers`. Add `burn-switch` to `notify.events` to receive notifications when the default peer switches.
