@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import os
 import stat
+import sys
 from datetime import datetime, timezone
 from pathlib import Path
 from unittest.mock import patch
@@ -195,8 +196,9 @@ class TestT3SettingsSync:
         assert written["projectSettingsOverrides"] == _base_t3_settings()["projectSettingsOverrides"]
         assert written["promptSuggestionsEnabled"] is True
         # Parent dir mode and file mode must NOT be clobbered to 0o700 / 0o600
-        assert stat.S_IMODE(t3_dir.stat().st_mode) == 0o755
-        assert stat.S_IMODE(t3_file.stat().st_mode) == 0o644
+        if sys.platform != "win32":
+            assert stat.S_IMODE(t3_dir.stat().st_mode) == 0o755
+            assert stat.S_IMODE(t3_file.stat().st_mode) == 0o644
 
         # Second identical tick is a clean no-op
         mtime_before = t3_file.stat().st_mtime_ns
