@@ -2170,6 +2170,49 @@ def test_agy_auto_pick_consume_first_drains_the_most_used_account(provider):
     assert drain is not None and drain[0] == "1"
 
 
+def test_agy_auto_pick_waits_for_poll_before_using_ceiling(provider, monkeypatch):
+    from threading import Event
+
+    two_accounts(provider)
+    _seed_weekly(provider, "1", 93.0, time.time() + 86400)
+    polling, observed = Event(), Event()
+    read = provider.read_cached_accounts
+    usage = agy.spawn.run
+
+    def poll(argv, **kwargs):
+        polling.set()
+        assert observed.wait(5)
+        return usage(argv, **kwargs)
+
+    def read_during_poll():
+        data, caches = read()
+        if caches["2"]["recovery"]:
+            observed.set()
+        return data, caches
+
+    monkeypatch.setattr(agy.spawn, "run", poll)
+    monkeypatch.setattr(provider, "read_cached_accounts", read_during_poll)
+    with concurrent.futures.ThreadPoolExecutor(max_workers=1) as pool:
+        refresh = pool.submit(provider.accounts_snapshot, fetch={"2"})
+        assert polling.wait(5)
+        picked = provider.auto_pick_account(threshold=90, hard_ceiling=98, strategy="consume-first")
+        refresh.result(timeout=5)
+    assert picked is not None and picked[0] == "2"
+
+
+def test_agy_auto_pick_still_excludes_unresolved_refresh(provider, tmp_path):
+    two_accounts(provider)
+    reset = time.time() + 86400
+    _seed_weekly(provider, "1", 93.0, reset)
+    _seed_weekly(provider, "2", 53.0, reset)
+    cache = provider._usage_cache("2")
+    cache["recovery"] = {"kind": "refresh-persistence", "path": str(tmp_path / "pending")}
+    provider._write(provider.backup_dir / "usage-2.json", cache)
+
+    assert provider.auto_pick_account(threshold=90, strategy="consume-first") is None
+    assert provider._usage_cache("2")["recovery"] == cache["recovery"]
+
+
 def test_agy_auto_pick_consume_first_prefers_soonest_weekly_reset(provider):
     two_accounts(provider)
     base = (time.time() // 3600 + 10) * 3600
