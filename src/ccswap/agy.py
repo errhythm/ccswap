@@ -18,7 +18,7 @@ from datetime import datetime
 from collections.abc import Callable
 from pathlib import Path
 
-from ccswap import macos_keychain, paths, spawn, usage_history
+from ccswap import exit_guard, macos_keychain, paths, spawn, usage_history
 from ccswap.settings import load_ui_settings
 from ccswap.exceptions import ClaudeSwitchError, LockError
 from ccswap.fsutil import atomic_write_text
@@ -450,6 +450,7 @@ class AgyAccountSwitcher:
             if len(command.encode("utf-8")) > macos_keychain.SECURITY_STDIN_LINE_LIMIT:
                 raise AgyError("Antigravity credentials exceed the safe Keychain write size")
 
+    @exit_guard.must_finish  # writes the live login; a quitting TUI must not cut it short
     def _activate(self, original: NativeLogin, target: Credential) -> None:
         if self._native() != original:
             raise AgyError("Antigravity native login changed externally; switch cancelled")
@@ -652,6 +653,7 @@ class AgyAccountSwitcher:
             print(f"Active Antigravity: {active['email']}{standby}" if active else "No managed Antigravity account is active")
         return payload
 
+    @exit_guard.must_finish  # saves a rotated login; a quitting TUI must not cut it short
     def _persist_refresh(
         self, number: str, baseline: Credential, refreshed: Credential,
         *, baseline_digest: str | None = None,
