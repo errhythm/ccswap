@@ -21,6 +21,7 @@ from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 
 import ccswap
+from ccswap import exit_guard
 from ccswap.printer import warning as print_warning
 
 OAUTH_BETA_HEADER = "oauth-2025-04-20"
@@ -325,6 +326,9 @@ def try_refresh_oauth_credentials(
     if not isinstance(oauth, dict) or not oauth.get("refreshToken"):
         return RefreshOutcome(None, "no_refresh_token")
 
+    # The POST spends the refresh token: a quitting TUI must let the caller
+    # save the successor (or never send it).
+    exit_guard.pin()
     try:
         body = json.dumps({
             "grant_type": "refresh_token",

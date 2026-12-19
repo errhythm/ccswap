@@ -12,6 +12,7 @@ from datetime import datetime, timezone
 from typing import Any
 
 import ccswap
+from ccswap import exit_guard
 
 DEFAULT_CHATGPT_BASE_URL = "https://chatgpt.com/backend-api"
 DEFAULT_REFRESH_TOKEN_URL = "https://auth.openai.com/oauth/token"
@@ -507,6 +508,9 @@ def refresh_codex_auth(
     if not isinstance(refresh_token, str) or not refresh_token:
         raise CodexUsageError("saved login has no ChatGPT refresh token")
 
+    # The POST spends the refresh token: a quitting TUI must let the caller
+    # save the successor (or never send it).
+    exit_guard.pin()
     body = json.dumps(
         {
             "client_id": CODEX_OAUTH_CLIENT_ID,

@@ -8,6 +8,7 @@ for them.
 
 from __future__ import annotations
 
+import sys
 from typing import TYPE_CHECKING
 
 if TYPE_CHECKING:
@@ -42,5 +43,18 @@ def run(
         drain_stdin()
     except Exception:
         pass
-    app.run(mouse=mouse)
+    try:
+        app.run(mouse=mouse)
+    finally:
+        # Usage refreshes still in flight are abandoned; one that is saving
+        # a renewed login is not, or the old token is spent and the new lost.
+        def notice() -> None:
+            print("Saving a renewed login before exiting…", file=sys.stderr, flush=True)
+
+        if not app.finish_exit(notice):
+            print(
+                "Gave up waiting for a login renewal; if an account shows as "
+                "signed out, log in to it again.",
+                file=sys.stderr,
+            )
     return app.return_code or 0
