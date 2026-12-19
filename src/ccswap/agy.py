@@ -738,6 +738,8 @@ class AgyAccountSwitcher:
             if deadline <= time.monotonic():
                 raise _UsageSkipped
             # The child may rotate its refresh token before returning or crashing.
+            # A quitting TUI waits for it rather than leave that to recovery.
+            exit_guard.pin()
             # Persist its private recovery location before granting it that chance.
             journal = dict(cached, recovery={"kind": pending.kind, "path": pending.path})
             self._write(self.backup_dir / f"usage-{number}.json", journal)

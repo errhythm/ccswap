@@ -399,10 +399,12 @@ class CswapApp(App):
         self.exit_guard.begin_exit()
         super().exit(*args, **kwargs)
 
-    def finish_exit(self, notice=None, *, grace_s: float = 0.3, timeout_s: float = 30.0) -> bool:
+    def finish_exit(self, notice=None, *, grace_s: float = 0.3, timeout_s: float = 60.0) -> bool:
         """After ``run()``: wait for refresh threads saving a renewed login.
 
-        The other refresh threads are daemons and die with the process. Calls
+        That includes an agy usage call in flight (its child may rotate the
+        token; bounded by its 45s timeout). The other refresh threads are
+        daemons and die with the process. Calls
         ``notice()`` once if the wait outlasts ``grace_s``. False if it timed
         out (a renewal stuck that long is not going to finish).
         """

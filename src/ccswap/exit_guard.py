@@ -14,10 +14,11 @@ Code that must not be interrupted reports itself:
 * :func:`critical` / :func:`must_finish` -- around a self-contained span.
 
 Once :meth:`ExitGuard.begin_exit` has run, an abandonable thread that reaches
-either one parks for good instead of starting, so nothing new is spent, and
-:meth:`ExitGuard.wait` waits only for threads already counted. Outside an
-abandonable thread (the CLI, switch actions, the auto engine) every call here
-is a no-op: those threads are joined at exit as before.
+either one raises :class:`ExitInProgress` instead of starting, so nothing new
+is spent and the locks it holds unwind, and :meth:`ExitGuard.wait` waits only
+for threads already counted. Outside an abandonable thread (the CLI, switch
+actions, the auto engine) every call here is a no-op: those threads are
+joined at exit as before.
 """
 
 from __future__ import annotations
@@ -32,6 +33,14 @@ F = TypeVar("F", bound=Callable)
 _local = threading.local()
 
 
+class ExitInProgress(BaseException):
+    """The app is exiting: work that must finish once begun is not begun.
+
+    A BaseException so ``except Exception`` recovery paths do not record it
+    as a failed fetch; it unwinds to the abandoned thread's top.
+    """
+
+
 class ExitGuard:
     """Exit bookkeeping for one app's abandonable threads."""
 
@@ -44,11 +53,11 @@ class ExitGuard:
     def abandonable(self) -> Iterator[None]:
         """Mark the current thread as one exit may abandon (daemon threads only).
 
-        A non-daemon thread is joined at interpreter exit regardless, and
-        parking one would hang that exit, so it stays unmarked.
+        A non-daemon thread is joined at interpreter exit regardless, so it
+        stays unmarked and runs to completion as before.
         """
         if not threading.current_thread().daemon:
-            yield
+            yield  # joined at exit regardless, so nothing to track
             return
         _local.guard, _local.depth, _local.pinned = self, 0, False
         try:
@@ -76,12 +85,9 @@ class ExitGuard:
 
     def _acquire(self) -> None:
         with self._cond:
-            if not self._exiting:
-                self._holding += 1
-                return
-        # Exit has begun: never start. The thread is a daemon, so the process
-        # ends with it parked here, before whatever it was about to do.
-        threading.Event().wait()
+            if self._exiting:
+                raise ExitInProgress
+            self._holding += 1
 
     def _release(self) -> None:
         with self._cond:

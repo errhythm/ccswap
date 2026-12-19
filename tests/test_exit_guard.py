@@ -58,21 +58,33 @@ def test_a_pin_holds_exit_until_the_scope_ends():
     thread.join(5)
 
 
-def test_after_exit_begins_a_pin_parks_instead_of_starting():
+def test_after_exit_begins_a_pin_raises_instead_of_starting():
     guard = ExitGuard()
-    started, after = threading.Event(), threading.Event()
+    outcome = []
 
     def body():
         with guard.abandonable():
-            started.set()
-            exit_guard.pin()
-            after.set()  # the POST would go here
+            try:
+                with exit_guard.critical():
+                    outcome.append("critical ran")
+            except exit_guard.ExitInProgress:
+                outcome.append("critical refused")
+            try:
+                exit_guard.pin()
+                outcome.append("pin ran")  # the POST would go here
+            except exit_guard.ExitInProgress:
+                outcome.append("pin refused")
 
     guard.begin_exit()
-    _daemon(body)
-    assert started.wait(5)
-    assert not after.wait(0.1)
+    _daemon(body).join(5)
+    assert outcome == ["critical refused", "pin refused"]
     assert guard.wait(0)
+
+
+def test_exit_in_progress_escapes_except_exception():
+    # Fetch paths record `except Exception` as a failed fetch; a refused
+    # renewal must unwind past them instead.
+    assert not issubclass(exit_guard.ExitInProgress, Exception)
 
 
 def test_critical_holds_only_its_span_and_nests():
@@ -125,7 +137,7 @@ def test_a_non_daemon_thread_is_never_abandonable():
 
     def body():
         with guard.abandonable():
-            exit_guard.pin()  # would park forever and hang interpreter exit
+            exit_guard.pin()  # never refused: the thread is joined at exit
             done.set()
 
     thread = threading.Thread(target=body)
