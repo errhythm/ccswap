@@ -2,12 +2,16 @@
 
 Owns the snapshot poll loop and every mutating action (switch/add/remove),
 so the dashboard, the auto view, and the command palette all drive the same
-code paths. Blocking switcher work always runs in thread workers — the UI
+code paths. Blocking switcher work always runs off the UI loop — the UI
 loop never touches file locks, keychain subprocesses, or the network.
+Mutating actions use thread workers, which exit waits for; usage refreshes
+use daemon threads that quitting may abandon (see ``ccswap.exit_guard``).
 """
 
 from __future__ import annotations
 
+import asyncio
+import threading
 import time
 from dataclasses import replace
 from functools import partial
@@ -19,6 +23,7 @@ from textual.system_commands import SystemCommandsProvider
 from textual.worker import WorkerState
 
 from ccswap import printer
+from ccswap.exit_guard import ExitGuard
 from ccswap.codex import CodexAccountSwitcher
 from ccswap.agy import AgyAccountSwitcher
 from ccswap.i18n import localize_bindings, mark, translator
@@ -151,6 +156,10 @@ class CswapApp(App):
         self._refresh_generation = {provider: 0 for provider in PROVIDERS}
         self._applied_generation = {provider: 0 for provider in PROVIDERS}
         self._last_refresh_error = {provider: "" for provider in PROVIDERS}
+        # Refresh passes run on daemon threads, so quitting does not wait out
+        # a slow usage fetch; this tracks the ones renewing a login, which it
+        # must (see finish_exit).
+        self.exit_guard = ExitGuard()
         self._last_auto_provider = "claude"
         # The auto-switch threshold, drawn as a tick on the status strip's
         # bars everywhere. Missing/invalid settings fall back to the default.
@@ -296,8 +305,7 @@ class CswapApp(App):
         generation = self._next_refresh_generation(provider)
         self._update_refresh_status()
         self.run_worker(
-            partial(
-                self._refresh_blocking,
+            self._refresh(
                 provider,
                 self.sources[provider],
                 generation,
@@ -305,7 +313,6 @@ class CswapApp(App):
                 full,
                 False,
             ),
-            thread=True,
             group=f"refresh-normal:{provider}",
             exit_on_error=False,
             name=f"{provider}-snapshot-refresh",
@@ -318,8 +325,7 @@ class CswapApp(App):
         generation = self._next_refresh_generation(provider)
         self._update_refresh_status()
         self.run_worker(
-            partial(
-                self._refresh_blocking,
+            self._refresh(
                 provider,
                 self.sources[provider],
                 generation,
@@ -327,7 +333,6 @@ class CswapApp(App):
                 False,
                 True,
             ),
-            thread=True,
             group=f"refresh-store:{provider}",
             exit_on_error=False,
             name=f"{provider}-snapshot-store-refresh",
@@ -337,7 +342,7 @@ class CswapApp(App):
         self._refresh_generation[provider] += 1
         return self._refresh_generation[provider]
 
-    def _refresh_blocking(
+    async def _refresh(
         self,
         provider: str,
         source: SnapshotSource,
@@ -346,10 +351,69 @@ class CswapApp(App):
         full: bool,
         store_only: bool,
     ) -> None:
-        snap = source.take(full=full, store_only=store_only)
-        self.call_from_thread(self._apply_snapshot, provider, generation, lane, snap)
+        snap = await self._run_abandonable(
+            f"{provider}-snapshot-{lane}-refresh",
+            partial(source.take, full=full, store_only=store_only),
+        )
+        self._apply_snapshot(provider, generation, lane, snap)
         if store_only and provider == "claude":
-            source.refresh_plans()
+            await self._run_abandonable("claude-plan-refresh", source.refresh_plans)
+
+    async def _run_abandonable(self, name: str, fn):
+        """Await ``fn()`` run on a daemon thread that quitting may abandon.
+
+        Not a thread worker: those run on the loop's default executor, which
+        ``asyncio.run`` joins at exit, so a usage fetch in flight held the quit
+        for up to its network timeout. A daemon thread is left behind instead,
+        except while it renews a login (``exit_guard``), which finish_exit
+        waits for. Only for passes that are safe to stop at any other point.
+        """
+        loop = asyncio.get_running_loop()
+        future = loop.create_future()
+
+        def deliver(setter, value) -> None:
+            def settle() -> None:
+                if not future.done():  # cancelled by an exiting app
+                    setter(value)
+
+            try:
+                loop.call_soon_threadsafe(settle)
+            except RuntimeError:  # the loop closed: the app has exited
+                pass
+
+        def body() -> None:
+            try:
+                with self.exit_guard.abandonable():
+                    result = fn()
+            except BaseException as exc:
+                deliver(future.set_exception, exc)
+            else:
+                deliver(future.set_result, result)
+
+        threading.Thread(target=body, name=name, daemon=True).start()
+        return await future
+
+    def exit(self, *args, **kwargs) -> None:
+        # Every quit path (q, the menu, the palette, ctrl+q) lands here: from
+        # now on a refresh thread starts no login renewal.
+        self.exit_guard.begin_exit()
+        super().exit(*args, **kwargs)
+
+    def finish_exit(self, notice=None, *, grace_s: float = 0.3, timeout_s: float = 60.0) -> bool:
+        """After ``run()``: wait for refresh threads saving a renewed login.
+
+        That includes an agy usage call in flight (its child may rotate the
+        token; bounded by its 45s timeout). The other refresh threads are
+        daemons and die with the process. Calls
+        ``notice()`` once if the wait outlasts ``grace_s``. False if it timed
+        out (a renewal stuck that long is not going to finish).
+        """
+        self.exit_guard.begin_exit()  # an app that crashed never called exit()
+        if self.exit_guard.wait(grace_s):
+            return True
+        if notice is not None:
+            notice()
+        return self.exit_guard.wait(timeout_s)
 
     def _apply_snapshot(
         self, provider: str, generation: int, lane: str, snap: AccountsSnapshot

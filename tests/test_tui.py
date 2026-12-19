@@ -3204,6 +3204,7 @@ class TestBareInvocation:
         monkeypatch.setattr("ccswap.appearance.drain_stdin", lambda: None)
         monkeypatch.setattr(CswapApp, "__init__", lambda self, *a, **k: None)
         monkeypatch.setattr(CswapApp, "return_code", 0, raising=False)
+        monkeypatch.setattr(CswapApp, "finish_exit", lambda self, notice=None: True)
         tui.run(object(), mouse=False)
         assert seen == {"mouse": False}
 
@@ -3628,3 +3629,57 @@ def test_auto_view_candidates_drop_windows_past_their_reset():
     assert "five_hour" not in out and "seven_day" in out
     assert [w["name"] for w in out["scoped"]] == ["Opus"]
     assert current_windows(None) is None
+
+
+@pytest.mark.asyncio
+class TestQuitDuringRefresh:
+    """Quitting abandons a usage refresh in flight unless it is renewing a login."""
+
+    async def test_refresh_runs_on_a_daemon_thread(self, tmp_path):
+        # Not the loop's default executor, which asyncio.run joins at exit:
+        # a slow fetch there held the quit for its whole network timeout.
+        seen = []
+
+        class Recording(FakeSwitcher):
+            def accounts_snapshot(self, fetch=None):
+                seen.append(threading.current_thread().daemon)
+                return super().accounts_snapshot(fetch)
+
+        app = make_app(Recording([make_account(1, active=True)], tmp_path), manual_poll=True)
+        async with app.run_test(size=(100, 32)) as pilot:
+            await settle(pilot, group="refresh-normal:claude")
+        assert seen and all(seen)
+
+    async def test_quit_abandons_a_refresh_in_flight(self, tmp_path):
+        acc = make_account(1, active=True)
+        fake = BlockingSnapshotSwitcher(acc, acc, tmp_path)
+        app = make_app(fake, manual_poll=True)
+        async with app.run_test(size=(100, 32)) as pilot:
+            await wait_event(fake.normal_started)
+            await pilot.press("q")
+        assert app.finish_exit(grace_s=0, timeout_s=0)
+        assert not fake.normal_done.is_set()
+        fake.normal_release.set()
+
+    async def test_quit_waits_for_a_login_renewal(self, tmp_path):
+        from ccswap import exit_guard
+
+        acc = make_account(1, active=True)
+
+        class Renewing(BlockingSnapshotSwitcher):
+            def accounts_snapshot(self, fetch=None):
+                if fetch is None:
+                    exit_guard.pin()  # what a token POST does
+                return super().accounts_snapshot(fetch)
+
+        fake = Renewing(acc, acc, tmp_path)
+        app = make_app(fake, manual_poll=True)
+        async with app.run_test(size=(100, 32)) as pilot:
+            await wait_event(fake.normal_started)
+            await pilot.press("q")
+        notices = []
+        assert not app.finish_exit(lambda: notices.append(1), grace_s=0.05, timeout_s=0.05)
+        assert notices == [1]
+        fake.normal_release.set()
+        assert await asyncio.to_thread(app.finish_exit, grace_s=5)
+        assert fake.normal_done.is_set()
