@@ -357,7 +357,7 @@ def sync_t3_settings(
         # Patch only top-level defaultModelSelection and fallbackModelSelection.
         t3_data["defaultModelSelection"] = desired_default
         t3_data["fallbackModelSelection"] = desired_fallback
-        serialized = json.dumps(t3_data, indent=2) + "\n"
+        serialized = json.dumps(t3_data, indent=2, ensure_ascii=False) + "\n"
 
         # Re-stat and verify content unchanged immediately before publishing.
         try:

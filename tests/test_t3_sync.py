@@ -207,6 +207,20 @@ class TestT3SettingsSync:
         assert res2.wrote is False
         assert t3_file.stat().st_mtime_ns == mtime_before
 
+    def test_sync_keeps_non_ascii_text_unescaped(self, tmp_path: Path):
+        t3_file = tmp_path / "settings.json"
+        data = _base_t3_settings()
+        data["displayName"] = "Café 日本"
+        t3_file.write_text(json.dumps(data, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
+
+        burn = BurnSettings(enabled=True, home_peer="codex", t3_sync=True, peers=_peers())
+        res = sync_t3_settings(t3_file, burn, AutoSwitchSettings(), _live_snaps(), BurnState(), NOW)
+        assert res.wrote is True
+
+        raw = t3_file.read_text(encoding="utf-8")
+        assert "Café 日本" in raw
+        assert "\\u" not in raw
+
     def test_ae4_manual_override_including_null_and_repeat_cooldown(self, tmp_path: Path):
         t3_file = tmp_path / "settings.json"
         t3_file.write_text(json.dumps(_base_t3_settings(), indent=2) + "\n", encoding="utf-8")

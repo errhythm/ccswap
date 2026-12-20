@@ -20,7 +20,6 @@ from ccswap.burn import (
 from ccswap.burn_runner import (
     BurnCoordinator,
     BurnSwitchEvent,
-    SnapshotHub,
     run_burn_once,
     unpolled_burn_providers,
 )
@@ -821,10 +820,11 @@ class TestCachedDiskReadersAndCoordinator:
         set_setting(tmp_path, "burn.enabled", "true")
         set_setting(tmp_path, "burn.homePeer", "codex")
 
-        hub = SnapshotHub()
-        hub.publish("agy", AccountsSnapshot("1", (_agy_acc(pct_weekly=53.0, hours_left=24.0),), NOW))
-        hub.publish("claude", AccountsSnapshot("1", (_claude_acc(pct_7d=42.0, hours_left=94.0),), NOW))
-        hub.publish("codex", AccountsSnapshot("1", (_codex_acc(pct_weekly=1.0, hours_left=114.0),), NOW))
+        snaps = {
+            "agy": AccountsSnapshot("1", (_agy_acc(pct_weekly=53.0, hours_left=24.0),), NOW),
+            "claude": AccountsSnapshot("1", (_claude_acc(pct_7d=42.0, hours_left=94.0),), NOW),
+            "codex": AccountsSnapshot("1", (_codex_acc(pct_weekly=1.0, hours_left=114.0),), NOW),
+        }
 
         # Default notify.events does NOT send burn-switch
         runner_default = MagicMock(return_value=0)
@@ -839,11 +839,13 @@ class TestCachedDiskReadersAndCoordinator:
             tmp_path,
             now=NOW,
             fetch=False,
-            hub=hub,
+            snapshots=snaps,
             notifier=notifier_default,
             on_event=events.append,
         )
-        assert any(isinstance(e, BurnSwitchEvent) and e.to_peer == "neon" for e in events)
+        switches = [e for e in events if isinstance(e, BurnSwitchEvent)]
+        assert any(e.to_peer == "neon" for e in switches)
+        assert all(e.applied is False and "would switch" in e.human() for e in switches)
         assert runner_default.call_count == 0
 
         # Opt-in burn-switch DOES dispatch via EventNotifier
@@ -859,15 +861,20 @@ class TestCachedDiskReadersAndCoordinator:
             tmp_path,
             now=NOW,
             fetch=False,
-            hub=hub,
+            snapshots=snaps,
             notifier=notifier_optin,
         )
+        # With t3Sync off nothing was switched, so even opt-in sends no notification
+        assert runner_optin.call_count == 0
+
+        # An applied switch (t3Sync on) does dispatch via EventNotifier when opted in
+        notifier_optin.handle(BurnSwitchEvent(from_peer=None, to_peer="neon", fallback_peer=None, reason="r"))
         assert runner_optin.call_count == 1
         assert runner_optin.call_args[0][2]["CCSWAP_EVENT"] == "burn-switch"
 
         # Daemon lifetime lock contention between two BurnCoordinators
-        c1 = BurnCoordinator(tmp_path, AutoSwitchSettings(), lambda _: None, hub=hub, clock=lambda: NOW)
-        c2 = BurnCoordinator(tmp_path, AutoSwitchSettings(), lambda _: None, hub=hub, clock=lambda: NOW)
+        c1 = BurnCoordinator(tmp_path, AutoSwitchSettings(), lambda _: None, clock=lambda: NOW)
+        c2 = BurnCoordinator(tmp_path, AutoSwitchSettings(), lambda _: None, clock=lambda: NOW)
         c1.claim()
         # Simulate another process holding the lock so hold_engine_lock refuses immediately
         (tmp_path / ".autoswitch-burn.pid").write_text("999999", encoding="utf-8")

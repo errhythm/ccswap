@@ -42,6 +42,8 @@ class BurnSwitchEvent(AutoSwitchEvent):
     fallback_peer: str | None
     reason: str
     dry_run: bool = False
+    # False when burn.t3Sync is off: the pick changed but no default was written.
+    applied: bool = True
 
     def _fields(self) -> dict[str, Any]:
         return {
@@ -50,29 +52,15 @@ class BurnSwitchEvent(AutoSwitchEvent):
             "fallbackPeer": self.fallback_peer,
             "reason": self.reason,
             "dryRun": self.dry_run,
+            "applied": self.applied,
         }
 
     def human(self, mode: QuotaDisplay = QuotaDisplay()) -> str:
         prefix = "[dry-run] " if self.dry_run else ""
         transition = f"{self.from_peer} -> {self.to_peer}" if self.from_peer else self.to_peer
         fb = f", fallback {self.fallback_peer}" if self.fallback_peer else ""
-        return f"{prefix}Burn default: {transition}{fb} ({self.reason})"
-
-
-class SnapshotHub:
-    """Thread-safe in-memory cache of immutable provider snapshots published by auto engines."""
-
-    def __init__(self) -> None:
-        self._lock = threading.Lock()
-        self._snapshots: dict[str, AccountsSnapshot] = {}
-
-    def publish(self, provider: str, snapshot: AccountsSnapshot) -> None:
-        with self._lock:
-            self._snapshots[provider] = snapshot
-
-    def get(self, provider: str) -> AccountsSnapshot | None:
-        with self._lock:
-            return self._snapshots.get(provider)
+        label = "Burn default" if self.applied else "Burn would switch default (t3Sync off)"
+        return f"{prefix}{label}: {transition}{fb} ({self.reason})"
 
 
 def unpolled_burn_providers(
@@ -96,13 +84,12 @@ def collect_burn_snapshots(
     now: float,
     *,
     fetch: bool = False,
-    hub: SnapshotHub | None = None,
     debug: bool = False,
 ) -> dict[str, AccountsSnapshot | None]:
     """Collect snapshots for ``providers_needed``.
 
-    When ``fetch=False`` (daemon mode / ``--cached``), reads published snapshots
-    from ``hub`` or side-effect-free disk caches without network or credential
+    When ``fetch=False`` (daemon mode / ``--cached``), reads side-effect-free
+    disk caches without network or credential
     mutation. When ``fetch=True`` (on-demand CLI), runs each provider's normal
     store-governed ``accounts_snapshot(fetch=None)`` and falls back to disk
     cache on provider errors.
@@ -112,17 +99,7 @@ def collect_burn_snapshots(
         return {}
 
     if not fetch:
-        result: dict[str, AccountsSnapshot | None] = {}
-        missing_disk: list[str] = []
-        for pid in unique:
-            snap = hub.get(pid) if hub is not None else None
-            if snap is not None:
-                result[pid] = snap
-            else:
-                missing_disk.append(pid)
-        if missing_disk:
-            result.update(read_cached_snapshots(backup_root, missing_disk, now))
-        return result
+        return read_cached_snapshots(backup_root, unique, now)
 
     from ccswap import providers as provider_registry
 
@@ -144,7 +121,6 @@ def run_burn_once(
     now: float | None = None,
     dry_run: bool = False,
     fetch: bool = False,
-    hub: SnapshotHub | None = None,
     snapshots: dict[str, AccountsSnapshot | None] | None = None,
     notifier: EventNotifier | None = None,
     on_event: Callable[[AutoSwitchEvent], None] | None = None,
@@ -158,7 +134,7 @@ def run_burn_once(
     if snapshots is None:
         needed = [peer.provider for peer in burn.peers]
         snapshots = collect_burn_snapshots(
-            backup_root, needed, ts, fetch=fetch, hub=hub, debug=debug
+            backup_root, needed, ts, fetch=fetch, debug=debug
         )
 
     with burn_state_lock(backup_root):
@@ -206,10 +182,12 @@ def run_burn_once(
             fallback_peer=result.decision.fallback.id if result.decision.fallback else None,
             reason=result.decision.reason,
             dry_run=dry_run,
+            applied=burn.t3_sync,
         )
         if on_event is not None:
             on_event(ev)
-        if notifier is not None:
+        # Nothing was switched without t3Sync, so skip the "Switched default model" notification.
+        if notifier is not None and ev.applied:
             notifier.handle(ev)
 
     return result
@@ -227,14 +205,12 @@ class BurnCoordinator:
         on_event: Callable[[AutoSwitchEvent], None],
         *,
         dry_run: bool = False,
-        hub: SnapshotHub | None = None,
-        clock: Callable[[], float] = time.time,
+            clock: Callable[[], float] = time.time,
     ) -> None:
         self.backup_dir = Path(backup_dir)
         self.settings = settings
         self.on_event = on_event
         self.dry_run = dry_run
-        self.hub = hub
         self._clock = clock
         self._stop = threading.Event()
         self._wake = threading.Event()
@@ -257,7 +233,6 @@ class BurnCoordinator:
                 now=self._clock(),
                 dry_run=self.dry_run,
                 fetch=False,
-                hub=self.hub,
                 notifier=self._notifier,
                 on_event=self.on_event,
             )
