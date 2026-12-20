@@ -2371,7 +2371,7 @@ Defaults live in settings.json in the backup root; flags override them.
     def human_emit(event: AutoSwitchEvent, prefix: str = "") -> None:
         stamp = _time.strftime("%H:%M:%S")
         line = prefix + event.human(load_ui_settings(switcher.backup_dir).effective_quota_display)
-        if event.kind == "switch":
+        if event.kind in ("switch", "burn-switch"):
             line = accent(line)
         elif event.kind in ("error", "account-quarantined", "waste-warning"):
             line = yellowed(line)
@@ -2424,12 +2424,38 @@ Defaults live in settings.json in the backup root; flags override them.
                 else (lambda event: human_emit(event, "Codex: ")),
                 dry_run=args.dry_run,
             )
+
+        burn_coordinator = None
+        from ccswap.burn_runner import BurnCoordinator, unpolled_burn_providers
+        from ccswap.settings import load_burn_settings
+
+        burn_settings = load_burn_settings(switcher.backup_dir)
+        if burn_settings.enabled and len(burn_settings.peers) >= 2:
+            unpolled = unpolled_burn_providers(burn_settings, settings)
+            if unpolled:
+                msg = (
+                    f"Burn router references {', '.join(unpolled)} whose auto-switch "
+                    "polling is disabled; cached readings may go stale."
+                )
+                logging.getLogger("ccswap").warning(msg)
+                if not args.json:
+                    warning(msg, file=sys.stderr)
+            burn_coordinator = BurnCoordinator(
+                switcher.backup_dir,
+                settings,
+                (lambda event: jsonl_emit(event, "burn"))
+                if args.json
+                else (lambda event: human_emit(event, "Burn: ")),
+                dry_run=args.dry_run,
+            )
+
         # (engine, thread name, label) for each engine beside Claude's.
         side_engines = [
             (side, name, label)
             for side, name, label in (
                 (agy_engine, "ccswap-agy-auto", "Antigravity"),
                 (codex_engine, "ccswap-codex-auto", "Codex"),
+                (burn_coordinator, "ccswap-burn", "Burn"),
             )
             if side is not None
         ]
@@ -2457,6 +2483,7 @@ Defaults live in settings.json in the backup root; flags override them.
                     f"{_gate_banner(settings)}"
                     f"{', Antigravity on' if agy_engine is not None else ''}"
                     f"{', Codex on' if codex_engine is not None else ''}"
+                    f"{', Burn on' if burn_coordinator is not None else ''}"
                     f"{' (dry-run)' if args.dry_run else ''} — Ctrl-C to stop"
                 )
             )
@@ -2502,6 +2529,257 @@ Defaults live in settings.json in the backup root; flags override them.
             file=sys.stderr if args.json else sys.stdout,
         )
         sys.exit(130)
+
+
+def _burn_command(argv: list[str]) -> None:
+    """Handle ``ccswap burn [status|sync|add-peer|remove-peer|list-peers|clear-override]``."""
+    import time as _time
+    from dataclasses import replace as _replace
+
+    from ccswap import paths
+    from ccswap.burn import evaluate_burn
+    from ccswap.burn_runner import collect_burn_snapshots, run_burn_once, unpolled_burn_providers
+    from ccswap.burn_state import burn_state_lock, load_burn_state, save_burn_state
+    from ccswap.settings import (
+        BURN_PROVIDERS,
+        load_burn_settings,
+        load_settings,
+        parse_burn_option,
+        save_burn_peers,
+        validate_burn_peer_dict,
+    )
+    from ccswap.t3_sync import resolve_t3_settings_path, validate_t3_instance
+
+    parser = argparse.ArgumentParser(
+        prog=f"{_prog_name()} burn",
+        description="Rank opt-in interchangeable models by expiring weekly waste and sync T3 Code defaults.",
+    )
+    sub = parser.add_subparsers(dest="action")
+
+    p_status = sub.add_parser("status", help="Show current cross-provider burn ranking and state")
+    p_status.add_argument("--cached", action="store_true", help="Read cached disk usage only (no network)")
+    p_status.add_argument("--json", action="store_true", help="Emit JSON output")
+
+    p_sync = sub.add_parser("sync", help="Run one burn evaluation and T3 Code sync pass")
+    p_sync.add_argument("--dry-run", action="store_true", help="Evaluate without writing state or T3 settings")
+    p_sync.add_argument("--cached", action="store_true", help="Read cached disk usage only (no network)")
+    p_sync.add_argument("--json", action="store_true", help="Emit JSON output")
+
+    p_add = sub.add_parser("add-peer", help="Add an opt-in peer model to burn.peers")
+    p_add.add_argument("id", help="Short peer slug (e.g. neon, claude, codex)")
+    p_add.add_argument("--provider", required=True, choices=BURN_PROVIDERS, help="ccswap provider id")
+    p_add.add_argument("--instance", required=True, dest="instance_id", help="T3 Code providerInstanceId")
+    p_add.add_argument("--model", required=True, help="T3 Code model ID")
+    p_add.add_argument(
+        "--option",
+        action="append",
+        default=[],
+        help="Model option key=value (repeatable, e.g. --option reasoningEffort=high)",
+    )
+    p_add.add_argument("--model-window", dest="model_window", default=None, help="Optional Claude scoped weekly window name")
+    p_add.add_argument("--json", action="store_true", help="Emit JSON output")
+
+    p_rm = sub.add_parser("remove-peer", help="Remove a peer from burn.peers")
+    p_rm.add_argument("id", help="Peer slug to remove")
+    p_rm.add_argument("--json", action="store_true", help="Emit JSON output")
+
+    p_list = sub.add_parser("list-peers", help="List configured opt-in burn peers")
+    p_list.add_argument("--json", action="store_true", help="Emit JSON output")
+
+    p_clear = sub.add_parser("clear-override", help="Clear an active manual T3 override cooldown")
+    p_clear.add_argument("--json", action="store_true", help="Emit JSON output")
+
+    # Allow bare `ccswap burn [--json] [--cached]` as shorthand for `status`.
+    if not argv or argv[0].startswith("-"):
+        if not any(flag in argv for flag in ("-h", "--help")):
+            argv = ["status", *argv]
+    args = parser.parse_args(argv)
+    backup_root = paths.get_backup_root()
+    now = _time.time()
+
+    try:
+        if args.action == "list-peers":
+            burn = load_burn_settings(backup_root)
+            if args.json:
+                print(json.dumps({
+                    "enabled": burn.enabled,
+                    "homePeer": burn.home_peer,
+                    "t3Sync": burn.t3_sync,
+                    "peers": [p.to_json() for p in burn.peers],
+                }, indent=2))
+                return
+            if not burn.peers:
+                print("No opt-in burn peers configured.")
+                print(dimmed("Add peers with: ccswap burn add-peer <id> --provider <claude|codex|agy> --instance <t3-id> --model <model>"))
+                return
+            for p in burn.peers:
+                home_tag = " [home]" if burn.home_peer == p.id else ""
+                opts = ", ".join(f"{k}={v}" for k, v in p.options)
+                opt_str = f" ({opts})" if opts else ""
+                win_str = f" window={p.model_window}" if p.model_window else ""
+                print(f"  {p.id}{home_tag}: {p.provider} -> {p.instance_id}/{p.model}{opt_str}{win_str}")
+            return
+
+        if args.action == "add-peer":
+            burn = load_burn_settings(backup_root)
+            opts = tuple(parse_burn_option(raw) for raw in args.option)
+            new_peer = validate_burn_peer_dict({
+                "id": args.id,
+                "provider": args.provider,
+                "instanceId": args.instance_id,
+                "model": args.model,
+                "options": [{"id": k, "value": v} for k, v in opts],
+                "modelWindow": args.model_window,
+            })
+            if any(p.id == new_peer.id for p in burn.peers):
+                raise ConfigError(f"burn peer {new_peer.id!r} already exists; remove it first")
+            updated = (*burn.peers, new_peer)
+            save_burn_peers(backup_root, updated)
+            if args.json:
+                print(json.dumps({"added": new_peer.to_json(), "count": len(updated)}, indent=2))
+            else:
+                print(f"Added burn peer '{new_peer.id}' ({new_peer.provider} -> {new_peer.instance_id}/{new_peer.model}).")
+            return
+
+        if args.action == "remove-peer":
+            burn = load_burn_settings(backup_root)
+            target_id = args.id.strip().lower()
+            remaining = tuple(p for p in burn.peers if p.id != target_id)
+            if len(remaining) == len(burn.peers):
+                raise ConfigError(f"burn peer {target_id!r} not found")
+            save_burn_peers(backup_root, remaining)
+            if args.json:
+                print(json.dumps({"removed": target_id, "count": len(remaining)}, indent=2))
+            else:
+                print(f"Removed burn peer '{target_id}'.")
+            return
+
+        if args.action == "clear-override":
+            with burn_state_lock(backup_root):
+                state = load_burn_state(backup_root)
+                cleared = _replace(
+                    state,
+                    manual_override_until=None,
+                    manual_override_observed_set=False,
+                    manual_override_observed=None,
+                    last_diagnostic=None,
+                )
+                save_burn_state(backup_root, cleared)
+            if args.json:
+                print(json.dumps({"cleared": True}, indent=2))
+            else:
+                print("Cleared burn manual-override cooldown.")
+            return
+
+        if args.action == "sync":
+            result = run_burn_once(
+                backup_root,
+                now=now,
+                dry_run=args.dry_run,
+                fetch=not args.cached,
+            )
+            if args.json:
+                print(json.dumps(result.to_json(), indent=2))
+                return
+            primary_id = result.decision.primary.id if result.decision.primary else "(none)"
+            fb_id = result.decision.fallback.id if result.decision.fallback else "(none)"
+            print(f"Burn sync [{result.status}]: primary={primary_id}, fallback={fb_id}")
+            if result.diagnostic:
+                print(f"  Note: {result.diagnostic}")
+            elif result.decision.reason:
+                print(f"  Reason: {result.decision.reason}")
+            return
+
+        # Default: status
+        burn = load_burn_settings(backup_root)
+        auto = load_settings(backup_root)
+        state = load_burn_state(backup_root)
+        snapshots = collect_burn_snapshots(
+            backup_root,
+            [p.provider for p in burn.peers],
+            now,
+            fetch=not args.cached,
+        )
+        t3_eligibility: dict[str, tuple[bool, str | None]] | None = None
+        t3_path = resolve_t3_settings_path(burn.t3_settings_path)
+        t3_note: str | None = None
+        if burn.t3_sync:
+            try:
+                raw_t3 = json.loads(t3_path.read_text(encoding="utf-8"))
+                if isinstance(raw_t3, dict):
+                    t3_eligibility = {
+                        p.id: validate_t3_instance(raw_t3, p) for p in burn.peers
+                    }
+                else:
+                    t3_note = f"T3 settings {t3_path} is not a JSON object"
+            except (OSError, json.JSONDecodeError, UnicodeDecodeError) as exc:
+                t3_note = f"Could not read T3 settings {t3_path}: {exc}"
+
+        decision = evaluate_burn(
+            burn, auto, snapshots, state, now, t3_eligibility=t3_eligibility
+        )
+        override_remaining = (
+            max(0, int(state.manual_override_until - now))
+            if state.manual_override_until is not None and state.manual_override_until > now
+            else 0
+        )
+        unpolled = unpolled_burn_providers(burn, auto)
+
+        payload = {
+            "enabled": burn.enabled,
+            "t3Sync": burn.t3_sync,
+            "t3SettingsPath": str(t3_path),
+            "homePeer": burn.home_peer,
+            "activePeer": state.active_peer,
+            "manualOverridePaused": override_remaining > 0,
+            "manualOverrideRemainingSeconds": override_remaining,
+            "lastDiagnostic": t3_note or state.last_diagnostic,
+            "unpolledProviders": list(unpolled),
+            "decision": decision.to_json(),
+        }
+        if args.json:
+            print(json.dumps(payload, indent=2))
+            return
+
+        print(
+            f"Burn routing: {'enabled' if burn.enabled else 'disabled'} "
+            f"(T3 sync: {'on' if burn.t3_sync else 'off'}, home: {burn.home_peer or '(unset)'})"
+        )
+        primary_id = decision.primary.id if decision.primary else "(none)"
+        fb_id = decision.fallback.id if decision.fallback else "(none)"
+        print(f"Decision [{decision.status}]: primary={primary_id}, fallback={fb_id} - {decision.reason}")
+        if override_remaining > 0:
+            print(f"Manual T3 override pause: {override_remaining}s remaining (clear with `ccswap burn clear-override`)")
+        if unpolled:
+            print(f"Warning: auto polling disabled for {', '.join(unpolled)}")
+        if t3_note or state.last_diagnostic:
+            print(f"Diagnostic: {t3_note or state.last_diagnostic}")
+        if not decision.evaluations:
+            print("  No peers configured.")
+            return
+        for ev in decision.evaluations:
+            marker = "*" if decision.primary and ev.peer.id == decision.primary.id else " "
+            if ev.eligible:
+                rem = f"{ev.remaining_pct:.0f}% left" if ev.remaining_pct is not None else "?"
+                days = f"{ev.days_left:.1f}d" if ev.days_left is not None else "?"
+                acct = f" via {ev.driving_account.email} (advisory)" if ev.driving_account and ev.driving_account.email else ""
+                tag = "URGENT" if ev.urgent else "ok"
+                print(
+                    f" {marker} {ev.peer.id:<10} {ev.peer.provider:<6} {ev.peer.instance_id}/{ev.peer.model} "
+                    f"[{tag}] resets {days}, {rem} ({ev.burnable_pct:.0f}% burnable, {ev.urgency:.1f}%/d){acct}"
+                )
+            else:
+                why = ev.t3_reason if not ev.t3_eligible else ev.unusable_reason
+                print(
+                    f" {marker} {ev.peer.id:<10} {ev.peer.provider:<6} {ev.peer.instance_id}/{ev.peer.model} "
+                    f"[ineligible: {why}]"
+                )
+    except ClaudeSwitchError as exc:
+        if getattr(args, "json", False):
+            print(json.dumps(error_envelope(exc)))
+        else:
+            error(f"Error: {exc}")
+        sys.exit(1)
 
 
 def _config_command(argv: list[str]) -> None:
@@ -2926,6 +3204,9 @@ def _main(argv: list[str]) -> None:
     if argv and argv[0] == "auto":
         _auto_command(argv[1:])
         return  # only reachable in tests where sys.exit is mocked
+    if argv and argv[0] == "burn":
+        _burn_command(argv[1:])
+        return
     if argv and argv[0] == "config":
         _config_command(argv[1:])
         return
@@ -3003,6 +3284,7 @@ Commands:
   %(prog)s codex <command>            manage Codex CLI accounts
   %(prog)s agy <command>              manage Antigravity accounts
   %(prog)s auto                       auto-switch when nearing rate limits
+  %(prog)s burn [status|sync|...]     rank expiring peers and sync T3 default model
   %(prog)s hub install | serve | key  serve usage to T3 Code as a CLIProxyAPI hub
   %(prog)s guard serve | install      block paid extra usage via a loopback proxy
   %(prog)s guard status               show whether the guard proxy is up
