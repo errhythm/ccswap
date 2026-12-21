@@ -45,7 +45,7 @@ const open = (name) => click(tabBtn(name));
 const card = (title) => $$("section.card").find((c) => c.textContent.includes(title));
 const lastPost = () => posts[posts.length - 1];
 const tn = (b) => b.getAttribute("aria-label") || b.textContent.trim();
-const VIEWS = ["All", "Claude Code", "Codex", "Antigravity"];
+const VIEWS = ["All", "Claude Code", "Codex", "Antigravity", "OpenCode"];
 
 test("boot posts ready", () => {
   boot();
@@ -70,7 +70,7 @@ test("clicking a strip logo switches view and marks only that tab sel", () => {
   assert.ok(card("Switch account"));
   open("All");
   assert.deepEqual($$("#tabs button.sel").map((b) => tn(b)), ["All"]);
-  assert.equal($$("#view .pcard").length, 3);
+  assert.equal($$("#view .pcard").length, 4);
 });
 
 test("switch card only with strategies and more than one account", () => {
@@ -270,7 +270,7 @@ test("settings gear is sel while Settings is open; second click returns to All",
   click(gear);
   assert.ok(!gear.classList.contains("sel"));
   assert.deepEqual($$("#tabs button.sel").map((b) => tn(b)), ["All"]);
-  assert.equal($$("#view .pcard").length, 3);
+  assert.equal($$("#view .pcard").length, 4);
 });
 
 test("strip: each provider's logo sits in a ring filled to its active account's tightest window", () => {
@@ -278,8 +278,11 @@ test("strip: each provider's logo sits in a ring filled to its active account's 
   boot(p);
   for (const prov of p.providers) {
     const b = tabBtn(prov.label);
+    // the active account; a provider that picks per run (OpenCode) uses the account with the most room
     const active = prov.accounts.find((a) => a.active);
-    const pcts = (active ? active.windows : []).filter((w) => !w.scope && typeof w.pct === "number").map((w) => w.pct);
+    const pool = !prov.capabilities.switch && prov.accounts.map((a) => Math.max(...a.windows.map((w) => w.pct)));
+    const pcts = pool ? [Math.min(...pool)]
+      : (active ? active.windows : []).filter((w) => !w.scope && typeof w.pct === "number").map((w) => w.pct);
     const top = pcts.length ? Math.max(...pcts) : 0;
     assert.ok(b.querySelector(".tring img"), `${prov.id} logo inside the ring`);
     const arc = b.querySelector(".tring .a");
@@ -287,7 +290,7 @@ test("strip: each provider's logo sits in a ring filled to its active account's 
       assert.equal(arc.getAttribute("stroke-dasharray"), `${Math.max(Math.min(top, 100), 2)} 100`, prov.id);
       const lvl = top >= 90 ? "bad" : top >= 70 ? "warn" : "ok";
       assert.ok(b.querySelector(".tring").classList.contains(lvl), `${prov.id} is ${lvl}`);
-      assert.match(b.title, new RegExp(`${prov.label} (5-hour|weekly) limit: ${Math.round(top)}%$`));
+      assert.match(b.title, new RegExp(`${prov.label} (5-hour|weekly|30-day) limit: ${Math.round(top)}%$`));
     } else {
       assert.equal(arc, null, `${prov.id} draws no arc at 0%`);
     }
@@ -490,11 +493,34 @@ test("use plan: a line per account, worded like ccswap list, nothing without one
   assert.doesNotMatch($("#view").textContent, /Use now|Later|null|undefined/);
 });
 
-test("the overview card shows the active account's use plan", () => {
+test("the provider tab shows the active account's use plan; the overview row stays one glance", () => {
   const p = payload();
   p.providers[0].accounts[0].usePlan = { state: "use-now", until: null, unusedPct: null, why: "7d resets soonest" };
   boot(p);
-  assert.match($$(".pcard")[0].textContent, /Use now · 7d resets soonest/);
+  assert.doesNotMatch($$(".pcard")[0].textContent, /Use now/);
+  open("Claude Code");
+  assert.match($("#view").textContent, /Use now · 7d resets soonest/);
+});
+
+test("overview: one row per provider naming whose numbers they are; a row opens its tab", () => {
+  boot();
+  const rows = $$("#view .list > .pcard");
+  assert.equal(rows.length, 4);
+  assert.match(rows[0].textContent, /a@example\.com · 2 accounts/);
+  assert.equal(rows[0].querySelectorAll("button").length, 0, "no per-account buttons in the overview");
+  rows[0].dispatchEvent(new w.KeyboardEvent("keydown", { key: "Enter", bubbles: true }));
+  assert.deepEqual($$("#tabs button.sel").map((b) => tn(b)), ["Claude Code"]);
+});
+
+test("background setting: translucent by default, solid on request, posts setBackground", () => {
+  boot();
+  assert.equal(doc.documentElement.dataset.bg, "translucent");
+  click($("#f-settings"));
+  click(btn("Solid"));
+  assert.deepEqual(lastPost(), { action: "setBackground", value: "solid" });
+  const p = payload(); p.settings.background = "solid";
+  w.ccswap.render(p);
+  assert.equal(doc.documentElement.dataset.bg, "solid");
 });
 
 test("the binding window is marked", () => {
@@ -511,4 +537,22 @@ test("the active account's main window is marked when it binds", () => {
   boot(p);
   open("Claude Code");
   assert.equal($$(".hero .name small").filter((s) => s.textContent.trim() === "binding").length, 1);
+});
+
+test("OpenCode: logo, 30-day bars, terminal sign-in hint and logo-only title choices", () => {
+  boot();
+  const oc = $$("#view .pcard").find((c) => c.textContent.includes("OpenCode"));
+  assert.ok(oc.querySelector('img[data-p="opencode-ultra"]'), "logo, not the fallback dot");
+  assert.match(oc.textContent, /2 accounts · picks one per run/);
+  assert.match(oc.querySelector(".ring").textContent, /7%30d/, "the ring shows the account with the most room");
+  open("OpenCode");
+  assert.deepEqual($$(".mini2 span").map((s) => s.textContent), ["30d", "30d"]);
+  assert.ok(card("Accounts"));
+  click(btn("+ Add"));
+  assert.match($(".menu.hint").textContent, /ccswap opencode-ultra login/);
+  assert.equal(btn("Current login"), undefined);
+  click($("#f-settings"));
+  const show = $$(".seg.full")[0];
+  assert.deepEqual([...show.querySelectorAll("button")].map((b) => tn(b)), ["Auto", "Claude Code", "Codex", "Antigravity", "OpenCode"]);
+  assert.ok([...show.querySelectorAll("button")].slice(1).every((b) => b.textContent.trim() === "" && b.querySelector("img")));
 });

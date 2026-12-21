@@ -11,6 +11,14 @@
     --glass: rgba(0,0,0,.04); --text: #1c1c1e; --muted: rgba(60,60,67,.65); --track: rgba(0,0,0,.1);
     --ok: #22a850; --warn: #d98a00; --bad: #e0372d; --tipbg: rgba(30,30,36,.94); }
 }
+/* Translucent (default): the popover's own macOS material shows through the transparent web view,
+   and surfaces are tints over it. Solid keeps the graphite colours above (menubar.background). */
+:root[data-bg="translucent"] { --bg: transparent; --card: rgba(255,255,255,.07); --card-line: rgba(255,255,255,.08);
+  --glass: rgba(255,255,255,.07); --track: rgba(255,255,255,.16); --segsel: rgba(255,255,255,.2); }
+@media (prefers-color-scheme: light) {
+  :root[data-bg="translucent"] { --card: rgba(255,255,255,.6); --card-line: rgba(0,0,0,.07);
+    --glass: rgba(0,0,0,.05); --track: rgba(0,0,0,.09); --segsel: #fff; }
+}
 * { box-sizing: border-box; }
 html, body { margin: 0; height: 100%; }
 body { font: 13px -apple-system, BlinkMacSystemFont, sans-serif; color: var(--text); background: var(--bg);
@@ -60,19 +68,27 @@ nav .all { font-size: 12px; font-weight: 600; color: var(--text); }
 main { flex: 1; overflow-y: auto; padding: 4px 12px 8px; }
 footer { display: flex; gap: 6px; align-items: center; padding: 8px 12px 10px; color: var(--muted); font-size: 11px; }
 footer span { flex: 1; }
-.card { background: var(--card); border: 1px solid var(--card-line); border-radius: 14px; padding: 12px;
+.card { background: var(--card); border: 1px solid var(--card-line); border-radius: 12px; padding: 12px;
   margin-bottom: 10px; }
-.pcard { position: relative; background: var(--card); border: 1px solid var(--card-line); border-radius: 14px;
-  padding: 12px 12px 12px 14px; margin-bottom: 10px; cursor: pointer; }
-/* the provider's colour, as a thin edge on the left of its card */
-.pcard::before { content: ""; position: absolute; left: 0; top: 12px; bottom: 12px; width: 2.5px;
-  border-radius: 2px; background: var(--accent, var(--neutral)); }
+/* the overview: one grouped list, a row per provider, divided like a macOS settings group */
+.list { background: var(--card); border: 1px solid var(--card-line); border-radius: 12px; overflow: hidden; margin-bottom: 10px; }
+.pcard { padding: 10px 8px 10px 12px; cursor: pointer; outline: none; }
+.pcard + .pcard { border-top: 1px solid var(--card-line); }
+.pcard:hover, .pcard:focus-visible { background: var(--glass); }
+.pcard .head { gap: 10px; } .pcard .ring { margin-left: 4px; }
+.pcard .sub { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.pcard > .actions, .pcard > .note { margin: 6px 0 0 40px; }
+.chev { display: grid; place-items: center; width: 14px; color: var(--muted); flex: none; }
+.chev svg { width: 13px; height: 13px; fill: none; stroke: currentColor; stroke-width: 2; stroke-linecap: round; stroke-linejoin: round; }
+.sub.warnt { color: var(--warn); } .sub.err { color: var(--bad); }
 .head { display: flex; align-items: center; gap: 10px; }
 .head .meta { flex: 1; min-width: 0; }
 .head .name { display: flex; align-items: center; gap: 6px; font-weight: 600; font-size: 14px; }
 .sub { color: var(--muted); font-size: 11px; margin-top: 1px; }
 .dot { width: 8px; height: 8px; border-radius: 50%; background: var(--accent, var(--neutral)); flex: none; }
-.acct { display: flex; align-items: center; gap: 8px; padding: 6px 0 0; margin-top: 8px; }
+.acct { display: flex; align-items: center; gap: 8px; margin-top: 8px; min-height: 32px; }
+.acct + .acct, .acct + .acctwrap, .acctwrap + .acct, .acctwrap + .acctwrap { margin-top: 2px; }
+.acctwrap + .acctwrap { border-top: 1px solid var(--card-line); margin-top: 8px; padding-top: 2px; }
 .acct .em { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .mini2 { display: grid; grid-template-columns: auto 52px; gap: 2px 5px; font-size: 9px; color: var(--muted); align-items: center; }
 .bar { height: 3px; border-radius: 2px; background: var(--track); overflow: hidden; }
@@ -98,7 +114,8 @@ footer span { flex: 1; }
 .btn { padding: 3px 11px; font-size: 12px; font-weight: 500; }
 .row { display: flex; align-items: center; gap: 8px; padding: 5px 0; }
 .row .em { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-.sect { font-size: 12px; color: var(--muted); font-weight: 600; margin: 0 0 4px; }
+.sect { font-size: 11px; color: var(--muted); font-weight: 600; margin: 0 0 5px 4px; }
+.card .sect { margin-left: 0; }
 .hero .pct { font-size: 34px; font-weight: 600; line-height: 1; color: var(--level); }
 .hero .pct small { font-size: 16px; }
 .win { margin: 8px 0 4px; } .win .l { display: flex; justify-content: space-between; align-items: baseline; }
@@ -119,12 +136,16 @@ footer span { flex: 1; }
 .muted { color: var(--muted); font-size: 11px; }
 .set { display: flex; align-items: center; justify-content: space-between; gap: 10px; padding: 8px 0; min-height: 36px; }
 .set + .set { border-top: 1px solid var(--card-line); }
+.card > .set:first-child { padding-top: 0; } .card > .set:last-child { padding-bottom: 0; } /* the card already pads */
 .set .tx { flex: 1; min-width: 0; } .set .tx small { display: block; color: var(--muted); font-size: 10px; }
 .seg { display: flex; gap: 2px; padding: 2px; border-radius: 8px; background: var(--track); }
 .seg button { background: none; border: 0; padding: 3px 9px; font-size: 11px; display: flex; align-items: center; gap: 4px; }
-.seg button.sel { background: var(--glass); font-weight: 600; box-shadow: 0 0 0 1px var(--card-line); }
+.seg button { border-radius: 6px; color: var(--muted); }
+.seg button.sel { background: var(--segsel, var(--glass)); color: var(--text); font-weight: 600;
+  box-shadow: 0 1px 2px rgba(0,0,0,.18), 0 0 0 .5px var(--card-line); }
 .quota-labels button.sel { background: var(--text); color: var(--bg); }
 .seg img { width: 11px; height: 11px; }
+.seg.full img { width: 14px; height: 14px; }
 .seg.full { width: 100%; } .seg.full button { flex: 1; justify-content: center; }
 .col { display: block; } .col .tx { margin-bottom: 6px; }
 .sw { width: 36px; height: 21px; border-radius: 11px; padding: 0; position: relative; background: var(--track); border: 0; flex: none; }
@@ -152,6 +173,10 @@ input[type=range] { flex: 1; padding: 0; accent-color: var(--ok); min-width: 80p
 footer button.sel { background: var(--card-line); color: var(--text); }
 /* the official files carry transparent padding; scale to match the others (docs/provider-logos.md) */
 img[data-p="codex"] { transform: scale(1.15); } img[data-p="agy"] { transform: scale(1.32); }
+img[data-p="opencode-ultra"] { transform: scale(.9); border-radius: 22%; } /* a square tile; round it like an app icon */
+.menu.hint { gap: 4px; padding: 8px 10px; font-size: 12px; }
+.menu.hint code { font: 11px ui-monospace, SFMono-Regular, Menlo, monospace; padding: 3px 6px; border-radius: 6px;
+  background: var(--track); align-self: flex-start; -webkit-user-select: text; }
 /* work in progress: a busy action button and the refresh icon while usage is fetched */
 .btn.busy { display: inline-flex; align-items: center; gap: 6px; opacity: 1; }
 .btn.busy::before { content: ""; width: 9px; height: 9px; border: 1.5px solid currentColor; border-right-color: transparent;

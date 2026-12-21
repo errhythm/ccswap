@@ -38,7 +38,7 @@ def test_glyph_image_is_a_template_of_the_requested_size(pct):
     assert (img.size().width, img.size().height) == (22.0, 22.0)
 
 
-@pytest.mark.parametrize("pid", ["claude", "codex", "agy"])
+@pytest.mark.parametrize("pid", ["claude", "codex", "agy", "opencode-ultra"])
 def test_status_image_adds_the_provider_logo_in_colour(pid):
     pytest.importorskip("AppKit")
     plain = brand.glyph_image(40, 18)

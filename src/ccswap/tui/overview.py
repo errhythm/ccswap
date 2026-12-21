@@ -87,14 +87,15 @@ def short_label(provider: str) -> str:
 
 def plan_text(acc: AccountSnapshot) -> str:
     """The plan column, the same rule as the menu bar's card chip: Claude's
-    stored plan record, else a Codex plan tag with "Codex" dropped."""
+    stored plan record, else a Codex or OpenCode plan tag with the provider dropped."""
     record = acc.subscription_plan
     if isinstance(record, dict) and isinstance(record.get("plan"), dict):
         label = plan_label(record["plan"])
         if label:
             return label
-    if acc.org_name.startswith("Codex "):
-        return acc.org_name[len("Codex "):]
+    for prefix in ("Codex ", "OpenCode "):
+        if acc.org_name.startswith(prefix):
+            return acc.org_name[len(prefix):]
     return ""
 
 

@@ -86,7 +86,7 @@ _PROVIDER_NAMES = {
     "claude": "Claude Code",
     "codex": "Codex",
     "agy": "Antigravity",
-    "opencode-ultra": "OpenCode Ultra",
+    "opencode-ultra": "OpenCode",
     "burn": "Burn Router",
 }
 

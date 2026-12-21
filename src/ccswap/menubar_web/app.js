@@ -10,8 +10,10 @@
       proto[m] = function (...kids) { return orig.apply(this, kids.filter((k) => k != null)); };
     }
   }
-  const COLORS = { claude: "#D97757", codex: "#6C74FF", agy: "#7FA8FF" }; // taken from each official logo
-  const LOGOS = { claude: "logos/claude.svg", codex: "logos/codex.png", agy: "logos/antigravity.svg" }; // sources: docs/provider-logos.md
+  const COLORS = { claude: "#D97757", codex: "#6C74FF", agy: "#7FA8FF", "opencode-ultra": "#9a9aa6" }; // taken from each official logo
+  const LOGOS = { claude: "logos/claude.svg", codex: "logos/codex.png", agy: "logos/antigravity.svg",
+    "opencode-ultra": "logos/opencode.svg" }; // sources: docs/provider-logos.md
+  const DARK_LOGOS = { "opencode-ultra": "logos/opencode-dark.svg" }; // a filled tile, so it needs a dark-mode file
   const TITLE_PCT = ["off", "5h", "7d", "both"];
   const REFRESH = [15, 30, 60, 120, 300, 600];
   const dark = window.matchMedia("(prefers-color-scheme: dark)");
@@ -73,6 +75,7 @@
     refresh: [["path", { d: "M20 11a8 8 0 1 0-2.3 5.7M20 4v7h-7" }]],
     settings: [["path", { d: "M4 7h9M17 7h3M4 17h3M11 17h9" }], ["circle", { cx: 15, cy: 7, r: 2 }], ["circle", { cx: 9, cy: 17, r: 2 }]],
     power: [["path", { d: "M12 3v8M7 6.3a8 8 0 1 0 10 0" }]],
+    chevron: [["path", { d: "M9 6l6 6-6 6" }]],
   };
   const icon = (name) => svg("svg", { viewBox: "0 0 24 24" }, ...ICONS[name].map(([t, a]) => svg(t, a)));
 
@@ -149,13 +152,16 @@
     const pe = Date.parse(w.projectedExhaustionAt), rs = Date.parse(w.resetsAt);
     return isFinite(pe) && isFinite(rs) && pe < rs && w.willLastToReset !== true ? { at: w.projectedExhaustionAt, before: rs - pe } : null;
   }
-  const kindName = (x) => (x.kind === "5h" ? "5h" : "Weekly");
+  // OpenCode's allowance is a 30-day window; anything longer than a week is named by its length.
+  const days = (x) => (x.w.durationS > 8 * 86400 ? Math.round(x.w.durationS / 86400) : 0);
+  const kindName = (x) => (x.kind === "5h" ? "5h" : days(x) ? `${days(x)}-day` : "Weekly");
+  const kindShort = (x) => (x.kind === "5h" ? "5h" : days(x) ? `${days(x)}d` : "wk");
   function lasts(w) {
     return w.willLastToReset === true ? ". Lasts until reset" : "";
   }
 
   // --- logos ---
-  const logoSrc = (id) => LOGOS[id];
+  const logoSrc = (id) => (dark.matches && DARK_LOGOS[id]) || LOGOS[id];
   const colorOf = (id) => COLORS[id] || "var(--neutral)";
   function logo(id) {
     const src = logoSrc(id);
@@ -164,7 +170,7 @@
   const ltile = (id, sm) => h("span", { class: "ltile" + (sm ? " sm" : "") }, logo(id));
   const accent = (el, id) => { el.style.setProperty("--accent", colorOf(id)); return el; };
   const planOf = (prov) => {
-    const a = (prov.accounts || []).find((x) => x.active);
+    const a = (prov.accounts || []).find((x) => x.active) || (prov.accounts || [])[0];
     const p = (a && (a.plan || a.planType)) || prov.plan;
     return typeof p === "string" && p ? p : null;
   };
@@ -217,7 +223,7 @@
         h("small", { text: x ? text + quotaSuffix() : "" }));
       fitCentre(centre);
     };
-    const rest = () => { box.className = "ring"; setCentre(best, best ? (best.kind === "5h" ? "5h" : "wk") : ""); tip().style.display = "none"; };
+    const rest = () => { box.className = "ring"; setCentre(best, best ? kindShort(best) : ""); tip().style.display = "none"; };
     const arcs = [];
     for (const [x, r, cls, sw, cls2, word] of [[outer, 24.5, "out", 4, "ho", "weekly"], [inner, 17.5, "in", 4, "hi", "5h"]]) {
       s.append(svg("circle", { class: "t", cx: C, cy: C, r, "stroke-width": sw }));
@@ -227,13 +233,13 @@
       const arc = svg("circle", { class: `a ${cls} ${level(x.w.pct)}`, cx: C, cy: C, r, "stroke-width": sw, pathLength: 100,
         "stroke-dasharray": `${Math.max(fill, 2)} 100`, visibility: visible ? "visible" : "hidden" });
       const hit = svg("circle", { class: "hit", cx: C, cy: C, r });
-      hit.addEventListener("mouseenter", () => { box.className = "ring " + cls2; setCentre(x, word); showTip(x, box); });
+      hit.addEventListener("mouseenter", () => { box.className = "ring " + cls2; setCentre(x, word === "5h" ? word : kindShort(x)); showTip(x, box); });
       hit.addEventListener("mouseleave", rest);
       arcs.push(arc, hit);
     }
     s.append(...arcs);
     box.append(s, centre);
-    setCentre(best, best ? (best.kind === "5h" ? "5h" : "wk") : "");
+    setCentre(best, best ? kindShort(best) : "");
     return box;
   }
 
@@ -270,8 +276,9 @@
   function miniBars(acct) {
     const ws = wins(acct);
     const a = pick(ws, "5h"), b = pick(ws, "wk");
-    const line = (name, x) => [h("span", { text: name }), x ? bar(x.w.pct) : h("div", { class: "bar" })];
-    return h("div", { class: "mini2" }, ...line("5h", a), ...line("wk", b));
+    const line = (x) => [h("span", { text: kindShort(x) }), bar(x.w.pct)];
+    if (!a && !b) return h("div", { class: "mini2" }, h("span", { text: "5h" }), h("div", { class: "bar" }), h("span", { text: "wk" }), h("div", { class: "bar" }));
+    return h("div", { class: "mini2" }, ...(a ? line(a) : []), ...(b ? line(b) : []));
   }
   // The account's use-plan line, worded as `ccswap list`'s "use" row; null when it has none.
   function useLine(acct) {
@@ -286,18 +293,14 @@
     return text && h("div", { class: "muted", text });
   }
 
+  // An account row in a provider's tab: email and its bars, then its actions.
   function otherRow(prov, acct) {
     const caps = prov.capabilities;
-    const manage = tab === prov.id;
     const email = h("span", { class: "em", title: label(acct), text: label(acct) + (acct.disabled ? " (disabled)" : "") });
-    const use = useLine(acct);
-    if (!manage) {
-      const row = h("div", { class: "acct" }, email, miniBars(acct), switchButton(prov, acct));
-      return use ? h("div", { class: "acctwrap" }, row, use) : row;
-    }
-    return h("div", { class: "acctwrap" }, h("div", { class: "acct" }, email), use, h("div", { class: "actions" }, miniBars(acct), h("span", { class: "spacer" }), switchButton(prov, acct),
-      caps.disable ? actBtn(acct.disabled ? "Enable" : "Disable", { action: "toggleDisabled", provider: prov.id, number: acct.number, disabled: !acct.disabled }) : null,
-      actBtn("Remove", { action: "remove", provider: prov.id, number: acct.number })));
+    return h("div", { class: "acctwrap" }, h("div", { class: "acct" }, email, miniBars(acct)), useLine(acct),
+      h("div", { class: "actions" }, h("span", { class: "spacer" }), switchButton(prov, acct),
+        caps.disable ? actBtn(acct.disabled ? "Enable" : "Disable", { action: "toggleDisabled", provider: prov.id, number: acct.number, disabled: !acct.disabled }) : null,
+        actBtn("Remove", { action: "remove", provider: prov.id, number: acct.number })));
   }
 
   function autoOn(prov) { return !!(prov.autoSwitch && prov.autoSwitch.enabled); }
@@ -311,35 +314,48 @@
       actBtn("Restart", { action: "restartEngine", provider: prov.id }));
   }
 
+  // The account an overview row reports on: the active one, or for a provider that picks per run
+  // (OpenCode) the enabled account with the most room.
+  function rowAccount(prov) {
+    const accts = prov.accounts || [];
+    const active = accts.find((a) => a.active);
+    if (active || prov.capabilities.switch) return active || null;
+    const used = (a) => { const t = tight(a); return t ? t.w.pct : Infinity; };
+    return accts.filter((a) => !a.disabled).reduce((x, y) => (!x || used(y) < used(x) ? y : x), null);
+  }
+
+  // One row per provider: logo, name and plan, whose numbers these are, when the binding window
+  // resets, and the 5h/weekly ring. The row opens the provider's tab, where the accounts are.
   function overviewCard(prov) {
-    const card = accent(h("section", { class: "pcard", onclick: () => { tab = prov.id; pending = null; draw(); } }), prov.id);
-    const active = (prov.accounts || []).find((a) => a.active);
-    const ws = active ? wins(active) : [];
+    const open = () => { tab = prov.id; pending = null; draw(); };
+    const row = h("div", { class: "pcard", role: "button", tabindex: "0", "aria-label": `Open ${prov.label}`, onclick: open,
+      onkeydown: (e) => { if (e.key === "Enter" || e.key === " ") { e.preventDefault(); open(); } } });
+    const accts = prov.accounts || [];
+    const acct = rowAccount(prov);
+    const active = acct && acct.active ? acct : null;
+    const ws = acct ? wins(acct) : [];
     const outer = pick(ws, "wk"), inner = pick(ws, "5h");
-    const bind = tight(active || { windows: [] });
+    const bind = acct ? tight(acct) : null;
     const plan = planOf(prov);
-    let sub = prov.refreshing ? "refreshing" : "No active account";
-    if (bind) sub = `${bind.model && bind.kind === "wk" ? bind.label : kindName(bind)}` + (bind.w.resetsAt
-      ? ` resets in ${countdown(bind.w.resetsAt)} (${clock(bind.w.resetsAt)})${lasts(bind.w)}` : ", no active window");
-    card.append(h("div", { class: "head" }, ltile(prov.id),
+    const who = active ? label(active) + (accts.length > 1 ? ` · ${accts.length} accounts` : "")
+      : !prov.capabilities.switch && accts.length ? `${accts.length} account${accts.length > 1 ? "s" : ""} · picks one per run`
+      : accts.length ? "No active account" : "No accounts yet";
+    const ro = bind && runsOut(bind.w);
+    let when = prov.refreshing ? "Refreshing…" : acct ? "No usage reading yet" : "";
+    if (bind) when = (bind.model && bind.kind === "wk" ? bind.label : kindName(bind)) + (ro ? ` runs out around ${clock(ro.at)}`
+      : bind.w.resetsAt ? ` resets in ${countdown(bind.w.resetsAt)}${lasts(bind.w)}` : ", no active window");
+    row.append(h("div", { class: "head" }, ltile(prov.id),
       h("div", { class: "meta" },
         h("div", { class: "name" }, h("span", { text: prov.label }), plan ? h("span", { class: "chip plan", text: plan }) : null),
-        h("div", { class: "sub", text: sub })),
-      outer || inner ? ring(outer, inner) : null));
-    if (prov.error) card.append(h("div", { class: "err", text: prov.error }));
+        h("div", { class: "sub", title: who, text: who }),
+        prov.error ? h("div", { class: "sub err", title: prov.error, text: prov.error })
+          : when ? h("div", { class: "sub" + (ro ? " warnt" : ""), text: when }) : null),
+      outer || inner ? ring(outer, inner) : null,
+      h("span", { class: "chev", "aria-hidden": "true" }, icon("chevron"))));
     const fail = failureRow(prov);
-    if (fail) card.append(fail); // append(null) would print "null"
-    if (active && active.note) card.append(h("div", { class: "note", text: active.note }));
-    const activeUse = active && useLine(active);
-    if (activeUse) card.append(activeUse);
-    const chip = bind && runsOutChip(bind.w);
-    if (chip) card.append(h("div", { class: "actions" }, chip));
-    if (active) {
-      const others = (prov.accounts || []).filter((x) => !x.active);
-      if (!others.length) card.append(h("div", { class: "acct" }, h("span", { class: "em", text: label(active) })));
-      for (const a of others) card.append(otherRow(prov, a));
-    } else for (const a of prov.accounts || []) card.append(otherRow(prov, a));
-    return card;
+    if (fail) row.append(fail);
+    if (active && active.note) row.append(h("div", { class: "note", text: active.note }));
+    return row;
   }
 
   // --- provider detail ---
@@ -430,8 +446,11 @@
     const adding = busy === keyOf({ action: "addLogin", provider: prov.id }) || busy === keyOf({ action: "addToken", provider: prov.id });
     const add = h("button", { class: "btn" + (adding ? " busy" : ""), text: adding ? BUSY_TEXT.addLogin : "+ Add", disabled: !!busy,
       "aria-busy": adding ? "true" : null, "aria-expanded": String(addOpen), onclick: () => { addOpen = !addOpen; tokenOpen = false; draw(); } });
-    const oc = h("section", { class: "card" }, h("div", { class: "actions" }, h("span", { class: "sect", text: others.length ? "Other accounts" : "Add an account" }), h("span", { class: "spacer" }), add));
-    if (addOpen) {
+    const oc = h("section", { class: "card" }, h("div", { class: "actions" }, h("span", { class: "sect", text: !others.length ? "Add an account" : active ? "Other accounts" : "Accounts" }), h("span", { class: "spacer" }), add));
+    if (addOpen && prov.addCommand) {
+      oc.append(h("div", { class: "menu hint" }, h("span", { text: "Sign in from Terminal" }),
+        h("code", { text: prov.addCommand }), h("span", { class: "muted", text: "Run it once per account." })));
+    } else if (addOpen) {
       const choice = (title, sub, onclick) => h("button", { class: "choice", onclick }, h("span", { text: title }), h("span", { class: "muted", text: sub }));
       oc.append(h("div", { class: "menu" },
         choice("Current login", `Saves the account ${prov.label} is signed in to`, () => { addOpen = false; act({ action: "addLogin", provider: prov.id }); }),
@@ -483,8 +502,9 @@
     return h("button", { class: "sw", role: "switch", "aria-label": label, "aria-checked": on ? "true" : "false", onclick });
   }
   function seg(options, current, onpick, full) {
-    return h("div", { class: "seg" + (full ? " full" : "") }, options.map(([v, text, id]) =>
-      h("button", { class: v === current ? "sel" : "", "aria-pressed": String(v === current), onclick: () => onpick(v) }, id ? logo(id) : null, text)));
+    return h("div", { class: "seg" + (full ? " full" : "") }, options.map(([v, text, id, name]) =>
+      h("button", { class: v === current ? "sel" : "", "aria-pressed": String(v === current), "aria-label": name, title: name,
+        onclick: () => onpick(v) }, id ? logo(id) : null, text)));
   }
   function selectRow(text, options, current, action) {
     const sel = h("select", {}, options.map(([v, l]) => h("option", { value: v, text: l, selected: v === current })));
@@ -515,10 +535,12 @@
       setRow("Launch at login", s.launchAtLogin === "requiresApproval" ? "Allow ccswap in System Settings › General › Login Items." : null,
         sw(launchAtLogin, () => post({ action: "setLaunchAtLogin", value: !launchAtLogin }), "Launch at login")),
       setRow("Style", null, seg([["popover", "Popover"], ["classic", "Classic"]], s.style, (v) => post({ action: "setStyle", value: v }))),
+      setRow("Background", null, seg([["translucent", "Translucent"], ["solid", "Solid"]], s.background === "solid" ? "solid" : "translucent",
+        (v) => post({ action: "setBackground", value: v }))),
       ...Object.keys(ci).map((key) => setRow(names[key] || `Claude ${key}`, null, sw(ci[key], () => post({ action: "toggleIntegration", key }))))));
     wrap.append(group("Menu bar title",
       setRow("Show", "Auto follows the account closest to its limit",
-        seg([["auto", "Auto"]].concat(data.providers.map((p) => [p.id, p.label.split(" ")[0], p.id])), data.title.setting,
+        seg([["auto", "Auto"]].concat(data.providers.map((p) => [p.id, null, p.id, p.label])), data.title.setting,
           (v) => post({ action: "setTitleProvider", value: v }), true), true),
       setRow("Percentages", null, seg(TITLE_PCT.map((v) => [v, v === "both" ? "Both" : v === "off" ? "Off" : v]), s.titlePct,
         (v) => post({ action: "setTitlePct", value: v }))),
@@ -575,19 +597,17 @@
         onclick: () => {
           tab = "settings"; draw();
           document.querySelector("input[type=range]").focus();
-        } }, any ? h("i") : null, `${any ? "Auto" : "Switch"} at ${threshold}`),
-      h("button", { class: "ib" + (checking() ? " spin" : ""), title: "Refresh", "aria-label": checking() ? "Refreshing" : "Refresh",
-        onclick: () => post({ action: "refresh" }) }, icon("refresh")));
+        } }, any ? h("i") : null, `${any ? "Auto" : "Switch"} at ${threshold}`));
   }
 
   // Option B: the active account's tightest window wraps the provider logo as a ring.
   function tabRing(p) {
-    const a = (p.accounts || []).find((x) => x.active);
+    const a = rowAccount(p);
     const t = a && tight(a);
     const fill = t ? fillPct(t.w.pct) : 0;
     const s = svg("svg", { viewBox: "0 0 26 26", "aria-hidden": "true" }, svg("circle", { class: "t", cx: 13, cy: 13, r: 11.85 }));
     if (fill > 0) s.append(svg("circle", { class: "a", cx: 13, cy: 13, r: 11.85, pathLength: 100, "stroke-dasharray": `${Math.max(fill, 2)} 100` }));
-    const tipText = t ? `${p.label} ${t.kind === "5h" ? "5-hour" : "weekly"} limit: ${quotaLabel(t.w.pct)}` : p.label;
+    const tipText = t ? `${p.label} ${t.kind === "5h" ? "5-hour" : kindName(t).toLowerCase()} limit: ${quotaLabel(t.w.pct)}` : p.label;
     return { ring: h("span", { class: "tring " + (t ? level(t.w.pct) : "") }, s, logo(p.id)), tipText };
   }
   function drawTabs() {
@@ -609,6 +629,7 @@
     const keep = view.scrollTop;
     const prov = data.providers.find((p) => p.id === tab);
     if (!prov && tab !== "overview" && tab !== "settings") tab = "overview";
+    document.documentElement.dataset.bg = data.settings.background === "solid" ? "solid" : "translucent";
     drawHead();
     drawTabs();
     view.replaceChildren();
@@ -618,7 +639,7 @@
     if (tab === "overview" && data.health && data.health.attention && data.health.label) {
       view.append(h("div", { class: "card err", text: data.health.label }));
     }
-    if (tab === "overview") for (const p of data.providers) view.append(overviewCard(p));
+    if (tab === "overview") view.append(h("section", { class: "list" }, data.providers.map(overviewCard)));
     else if (tab === "settings") view.append(settingsTab());
     else view.append(providerTab(prov));
     view.scrollTop = keep;

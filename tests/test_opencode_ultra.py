@@ -1265,7 +1265,7 @@ def test_cli_opencode_ultra_verbs_dispatch(temp_home, capsys):
 
 def test_provider_registered_with_expected_capabilities():
     spec = providers.get("opencode-ultra")
-    assert spec.label == "OpenCode Ultra"
+    assert spec.label == "OpenCode"
     assert spec.capabilities.switch is False
     assert spec.capabilities.disable is True
     assert spec.capabilities.standby is True
@@ -2303,7 +2303,7 @@ def test_single_slot_402_notification_is_account_exhausted_not_all_exhausted(tem
     assert ev_json["slot"] == 1
     assert ev_json["email"] == "user1@gmail.com"
     assert ev_env["CCSWAP_EVENT"] == "account-exhausted"
-    assert ev_env["CCSWAP_TITLE"] == "OpenCode Ultra: Account exhausted"
+    assert ev_env["CCSWAP_TITLE"] == "OpenCode: Account exhausted"
     assert "all accounts" not in ev_env["CCSWAP_TITLE"].lower()
     assert "Account 1 (user1@gmail.com)" in ev_env["CCSWAP_MESSAGE"]
 

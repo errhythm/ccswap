@@ -18,7 +18,7 @@ function payload() {
     lastCheckedAt: Date.now() / 1000,
     health: { label: "", attention: false },
     title: { setting: "auto", resolved: "claude", text: "12%" },
-    settings: { style: "popover", titleProvider: "auto", titlePct: "both", showAccountName: false,
+    settings: { style: "popover", background: "translucent", titleProvider: "auto", titlePct: "both", showAccountName: false,
       titleScoped: false, refreshInterval: 60, launchAtLogin: "off", threshold: 90, strategy: "consume-first",
       claudeIntegrations: { statusline: true, mod: false } },
     history: ["2026-01-01 a@example.com -> b@example.com"],
@@ -36,6 +36,12 @@ function payload() {
         capabilities: caps({ autoSwitch: false }),
         autoSwitch: null, activeAccountNumber: 1,
         accounts: [acct(1, "e@example.com", true, [])] },
+      { id: "opencode-ultra", label: "OpenCode", schemaVersion: 1, error: null, refreshing: false, addToken: false,
+        addCommand: "ccswap opencode-ultra login",
+        capabilities: caps({ switch: false, disable: true, autoSwitch: false, sessionMode: true }),
+        autoSwitch: null, activeAccountNumber: null,
+        accounts: [acct(1, "f@example.com", false, [win("model:30d Ultra", "30d Ultra", 42, 2592000, { scope: { model: "30d Ultra" } })], { plan: "Google AI Ultra" }),
+                   acct(2, "g@example.com", false, [win("model:30d Ultra", "30d Ultra", 7, 2592000, { scope: { model: "30d Ultra" } })], { plan: "Google AI Ultra" })] },
     ],
   };
 }

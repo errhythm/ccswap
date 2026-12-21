@@ -1954,11 +1954,11 @@ class TestDashboard:
     @pytest.mark.parametrize(
         "view, shown",
         [
-            ("combined", ["Claude Code", "Codex", "Antigravity", "OpenCode Ultra"]),
+            ("combined", ["Claude Code", "Codex", "Antigravity", "OpenCode"]),
             ("claude", ["Claude Code"]),
             ("codex", ["Codex"]),
             ("agy", ["Antigravity"]),
-            ("opencode-ultra", ["OpenCode Ultra"]),
+            ("opencode-ultra", ["OpenCode"]),
         ],
     )
     async def test_empty_state_lists_the_view_providers_commands(self, tmp_path, view, shown):
@@ -1978,7 +1978,7 @@ class TestDashboard:
                 "Claude Code": "ccswap add",
                 "Codex": "ccswap codex add",
                 "Antigravity": "ccswap agy add",
-                "OpenCode Ultra": "ccswap opencode-ultra add",
+                "OpenCode": "ccswap opencode-ultra add",
             }
             for name in shown:
                 assert any(l.strip().startswith(name) and l.endswith(commands[name]) for l in lines)
@@ -3601,7 +3601,7 @@ def test_view_help_names_all_four_views():
 
     text = option_help("setting:view")
     assert len(tabs()) == 5
-    assert all(word in text for word in ("all providers", "Claude Code", "Codex", "Antigravity", "OpenCode Ultra"))
+    assert all(word in text for word in ("all providers", "Claude Code", "Codex", "Antigravity", "OpenCode"))
 
 
 def test_top_level_help_lists_agy():

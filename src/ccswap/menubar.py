@@ -108,6 +108,7 @@ class MenuBarSettings:
     """
 
     style: str = "popover"  # "popover" | "classic"
+    background: str = "translucent"  # popover surface: "translucent" | "solid"
     title_provider: str = "claude"  # "auto" or a provider id
     show_account_name: bool = True
     title_pct: str = "both"  # one of TITLE_PCT_CHOICES

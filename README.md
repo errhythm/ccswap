@@ -4,7 +4,7 @@
 
 <h1 align="center">ccswap</h1>
 
-<p align="center">Multi-account and usage manager for Claude Code, Codex and Antigravity.</p>
+<p align="center">Multi-account and usage manager for Claude Code, Codex, Antigravity and OpenCode.</p>
 
 <p align="center">
   <a href="https://pypi.org/project/ccswap/"><img src="https://img.shields.io/pypi/v/ccswap?label=PyPI&labelColor=173F33&color=4FA67B" alt="PyPI version"></a>
@@ -25,11 +25,12 @@
   <a href="https://github.com/errhythm/ccswap#documentation">Docs</a>
 </p>
 
-<p align="center"><img src="https://raw.githubusercontent.com/errhythm/ccswap/main/assets/tui-dashboard.png" width="760" alt="ccswap dashboard: usage bars for every Claude Code, Codex and Antigravity account, with what auto-switch does next and the recent switches beside them"></p>
+<p align="center"><img src="https://raw.githubusercontent.com/errhythm/ccswap/main/assets/tui-dashboard.png" width="760" alt="ccswap dashboard: usage bars for every Claude Code, Codex, Antigravity and OpenCode account, with what auto-switch does next and the recent switches beside them"></p>
 
 ## What it does
 
 - Keeps several Claude Code and Codex CLI logins side by side and switches the active one with `ccswap switch 2` or `ccswap codex switch 2`.
+- Pools several Google AI Ultra accounts for [OpenCode](https://opencode.ai/docs/providers/#google), tracks each one's monthly allowance, and starts OpenCode on one that still has room.
 - Shows every account's 5-hour, 7-day and Codex weekly usage with reset times in `ccswap list`. A `last read 2h ago (http-429)` line above an account's numbers means its latest check failed, and a row reading `?   reset <time>` (a bare `?` in the menu bar) is a window that has reset since the numbers were read.
 - On a colour terminal `ccswap list` and `ccswap status` draw a severity-coloured usage bar per window; `ccswap config set ui.usageBars off` turns them off (piped output, `--json` and `NO_COLOR` never get bars).
 - `ccswap auto` switches to the account with the most quota left once the active one crosses 90%, before the rate limit hits.
@@ -60,7 +61,7 @@ Codex accounts work the same way: run `codex login`, then `ccswap codex add`.
 
 For personal Google Antigravity accounts, sign in with `agy`, then run `ccswap agy add`. Use `ccswap agy usage` for every quota group and `ccswap agy switch 2` to change the shared login. Set `ccswap config set autoswitch.antigravity true` and `ccswap auto` switches it for you on the Gemini quota. Existing CLI, App and IDE sessions may need a restart. [Antigravity accounts](docs/antigravity.md)
 
-For OpenCode with several personal Google AI Ultra accounts, run `ccswap opencode-ultra login` once per account. Each account gets its own isolated OpenCode data directory, and `ccswap opencode-ultra run --auto-pick -- <args>` launches OpenCode on one that has not hit its monthly 402. [OpenCode Ultra accounts](docs/opencode-ultra.md)
+**OpenCode with Google AI Ultra.** OpenCode can sign in with a Google AI Ultra plan (`/connect`, then *Google AI Ultra plan*). That is a plan sign-in, not an OpenCode tier: ccswap calls the feature `opencode-ultra` and shows it as **OpenCode** with a *Google AI Ultra* plan tag. Run `ccswap opencode-ultra login` once per personal Google account. Each account gets its own isolated OpenCode data directory, and `ccswap opencode-ultra run --auto-pick -- <args>` launches OpenCode on one that hasn't hit its monthly allowance (the 402). `ccswap opencode-ultra usage` shows each account's 30-day spend. The dashboard and menu bar list these accounts too; adding one needs a terminal, so they point you to the `login` command. [OpenCode Ultra accounts](docs/opencode-ultra.md)
 
 You usually don't need to restart Claude Code after a switch. Codex always needs one. See [restarts](https://github.com/errhythm/ccswap/blob/main/docs/how-it-works.md#restarts-and-session-behavior).
 

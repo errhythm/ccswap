@@ -448,7 +448,7 @@ def test_payload_keys_and_provider_entries(env):
     assert set(p["health"]) == {"label", "attention"}
     assert set(p["title"]) == {"setting", "resolved", "text"}
     assert set(p["settings"]) == {
-        "style", "titleProvider", "titlePct", "quotaDisplay", "quotaLabels", "showAccountName", "titleScoped",
+        "style", "background", "titleProvider", "titlePct", "quotaDisplay", "quotaLabels", "showAccountName", "titleScoped",
         "refreshInterval", "launchAtLogin", "threshold", "strategy", "claudeIntegrations",
     }
     assert p["settings"]["claudeIntegrations"] == {"statusline": False, "mod": False}
@@ -760,7 +760,7 @@ def test_opencode_ultra_provider_works_dynamically_in_menubar(tmp_path):
     ctl.refresh()
     ctl.tick()
     entry = {p["id"]: p for p in ctl.payload()["providers"]}["opencode-ultra"]
-    assert entry["label"] == "OpenCode Ultra"
+    assert entry["label"] == "OpenCode"
     assert entry["autoSwitch"] is None
     assert entry["capabilities"]["switch"] is False
     assert entry["capabilities"]["disable"] is True

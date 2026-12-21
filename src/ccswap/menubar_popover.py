@@ -15,6 +15,7 @@ import sys
 from pathlib import Path
 
 from ccswap.menubar_controller import STYLE_LATER, relaunch
+from ccswap.settings import BACKGROUND_CHOICES
 from ccswap.quota_display import QuotaDirection
 
 # Messages the page may post; anything else is dropped.
@@ -22,7 +23,7 @@ BRIDGE_ACTIONS = frozenset({
     "ready", "refresh", "switch", "rotate", "toggleAuto", "restartEngine",
     "toggleDisabled", "remove", "addLogin", "addToken", "setTitleProvider",
     "setTitlePct", "setQuotaDisplay", "toggleQuotaLabel", "setInterval", "setThreshold", "toggleName", "toggleScoped",
-    "setStyle", "setLaunchAtLogin", "toggleIntegration", "refreshCreds", "openLog", "upgrade", "quit",
+    "setStyle", "setBackground", "setLaunchAtLogin", "toggleIntegration", "refreshCreds", "openLog", "upgrade", "quit",
 })
 
 WEB_DIR = Path(__file__).with_name("menubar_web")
@@ -176,6 +177,10 @@ def dispatch(controller, body, confirm=None) -> dict | None:
             if value not in ("popover", "classic"):
                 return bad()
             reply["ok"] = bool(controller.set_display("style", value))
+        elif action == "setBackground":
+            if value not in BACKGROUND_CHOICES:
+                return bad()
+            reply["ok"] = bool(controller.set_display("background", value))
         elif action == "toggleIntegration":
             key = get("key")
             if key not in INTEGRATIONS:

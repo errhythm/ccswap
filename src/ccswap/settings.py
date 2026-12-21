@@ -306,6 +306,7 @@ class MenuBarConfig:
     """
 
     style: str = "popover"
+    background: str = "translucent"  # popover surface: "translucent" (macOS material) or "solid"
     title_provider: str = "claude"
     show_account_name: bool = True
     title_pct: str = "both"
@@ -315,6 +316,7 @@ class MenuBarConfig:
     codex_auto_switch_enabled: bool = False
 
 
+BACKGROUND_CHOICES: tuple[str, ...] = ("translucent", "solid")
 BURN_PROVIDERS: tuple[str, ...] = ("claude", "codex", "agy")
 
 
@@ -674,6 +676,10 @@ SETTING_SPECS: dict[str, SettingSpec] = {
         SettingSpec(
             "menubar", "style", "style", "choice", choices=("popover", "classic"),
             help="Menu bar shell: tabbed popover or the classic text menu",
+        ),
+        SettingSpec(
+            "menubar", "background", "background", "choice", choices=BACKGROUND_CHOICES,
+            help="Popover background: translucent macOS material or solid graphite",
         ),
         SettingSpec(
             "menubar", "titleProvider", "title_provider", "choice",

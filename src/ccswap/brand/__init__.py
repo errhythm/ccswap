@@ -111,6 +111,7 @@ _PROVIDER_LOGOS = {
     "claude": ("claude.svg", 1.0),
     "codex": ("codex.png", 1.15),
     "agy": ("antigravity.png", 1.32),  # PNG: AppKit flattens the press-kit SVG's blurred gradient
+    "opencode-ultra": ("opencode.svg", 0.9),  # a filled tile; slightly smaller so it weighs like the others
 }
 _LOGO_DIR = BRAND_DIR.parent / "menubar_web" / "logos"
 

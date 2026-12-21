@@ -1440,7 +1440,7 @@ async def test_star_hint_in_the_header_star_key_and_settings_row(tmp_path, monke
         await settle(pilot)
         header = app.screen.query_one(HeaderBar)
         assert str(header.render()).rstrip().endswith("★ star on GitHub *")
-        await pilot.resize_terminal(96, 24)
+        await pilot.resize_terminal(90, 24)
         await settle(pilot)
         assert str(header.render()).rstrip().endswith("★ star on GitHub *")  # still fits
         app.mask_accounts = True

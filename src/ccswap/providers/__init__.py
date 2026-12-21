@@ -145,7 +145,7 @@ PROVIDERS: dict[str, ProviderSpec] = {
     ),
     "opencode-ultra": ProviderSpec(
         "opencode-ultra",
-        "OpenCode Ultra",
+        "OpenCode",
         Capabilities(switch=False, disable=True, standby=True, session_mode=True, interactive_add=True),
         _opencode_ultra,
         _opencode_ultra_cli,

@@ -47,7 +47,7 @@ except ImportError:  # pragma: no cover - exercised on Windows
     pwd = None  # type: ignore[assignment]
 
 PROVIDER_ID = "opencode-ultra"
-PROVIDER_LABEL = "OpenCode Ultra"
+PROVIDER_LABEL = "OpenCode"
 INTEGRATION_ID = "google-ai-plan"
 DEFAULT_MODEL = "google-ai-plan/gemini-4-neon"
 CANARY_MODEL = "google-ai-plan/gemini-3.5-flash-lite"
@@ -1969,7 +1969,7 @@ class OpenCodeUltraAccountSwitcher:
                 AccountSnapshot(
                     number=number,
                     email=acct["email"],
-                    org_name=PROVIDER_LABEL,
+                    org_name=f"{PROVIDER_LABEL} Google AI Ultra",
                     org_uuid="",
                     is_active=False,
                     kind="oauth",
@@ -2019,7 +2019,7 @@ class OpenCodeUltraAccountSwitcher:
         return AccountSnapshot(
             number=str(row["number"]),
             email=row["label"],
-            org_name=f"{PROVIDER_LABEL} credits",
+            org_name=f"{PROVIDER_LABEL} Gemini API credits",
             org_uuid="",
             is_active=False,
             kind="api_key",

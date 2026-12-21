@@ -14,7 +14,7 @@ Payload (``build_payload``), pushed to the popover page as JSON::
      "lastCheckedAt": float | None,          # epoch seconds
      "health": {"label": str, "attention": bool},
      "title": {"setting": str, "resolved": str, "text": str},
-     "settings": {"style", "titleProvider", "titlePct", "showAccountName",
+     "settings": {"style", "background", "titleProvider", "titlePct", "showAccountName",
                   "titleScoped", "refreshInterval", "launchAtLogin", "threshold", "strategy",
                   "claudeIntegrations": {"statusline": bool, "mod": bool}},
      "history": [str, ...],                  # Claude switch log lines
@@ -22,7 +22,8 @@ Payload (``build_payload``), pushed to the popover page as JSON::
         json_output.provider_entry(spec, section, error) + {
             "autoSwitch": {"enabled": bool, "running": bool, "failure": str | None} | None,
             "refreshing": bool,
-            "addToken": bool}],
+            "addToken": bool,
+            "addCommand": str | None}],  # set when adding needs a terminal sign-in
      "update": {"version": str, "busy": bool} | None}  # a newer ccswap to install
 
 ``section.accounts[]`` rows: number, email, alias, active, disabled,
@@ -67,7 +68,7 @@ from ccswap.menubar import (
     resolve_title_provider,
     should_surface_engine_error,
 )
-from ccswap.settings import TITLE_PCT_CHOICES, load_settings, load_ui_settings, parse_model_names, set_setting, settings_stamp
+from ccswap.settings import BACKGROUND_CHOICES, TITLE_PCT_CHOICES, load_settings, load_ui_settings, parse_model_names, set_setting, settings_stamp
 from ccswap.snapshot_source import SnapshotSource
 from ccswap.switcher import SENTINEL_NOTES, USAGE_RELOGIN_REQUIRED
 
@@ -943,7 +944,7 @@ class MenuBarController:
         return True
 
     def set_display(self, field: str, value) -> bool:
-        """title_pct, show_account_name, title_scoped, refresh_interval, title_provider, style."""
+        """title_pct, show_account_name, title_scoped, refresh_interval, title_provider, style, background."""
         is_int = isinstance(value, int) and not isinstance(value, bool)
         valid = {
             "title_pct": lambda: value in TITLE_PCT_CHOICES,
@@ -952,6 +953,7 @@ class MenuBarController:
             "refresh_interval": lambda: is_int and REFRESH_MIN_S <= value <= REFRESH_MAX_S,
             "title_provider": lambda: value == "auto" or value in self.providers,
             "style": lambda: value in STYLE_CHOICES,
+            "background": lambda: value in BACKGROUND_CHOICES,
         }.get(field)
         if valid is None or not valid():
             return False  # a bad value from a shell is a bug, not user input to alert about
@@ -1095,6 +1097,7 @@ def build_payload(controller: MenuBarController) -> dict:
         entry["addToken"] = bool(
             caps.add_token and hasattr(state.switcher, "add_account_from_token")
         )
+        entry["addCommand"] = f"ccswap {pid} login" if caps.interactive_add else None
         providers.append(entry)
     return {
         "schemaVersion": PAYLOAD_SCHEMA_VERSION,
@@ -1107,6 +1110,7 @@ def build_payload(controller: MenuBarController) -> dict:
         },
         "settings": {
             "style": settings.style,
+            "background": settings.background,
             "titleProvider": settings.title_provider,
             "titlePct": settings.title_pct,
             "quotaDisplay": controller.quota_display.direction.value,

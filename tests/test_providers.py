@@ -47,7 +47,7 @@ def test_ids_unique_and_ordered():
     assert list(providers.PROVIDERS) == ["claude", "codex", "agy", "opencode-ultra"]
     assert all(k == s.id for k, s in providers.PROVIDERS.items())
     assert providers.get("codex").label == "Codex"
-    assert providers.get("opencode-ultra").label == "OpenCode Ultra"
+    assert providers.get("opencode-ultra").label == "OpenCode"
     with pytest.raises(KeyError):
         providers.get("nope")
 
