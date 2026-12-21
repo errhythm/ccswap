@@ -355,7 +355,7 @@ test("refresh spins and the footer says Checking… while any provider is fetchi
   const q = payload();
   q.providers.forEach((x) => { x.refreshing = false; });
   w.ccswap.render(q);
-  assert.match($("#checked").textContent, /^(Checked|Not checked)/);
+  assert.match($("#checked").textContent, /^(Updated just now|Not checked)/);
   assert.ok(!$("#f-refresh").classList.contains("spin"));
 });
 
@@ -562,4 +562,29 @@ test("macOS Reduce transparency forces the solid background", () => {
   p.reduceTransparency = true;
   boot(p);
   assert.equal(doc.documentElement.dataset.bg, "solid");
+});
+
+test("footer says how long ago usage was checked; the exact time is the tooltip", () => {
+  const p = payload();
+  p.lastCheckedAt = Date.now() / 1000 - 5 * 60;
+  boot(p);
+  assert.equal($("#checked").textContent, "Updated 5 min ago");
+  assert.match($("#checked").title, /^Last checked \d\d:\d\d$/);
+  p.lastCheckedAt = Date.now() / 1000 - 90 * 60;
+  w.ccswap.render(p);
+  assert.equal($("#checked").textContent, "Updated 1h 30m ago");
+});
+
+test("OpenCode accounts show their 30-day spend, with the learned cap when there is one", () => {
+  const p = payload();
+  const [a, b] = p.providers[3].accounts;
+  a.usage = { spend: { used: 76.5, limit: 180, pct: 42.5, currency: "USD" } };
+  b.usage = { spend: { used: 12, limit: null, pct: null, currency: "USD" } };
+  boot(p);
+  open("OpenCode");
+  const text = $("#view").textContent;
+  assert.match(text, /\$76\.50 of \$180\.00 in 30 days/);
+  assert.match(text, /\$12\.00 in 30 days/);
+  open("Claude Code");
+  assert.doesNotMatch($("#view").textContent, /in 30 days/);
 });

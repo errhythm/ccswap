@@ -99,6 +99,22 @@
   const label = (acct) => acct.alias || acct.email || `#${acct.number}`;
   const hhmm = (d) => d.toLocaleTimeString([], { hour: "2-digit", minute: "2-digit", hour12: false });
 
+  // "Updated just now", "Updated 4 min ago": the 30 s redraw keeps it current.
+  function updatedAgo(t) {
+    const m = Math.floor(Math.max(0, Date.now() - t) / 60000);
+    return m < 1 ? "Updated just now" : m < 60 ? `Updated ${m} min ago` : `Updated ${dur(m * 60000)} ago`;
+  }
+  // OpenCode prices each slot's messages: "$76.50 of $180.00 in 30 days" (no limit until a 402 teaches one).
+  function spendLine(acct) {
+    const sp = acct.usage && acct.usage.spend;
+    if (!sp || typeof sp.used !== "number") return null;
+    let fmt;
+    try { fmt = new Intl.NumberFormat([], { style: "currency", currency: sp.currency || "USD" }); }
+    catch (e) { fmt = { format: (n) => n.toFixed(2) }; }
+    const text = typeof sp.limit === "number" && sp.limit > 0
+      ? `${fmt.format(sp.used)} of ${fmt.format(sp.limit)} in 30 days` : `${fmt.format(sp.used)} in 30 days`;
+    return h("div", { class: "muted", text });
+  }
   function dur(ms) {
     const m = Math.floor(ms / 60000);
     const d = Math.floor(m / 1440), hr = Math.floor((m % 1440) / 60);
@@ -297,7 +313,7 @@
   function otherRow(prov, acct) {
     const caps = prov.capabilities;
     const email = h("span", { class: "em", title: label(acct), text: label(acct) + (acct.disabled ? " (disabled)" : "") });
-    return h("div", { class: "acctwrap" }, h("div", { class: "acct" }, email, miniBars(acct)), useLine(acct),
+    return h("div", { class: "acctwrap" }, h("div", { class: "acct" }, email, miniBars(acct)), spendLine(acct), useLine(acct),
       h("div", { class: "actions" }, h("span", { class: "spacer" }), switchButton(prov, acct),
         caps.disable ? actBtn(acct.disabled ? "Enable" : "Disable", { action: "toggleDisabled", provider: prov.id, number: acct.number, disabled: !acct.disabled }) : null,
         actBtn("Remove", { action: "remove", provider: prov.id, number: acct.number })));
@@ -648,7 +664,9 @@
     gear.classList.toggle("sel", tab === "settings");
     gear.setAttribute("aria-pressed", String(tab === "settings"));
     const at = data.lastCheckedAt;
-    document.getElementById("checked").textContent = checking() ? "Checking…" : at ? "Checked " + hhmm(new Date(at * 1000)) : "Not checked yet";
+    const checked = document.getElementById("checked");
+    checked.textContent = checking() ? "Checking…" : at ? updatedAgo(at * 1000) : "Not checked yet";
+    checked.title = at ? "Last checked " + hhmm(new Date(at * 1000)) : "";
     document.getElementById("f-refresh").classList.toggle("spin", checking());
     dirty = false;
   }
