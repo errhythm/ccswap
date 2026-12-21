@@ -184,3 +184,10 @@ img[data-p="opencode-ultra"] { transform: scale(.9); border-radius: 22%; } /* a 
 .spin svg { animation: spin .9s linear infinite; }
 @keyframes spin { to { transform: rotate(360deg); } }
 @media (prefers-reduced-motion: reduce) { .btn.busy::before, .spin svg { animation: none; } }
+/* Increase contrast (macOS accessibility): firmer lines and tracks, stronger secondary text */
+@media (prefers-contrast: more) {
+  :root, :root[data-bg="translucent"] { --card-line: rgba(255,255,255,.28); --muted: rgba(235,235,245,.85); --track: rgba(255,255,255,.3); }
+}
+@media (prefers-contrast: more) and (prefers-color-scheme: light) {
+  :root, :root[data-bg="translucent"] { --card-line: rgba(0,0,0,.3); --muted: rgba(60,60,67,.9); --track: rgba(0,0,0,.25); }
+}

@@ -629,7 +629,8 @@
     const keep = view.scrollTop;
     const prov = data.providers.find((p) => p.id === tab);
     if (!prov && tab !== "overview" && tab !== "settings") tab = "overview";
-    document.documentElement.dataset.bg = data.settings.background === "solid" ? "solid" : "translucent";
+    // Reduce transparency (macOS accessibility) wins over the setting: tints need the material behind them.
+    document.documentElement.dataset.bg = data.settings.background === "solid" || data.reduceTransparency ? "solid" : "translucent";
     drawHead();
     drawTabs();
     view.replaceChildren();

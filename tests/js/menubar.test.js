@@ -556,3 +556,10 @@ test("OpenCode: logo, 30-day bars, terminal sign-in hint and logo-only title cho
   assert.deepEqual([...show.querySelectorAll("button")].map((b) => tn(b)), ["Auto", "Claude Code", "Codex", "Antigravity", "OpenCode"]);
   assert.ok([...show.querySelectorAll("button")].slice(1).every((b) => b.textContent.trim() === "" && b.querySelector("img")));
 });
+
+test("macOS Reduce transparency forces the solid background", () => {
+  const p = payload();
+  p.reduceTransparency = true;
+  boot(p);
+  assert.equal(doc.documentElement.dataset.bg, "solid");
+});

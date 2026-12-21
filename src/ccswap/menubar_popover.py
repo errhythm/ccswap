@@ -16,6 +16,17 @@ from pathlib import Path
 
 from ccswap.menubar_controller import STYLE_LATER, relaunch
 from ccswap.settings import BACKGROUND_CHOICES
+
+
+def _reduce_transparency() -> bool:
+    """macOS Accessibility > Display > Reduce transparency. WebKit has no
+    prefers-reduced-transparency media query, so the page learns it from us."""
+    try:
+        from AppKit import NSWorkspace
+
+        return bool(NSWorkspace.sharedWorkspace().accessibilityDisplayShouldReduceTransparency())
+    except Exception:  # no AppKit (tests, other platforms): keep the translucent default
+        return False
 from ccswap.quota_display import QuotaDirection
 
 # Messages the page may post; anything else is dropped.
@@ -460,8 +471,9 @@ def _make_shell_class():
             # Also while hidden, so the popover opens on current numbers.
             if self.web is None or not self.page_ready:
                 return
-            data = json.dumps(payload or self.controller.payload())
-            self.web.evaluateJavaScript_completionHandler_(f"ccswap.render({data})", None)
+            payload = dict(payload or self.controller.payload())
+            payload["reduceTransparency"] = _reduce_transparency()
+            self.web.evaluateJavaScript_completionHandler_(f"ccswap.render({json.dumps(payload)})", None)
 
         # --- popover ---
         @objc.python_method
