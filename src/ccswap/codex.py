@@ -57,12 +57,31 @@ if TYPE_CHECKING:
     from ccswap.codex_session import Custody, ReconcileResult
 
 
-def _codex_restart_hint() -> str:
-    """Phrase the post-switch reminder based on whether Codex is live.
+def _codex_restart_hint(daemon: str | None = None) -> str:
+    """Phrase the post-switch reminder.
 
-    A running Codex holds the previous login in memory and never re-reads
-    ``auth.json``, so the swap only takes effect on its next launch.
+    ``daemon`` is the outcome :func:`ccswap.codex_daemon.reload_after_switch`
+    recorded for this switch. Without one (a dry run, an older caller) the
+    reminder is phrased from whether Codex is live: a running Codex holds the
+    previous login in memory and never re-reads ``auth.json``.
     """
+    from ccswap import codex_daemon as cd
+
+    if daemon == cd.RESTARTED:
+        return ("Restarted Codex's background server, so new Codex sessions "
+                "use the selected account.")
+    if daemon == cd.SKIPPED_SESSIONS:
+        return ("Codex is running, so its background server was left alone and "
+                "still uses the previous account (it may also write that login "
+                "back). Quit Codex, then run "
+                f"'{cd.RESTART_COMMAND}' to use the selected account.")
+    if daemon == cd.FAILED:
+        return ("Couldn't restart Codex's background server; run "
+                f"'{cd.RESTART_COMMAND}' to use the selected account.")
+    if daemon == cd.UNKNOWN:
+        return ("Couldn't safely restart Codex's background server, so it still "
+                "uses the previous account. Quit any open Codex session, then run "
+                f"'{cd.RESTART_COMMAND}' to use the selected account.")
     running = is_codex_running()
     if running:
         return (
@@ -157,6 +176,8 @@ class CodexAccountSwitcher:
         self.auth_file = self.codex_home / "auth.json"
         self.debug = debug
         self._usage_cache: dict[str, UsageEntry] = {}
+        # What the last switch_to did with Codex's background server.
+        self.last_daemon_outcome: str | None = None
 
     def _setup_directories(self) -> None:
         for directory in (self.backup_dir, self.provider_dir, self.credentials_dir):
@@ -736,6 +757,7 @@ class CodexAccountSwitcher:
         from ccswap.exceptions import SessionError
 
         del force
+        self.last_daemon_outcome = None
         with FileLock(self.lock_file):
             data = self._read_sequence()
             number = self._resolve(identifier, data)
@@ -847,19 +869,26 @@ class CodexAccountSwitcher:
                         and self._read_json(self.auth_file) in (auth, original_auth)):
                     self._write_json(self.auth_file, original_auth)
                 raise
+        from ccswap.codex_daemon import reload_after_switch
         from ccswap.logging_config import log_switch
 
         if current != number:
             log_switch(self.backup_dir, "codex", current, number)
+        # Outside the store lock: the restart can take a few seconds.
+        daemon = reload_after_switch(self.codex_home)
+        self.last_daemon_outcome = daemon
+        hint = _codex_restart_hint(daemon)
         result = {
             "switched": True,
             "from": {"number": int(current) if current else None, "email": ""},
             "to": {"number": int(number), "email": target["email"]},
             "reason": "requested",
+            "daemon": daemon,
+            "note": hint,
         }
         if not json_output:
             print(f"Switched to Codex Account {number}: {target['email']}")
-            print(_codex_restart_hint())
+            print(hint)
         return result
 
     def switch(self, strategy: str | None = None, json_output: bool = False) -> dict[str, Any]:

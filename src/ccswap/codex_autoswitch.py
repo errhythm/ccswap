@@ -252,8 +252,8 @@ class CodexAutoSwitchEngine:
             return None
         return datetime.fromtimestamp(earliest, tz=timezone.utc).isoformat().replace("+00:00", "Z")
 
-    def _restart_hint(self) -> str:
-        return _codex_restart_hint()
+    def _restart_hint(self, daemon: str | None = None) -> str:
+        return _codex_restart_hint(daemon)
 
     def _poll_windows(self, usage: dict | None, now: float) -> dict[str, float]:
         del usage, now
@@ -498,7 +498,7 @@ class CodexAutoSwitchEngine:
                 trigger=trigger,
                 from_ref=result.get("from"),
                 to_ref=result.get("to"),
-                warnings=[self._restart_hint()],
+                warnings=[self._restart_hint(result.get("daemon"))],
             )
         )
         return TickOutcome.SWITCHED

@@ -139,7 +139,7 @@ def env(tmp_path, monkeypatch):
     providers = {"claude": PROVIDERS["claude"], **providers}
     notes, alerts = [], []
     monkeypatch.setattr(mc, "_engine_class", lambda pid: Silent if pid in ("claude", "codex") else None)
-    monkeypatch.setattr(mc, "_restart_note", lambda spec: f"restart {spec.id}")
+    monkeypatch.setattr(mc, "_restart_note", lambda spec, sw=None: f"restart {spec.id}")
     monkeypatch.setattr("ccswap.claude_integration.is_enabled", lambda key: key == "claude.mod")
     ctl = mc.MenuBarController(
         switchers["claude"], tmp_path, tmp_path / "claude-swap.log",

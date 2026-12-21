@@ -74,7 +74,7 @@ Quota-driven guidance only, not a general model-picking rule.
 
 ## Codex specifics
 
-- Codex reads `auth.json` once at startup and never re-reads it. Codex ALWAYS needs a manual restart (quit and relaunch, or reload the IDE extension) after `ccswap codex switch` or `ccswap codex auto`, unlike Claude Code which usually applies a switch live.
+- Codex reads `auth.json` once at startup and never re-reads it. Codex ALWAYS needs a manual restart (quit and relaunch, or reload the IDE extension) after `ccswap codex switch` or `ccswap codex auto`, unlike Claude Code which usually applies a switch live. ccswap restarts Codex's shared background server (`codex app-server daemon restart`) itself after a switch, but only when no Codex session is running; the switch result's `daemon` field says what happened (`restarted`, `skipped-sessions`, `not-running`, `unknown`, `failed`).
 - Read-only: `ccswap codex list`, `ccswap codex status`, `ccswap codex usage` (all accept `--json`).
 - Mutating: `ccswap codex switch [NUM|EMAIL]` and `ccswap codex auto [--once] [--dry-run]`. Bare `ccswap codex auto` runs a foreground loop, use `--once` in scripts.
 - `ccswap list --provider all --json` nests Codex under `.codex` with `weekly` usage, not `fiveHour`, since Codex has no 5-hour window.

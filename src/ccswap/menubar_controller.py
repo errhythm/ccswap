@@ -103,14 +103,16 @@ def _engine_class(provider_id: str):
     return None
 
 
-def _restart_note(spec) -> str:
+def _restart_note(spec, switcher=None) -> str:
     """What to tell the user after a switch of this provider."""
     if spec.id == "claude":
         return CLAUDE_RESTART_NOTE
     if spec.id == "codex":
         from ccswap.codex import _codex_restart_hint
 
-        return _codex_restart_hint()
+        # What the switch did with Codex's background server, when known.
+        outcome = getattr(switcher, "last_daemon_outcome", None)
+        return _codex_restart_hint(outcome if isinstance(outcome, str) else None)
     return f"Restart existing {spec.label} sessions to use the selected account."
 
 
@@ -222,6 +224,7 @@ class MenuBarController:
         self.alert = lambda *a: self._on_main(alert, *a)
         self.on_interval_changed = on_interval_changed
         self.last_note: str | None = None  # outcome of the last add_login, for the popover reply
+        self.last_switch_note: str | None = None  # Codex's post-switch note, for the popover reply
         self.last_switch_changed = True  # False when the last rotate kept the same account
         self._logger = getattr(claude_switcher, "_logger", None) or logging.getLogger("ccswap")
         self.settings = MenuBarSettings.load(backup_root)
@@ -755,9 +758,10 @@ class MenuBarController:
     def switch_to(self, provider_id: str, number: int) -> bool:
         spec = self.providers.get(provider_id)
         sw = self._usable(provider_id, spec and spec.capabilities.switch)
+        self.last_switch_note = None
         if sw is None or not self._guard(lambda: sw.switch_to(str(number))):
             return False
-        self._notified_switch(spec)
+        self._notified_switch(spec, sw)
         return self._done(provider_id)
 
     def rotate(self, provider_id: str, strategy: str | None) -> bool:
@@ -776,20 +780,24 @@ class MenuBarController:
             if models:
                 kwargs.update(models=models, model_source="autoswitch.model")
         self.last_note = None
+        self.last_switch_note = None
         before = self._active_number(sw)
         if not self._guard(lambda: sw.switch(**kwargs)):
             return False
         after = self._active_number(sw)
         self.last_switch_changed = before is None or after != before
         if self.last_switch_changed:
-            self._notified_switch(spec)
+            self._notified_switch(spec, sw)
         else:
             self.last_note = f"{spec.label}: already on the best account ({after})"
         return self._done(provider_id)
 
-    def _notified_switch(self, spec) -> None:
+    def _notified_switch(self, spec, sw=None) -> None:
         title = "Account switched" if spec.id == "claude" else f"{spec.label} account switched"
-        self.notify(APP, title, _restart_note(spec))
+        note = _restart_note(spec, sw)
+        # Codex's note says whether its background server was restarted.
+        self.last_switch_note = note if spec.id == "codex" else None
+        self.notify(APP, title, note)
 
     def set_disabled(self, provider_id: str, number: int, disabled: bool) -> bool:
         spec = self.providers.get(provider_id)

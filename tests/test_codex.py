@@ -764,6 +764,7 @@ def test_plain_rotation_does_not_collect_usage(strategy_accounts, monkeypatch):
     assert instance.switch(json_output=True) == {
         "switched": True, "from": {"number": 1, "email": ""},
         "to": {"number": 2, "email": "2@example.com"}, "reason": "requested",
+        "daemon": "not-running", "note": codex._codex_restart_hint("not-running"),
     }
 
 

@@ -134,7 +134,8 @@ def test_rotate_matches_cli(menu, pid, strategy, monkeypatch):
     reply, calls = menu({"action": "rotate", "provider": pid, "strategy": strategy})
     assert reply["ok"] and calls == expected and calls[0][1]["strategy"] == strategy
     assert reply["restart"] is PROVIDERS[pid].capabilities.restart_after_switch
-    assert "note" not in reply
+    # Codex's note says whether its background server was restarted.
+    assert ("note" in reply) is (pid == "codex")
 
 
 @pytest.mark.parametrize("pid", ["claude", "codex"])
