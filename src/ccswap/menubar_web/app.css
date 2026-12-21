@@ -1,10 +1,10 @@
 :root {
-  /* Graphite: solid surfaces, no translucency or tint; colour only in logos, rings and the card edge */
-  --bg: #17171A;
-  --card: #222226; --card-line: rgba(255,255,255,.07); --glass: rgba(255,255,255,.06);
-  --text: #f5f5f7; --muted: rgba(235,235,245,.6); --track: rgba(255,255,255,.14);
-  --ok: #3DDC74; --warn: #FFB020; --bad: #FF5A4F; --tipbg: rgba(18,18,24,.92);
-  --claude: #D97757; --codex: #6C74FF; --agy: #7FA8FF; --neutral: #9a9aa6;
+  /* Dark: zinc neutrals, status colours softened to sit on them, ok green is the logo's mint family */
+  --bg: #18181B;
+  --card: #232326; --card-line: rgba(255,255,255,.07); --glass: rgba(255,255,255,.05);
+  --text: #ECECEE; --muted: #A1A1AA; --track: rgba(255,255,255,.10);
+  --ok: #5FD49A; --warn: #F5B041; --bad: #F2727A; --tipbg: rgba(18,18,24,.92);
+  --claude: #D97757; --codex: #6C74FF; --agy: #7FA8FF; --neutral: #8B8B94;
 }
 @media (prefers-color-scheme: light) {
   :root { --bg: #F2F2F4; --card: #FFFFFF; --card-line: rgba(0,0,0,.07);
@@ -13,8 +13,8 @@
 }
 /* Translucent (default): the popover's own macOS material shows through the transparent web view,
    and surfaces are tints over it. Solid keeps the graphite colours above (menubar.background). */
-:root[data-bg="translucent"] { --bg: transparent; --card: rgba(255,255,255,.07); --card-line: rgba(255,255,255,.08);
-  --glass: rgba(255,255,255,.07); --track: rgba(255,255,255,.16); --segsel: rgba(255,255,255,.2); }
+:root[data-bg="translucent"] { --bg: transparent; --card: rgba(255,255,255,.05); --card-line: rgba(255,255,255,.075);
+  --glass: rgba(255,255,255,.06); --track: rgba(255,255,255,.11); --segsel: rgba(255,255,255,.14); }
 @media (prefers-color-scheme: light) {
   :root[data-bg="translucent"] { --card: rgba(255,255,255,.6); --card-line: rgba(0,0,0,.07);
     --glass: rgba(0,0,0,.05); --track: rgba(0,0,0,.09); --segsel: #fff; }
@@ -134,6 +134,10 @@ footer span { flex: 1; }
 .actions { display: flex; gap: 6px; flex-wrap: wrap; margin-top: 8px; }
 .note { color: var(--warn); font-size: 11px; } .err { color: var(--bad); }
 .muted { color: var(--muted); font-size: 11px; }
+/* a tab's loose lines (use plan, login and account notes) keep the card gap before the next card */
+#view > div > :is(.muted, .note, .row) + .card { margin-top: 10px; }
+/* window rows inside a card: the card's padding is the top and bottom gap */
+.card > .win:first-child { margin-top: 0; } .card > .win:last-child { margin-bottom: 0; }
 .set { display: flex; align-items: center; justify-content: space-between; gap: 10px; padding: 8px 0; min-height: 36px; }
 .set + .set { border-top: 1px solid var(--card-line); }
 .card > .set:first-child { padding-top: 0; } .card > .set:last-child { padding-bottom: 0; } /* the card already pads */
@@ -143,7 +147,6 @@ footer span { flex: 1; }
 .seg button { border-radius: 6px; color: var(--muted); }
 .seg button.sel { background: var(--segsel, var(--glass)); color: var(--text); font-weight: 600;
   box-shadow: 0 1px 2px rgba(0,0,0,.18), 0 0 0 .5px var(--card-line); }
-.quota-labels button.sel { background: var(--text); color: var(--bg); }
 .seg img { width: 11px; height: 11px; }
 .seg.full img { width: 14px; height: 14px; }
 .seg.full { width: 100%; } .seg.full button { flex: 1; justify-content: center; }
@@ -154,7 +157,8 @@ footer span { flex: 1; }
 select, input { font: inherit; color: inherit; background: var(--glass); border: 1px solid var(--card-line); border-radius: 6px;
   padding: 3px 6px; -webkit-user-select: text; }
 input[type=range] { flex: 1; padding: 0; accent-color: var(--ok); min-width: 80px; }
-.logline { font-size: 11px; color: var(--muted); padding: 1px 0; }
+.logline { display: flex; justify-content: space-between; gap: 8px; font-size: 12px; padding: 6px 0; font-variant-numeric: tabular-nums; }
+.logline + .logline { border-top: 1px solid var(--card-line); }
 
 .acctwrap { display: block; width: 100%; }
 .acctwrap .actions { align-items: center; }
@@ -190,4 +194,65 @@ img[data-p="opencode-ultra"] { transform: scale(.9); border-radius: 22%; } /* a 
 }
 @media (prefers-contrast: more) and (prefers-color-scheme: light) {
   :root, :root[data-bg="translucent"] { --card-line: rgba(0,0,0,.3); --muted: rgba(60,60,67,.9); --track: rgba(0,0,0,.25); }
+}
+/* provider tab: one Usage card split by dividers, card headers, compact account actions */
+.cardhead { display: flex; align-items: center; gap: 8px; min-height: 28px; }
+.cardhead .title { font-size: 13px; }
+.card > .cardhead + * { margin-top: 8px; }
+.usage .who { display: flex; align-items: center; gap: 8px; min-height: 22px; }
+.usage .who .em { flex: 1; min-width: 0; font-weight: 600; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.usage > .note, .usage > .muted { margin-top: 2px; }
+.usage > .blk, .usage > .win { border-top: 1px solid var(--card-line); margin: 10px 0 0; padding-top: 10px; }
+.usage > .win:last-child { margin-bottom: 0; }
+.blk .name small { font-size: 11px; font-weight: 500; color: var(--muted); margin-left: 6px; }
+.herobar { margin: 8px 0 6px; }
+.accounts .acctwrap { padding: 2px 0; }
+.accounts .acct { margin-top: 6px; min-height: 26px; }
+.accounts .actions { margin-top: 6px; }
+.acctwrap .btn { padding: 2px 9px; font-size: 11px; border-radius: 7px; }
+.set .tx > span { font-size: 13px; }
+.accounts > .cardhead + .acctwrap > .acct { margin-top: 0; }
+/* --- revamp: provider tab --- */
+.ptab > .card { margin-bottom: 12px; }
+.secthead { display: flex; align-items: center; justify-content: space-between; margin: 2px 0 5px 4px; }
+.secthead .sect { margin: 0; } .secthead .btn { padding: 2px 10px; font-size: 11px; }
+.idcard .head { gap: 12px; }
+.ltile.lg { width: 40px; height: 40px; border-radius: 11px; } .ltile.lg img { width: 22px; height: 22px; }
+.idcard .name { font-size: 15px; }
+.idcard .who { display: flex; align-items: center; gap: 6px; min-width: 0; margin-top: 2px; }
+.idcard .who .em { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: 12px; }
+.idcard .sub { margin-top: 2px; }
+.idcard > .err, .idcard > .note, .idcard > .muted, .idcard > .actions { margin-top: 8px; }
+.idcard .idauto { border-top: 1px solid var(--card-line); margin-top: 12px; padding: 10px 0 0; min-height: 0; }
+.usage > .win { border-top: 0; margin: 0; padding: 0; }
+.usage > .win + .win { border-top: 1px solid var(--card-line); margin-top: 10px; padding-top: 10px; }
+.win .l .n small { font-size: 11px; }
+.accounts { padding: 4px 12px; }
+.accounts .acctwrap { padding: 8px 0; }
+.accounts .acctwrap + .acctwrap { border-top: 1px solid var(--card-line); margin-top: 0; padding-top: 8px; }
+.accounts .acct { margin: 0; min-height: 30px; gap: 10px; }
+.accounts .acct .who { flex: 1; min-width: 0; display: flex; flex-direction: column; }
+.accounts .acct .who .em { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-weight: 500; }
+.accounts .acct .who .muted { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: 10.5px; }
+.accounts .acctwrap.off { opacity: .6; }
+.accounts > .menu { margin: 8px 0 4px; }
+.accounts .acctwrap > .menu { margin: 8px 0 0 36px; }
+.avatar { width: 26px; height: 26px; border-radius: 50%; display: grid; place-items: center; flex: none; color: #fff;
+  font-size: 12px; font-weight: 600; }
+.ib.more { width: 24px; height: 24px; border-radius: 7px; background: transparent; border-color: transparent; }
+.ib.more:hover, .ib.more.sel { background: var(--glass); border-color: var(--card-line); }
+.ib.more svg { width: 15px; height: 15px; stroke-width: 2.4; }
+.menu .choice.bad { color: var(--bad); }
+.menu .choice { width: 100%; }
+/* --- revamp: settings rows lead with a tinted icon tile --- */
+.set { gap: 10px; }
+.sico { width: 22px; height: 22px; border-radius: 6px; display: grid; place-items: center; flex: none; align-self: center; }
+.sico svg { width: 13px; height: 13px; fill: none; stroke: #fff; stroke-width: 2.2; stroke-linecap: round; stroke-linejoin: round; }
+.sico.logo { background: var(--glass); border: 1px solid var(--card-line); } .sico.logo img { width: 13px; height: 13px; }
+.set.col { display: flex; flex-wrap: wrap; } .set.col .tx { margin-bottom: 0; }
+.set.col > .seg { flex-basis: 100%; margin-top: 8px; }
+/* dark: a tinted primary button, so the one green fill doesn't outshout the gauges */
+@media (prefers-color-scheme: dark) {
+  button.on { background: rgba(95,212,154,.16); color: #7EE2B0; border-color: rgba(95,212,154,.32); }
+  .sw[aria-checked=true] { background: #3FB67D; }
 }

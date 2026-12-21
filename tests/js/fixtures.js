@@ -21,7 +21,7 @@ function payload() {
     settings: { style: "popover", background: "translucent", titleProvider: "auto", titlePct: "both", showAccountName: false,
       titleScoped: false, refreshInterval: 60, launchAtLogin: "off", threshold: 90, strategy: "consume-first",
       claudeIntegrations: { statusline: true, mod: false } },
-    history: ["2026-01-01 a@example.com -> b@example.com"],
+    history: ["3 → 1   2026-06-27 02:06"],
     providers: [
       { id: "claude", label: "Claude Code", schemaVersion: 1, error: null, refreshing: false, addToken: true,
         capabilities: caps({ strategies: ["best", "next-available", "consume-first"], disable: true }),

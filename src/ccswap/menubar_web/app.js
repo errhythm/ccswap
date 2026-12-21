@@ -21,7 +21,8 @@
   let tab = "overview"; // "overview" | "settings" | provider id
   let pending = null; // {key}: switch awaiting a second click
   let tokenOpen = false; // the add-token form, opened from the Add menu
-  let addOpen = false; // the Add menu on the Other accounts card
+  let addOpen = false; // the Add menu on the Accounts card
+  let moreOpen = null; // "provider:number" whose ⋯ menu is open
   const chosen = {}; // provider id -> strategy picked on its Switch card
   let note = null; // {text, until}: reply note (restart hint, errors)
   let dirty = false;
@@ -76,7 +77,25 @@
     settings: [["path", { d: "M4 7h9M17 7h3M4 17h3M11 17h9" }], ["circle", { cx: 15, cy: 7, r: 2 }], ["circle", { cx: 9, cy: 17, r: 2 }]],
     power: [["path", { d: "M12 3v8M7 6.3a8 8 0 1 0 10 0" }]],
     chevron: [["path", { d: "M9 6l6 6-6 6" }]],
+    more: [["circle", { cx: 5, cy: 12, r: 1.2 }], ["circle", { cx: 12, cy: 12, r: 1.2 }], ["circle", { cx: 19, cy: 12, r: 1.2 }]],
+    gauge: [["path", { d: "M3.5 18a9 9 0 1 1 17 0" }], ["path", { d: "M12 14l4-4" }]],
+    tag: [["path", { d: "M3 12V4h8l9 9-8 8z" }], ["circle", { cx: 7.5, cy: 7.5, r: 1 }]],
+    clock: [["circle", { cx: 12, cy: 12, r: 9 }], ["path", { d: "M12 7v5l3 2" }]],
+    layout: [["rect", { x: 3, y: 4, width: 18, height: 16, rx: 2 }], ["path", { d: "M3 9h18" }]],
+    layers: [["path", { d: "M12 3l9 5-9 5-9-5z" }], ["path", { d: "M3 13l9 5 9-5" }]],
+    terminal: [["path", { d: "M5 8l4 4-4 4M12 16h7" }]],
+    plug: [["rect", { x: 4, y: 4, width: 16, height: 16, rx: 3 }], ["path", { d: "M9 12h6M12 9v6" }]],
+    bar: [["rect", { x: 3, y: 4, width: 18, height: 5, rx: 1.5 }], ["path", { d: "M7 14h10M9 18h6" }]],
+    percent: [["path", { d: "M19 5L5 19" }], ["circle", { cx: 6.5, cy: 6.5, r: 2.5 }], ["circle", { cx: 17.5, cy: 17.5, r: 2.5 }]],
+    user: [["circle", { cx: 12, cy: 8, r: 4 }], ["path", { d: "M4 20a8 8 0 0 1 16 0" }]],
+    cube: [["path", { d: "M12 3l8 4.5v9L12 21l-8-4.5v-9z" }], ["path", { d: "M12 12l8-4.5M12 12v9M12 12L4 7.5" }]],
+    target: [["circle", { cx: 12, cy: 12, r: 9 }], ["circle", { cx: 12, cy: 12, r: 5 }], ["circle", { cx: 12, cy: 12, r: 1 }]],
+    history: [["path", { d: "M3 12a9 9 0 1 0 3-6.7M3 4v5h5" }], ["path", { d: "M12 8v4l3 2" }]],
   };
+  // Settings rows lead with a tinted tile, like System Settings; the colour only tells rows apart.
+  const TINT = { gauge: "#0A84FF", tag: "#5E5CE6", clock: "#FF9F0A", power: "#30D158", layout: "#40C8E0", layers: "#BF5AF2",
+    terminal: "#8E8E93", plug: "#D97757", bar: "#0A84FF", percent: "#FF375F", user: "#30D158", cube: "#5E5CE6",
+    target: "#FF453A", history: "#8E8E93" };
   const icon = (name) => svg("svg", { viewBox: "0 0 24 24" }, ...ICONS[name].map(([t, a]) => svg(t, a)));
 
   const level = (pct) => (pct >= 90 ? "bad" : pct >= 70 ? "warn" : "ok");
@@ -309,16 +328,6 @@
     return text && h("div", { class: "muted", text });
   }
 
-  // An account row in a provider's tab: email and its bars, then its actions.
-  function otherRow(prov, acct) {
-    const caps = prov.capabilities;
-    const email = h("span", { class: "em", title: label(acct), text: label(acct) + (acct.disabled ? " (disabled)" : "") });
-    return h("div", { class: "acctwrap" }, h("div", { class: "acct" }, email, miniBars(acct)), spendLine(acct), useLine(acct),
-      h("div", { class: "actions" }, h("span", { class: "spacer" }), switchButton(prov, acct),
-        caps.disable ? actBtn(acct.disabled ? "Enable" : "Disable", { action: "toggleDisabled", provider: prov.id, number: acct.number, disabled: !acct.disabled }) : null,
-        actBtn("Remove", { action: "remove", provider: prov.id, number: acct.number })));
-  }
-
   function autoOn(prov) { return !!(prov.autoSwitch && prov.autoSwitch.enabled); }
   function autoChip(text, onclick, title) {
     return h(onclick ? "button" : "span", { class: "chip", onclick, title }, h("i"), text);
@@ -377,11 +386,11 @@
   // --- provider detail ---
   function winBlock(x) {
     const w = x.w;
-    const name = x.model ? x.label : kindName(x);
+    const name = x.model ? x.label : x.kind === "5h" ? "Session" : kindName(x);
     const known = typeof w.pct === "number";  // null: no reading, not 0% used
     const wrap = h("div", { class: "win " + (known ? level(w.pct) : "unknown") + (x.model ? " model" : "") },
       h("div", { class: "l" },
-        h("span", { class: "n" }, name, x.model ? h("small", { text: "per-model" }) : (x.kind === "wk" ? h("small", { text: "all models" }) : null),
+        h("span", { class: "n" }, name, x.model ? h("small", { text: "per-model" }) : h("small", { text: x.kind === "wk" ? "all models" : "5 hours" }),
           x.binding ? h("small", { text: "binding" }) : null),
         h("span", { style: "color:var(--level);font-weight:600", text: known ? quotaLabel(w.pct) : "?" })),
       bar(w.pct, w.expectedPct),
@@ -409,60 +418,58 @@
       h("button", { class: s === pick ? "sel" : "", role: "radio", "aria-checked": String(s === pick), text: (STRATEGY[s] || [s])[0],
         onclick: () => { chosen[prov.id] = s; draw(); } })));
     return h("section", { class: "card" },
-      h("div", { class: "actions" }, h("span", { class: "title", text: "Switch account" }), h("span", { class: "spacer" }),
+      h("div", { class: "cardhead" }, h("span", { class: "title", text: "Switch account" }), h("span", { class: "spacer" }),
         actBtn("Switch", { action: "rotate", provider: prov.id, strategy: pick }, "btn on")),
       seg, STRATEGY[pick] ? h("div", { class: "muted", text: STRATEGY[pick][1] }) : null);
   }
 
+  // A provider's tab, top to bottom: an identity card (logo, account, ring, auto-switch), the usage
+  // windows, the Switch card, and the Accounts list.
   function providerTab(prov) {
     const caps = prov.capabilities;
-    const wrap = accent(h("div", {}), prov.id);
-    const active = (prov.accounts || []).find((a) => a.active);
-    const ws = active ? wins(active) : [];
-    if (prov.error) wrap.append(h("div", { class: "card err", text: prov.error }));
-    const fail = failureRow(prov);
-    if (fail) wrap.append(h("div", { class: "card" }, fail));
+    const wrap = accent(h("div", { class: "ptab" }), prov.id);
+    const accts = prov.accounts || [];
+    const active = accts.find((a) => a.active);
+    const shown = rowAccount(prov);
+    const ws = shown ? wins(shown) : [];
     const plan = planOf(prov);
-    wrap.append(h("div", { class: "row phead" }, h("span", { class: "title", text: prov.label }),
-      plan ? h("span", { class: "chip plan", text: plan }) : null, h("span", { class: "spacer" }),
-      caps.autoSwitch && prov.autoSwitch
-        ? (autoOn(prov) ? autoChip("Auto on", () => post({ action: "toggleAuto", provider: prov.id, enabled: false }))
-          : h("button", { class: "chip", text: "Auto off", onclick: () => post({ action: "toggleAuto", provider: prov.id, enabled: true }) }))
-        : null));
-    if (active) {
-      const age = typeof active.usageAgeSeconds === "number" ? `checked ${dur(active.usageAgeSeconds * 1000) || "0m"} ago` : "";
-      wrap.append(h("div", { class: "row" }, h("span", { class: "em", text: label(active) + (active.disabled ? " (disabled)" : "") }),
-        h("span", { class: "chip active", text: "Active" }), h("span", { class: "muted", text: age })));
-      if (active.note) wrap.append(h("div", { class: "note", text: active.note }));
-      if (active.loginNote) wrap.append(h("div", { class: "muted", text: active.loginNote }));
-      const use = useLine(active);
-      if (use) wrap.append(use);
-      const hero = pick(ws, "5h") || pick(ws, "wk");
-      if (hero) {
-        const w = hero.w;
-        const card = h("section", { class: "card hero big " + level(w.pct) });
-        card.append(h("div", { class: "head" },
-          h("div", { class: "meta" }, h("div", { class: "name" }, hero.model ? hero.label : hero.kind === "5h" ? "Session" : "Weekly",
-            hero.binding ? h("small", { text: " binding" }) : null),
-            h("div", { class: "sub", text: hero.kind === "5h" ? "5-hour window" : "weekly window" })),
-          h("div", { class: "pct" }, `${round(displayPct(w.pct))}`, h("small", { text: "%" + quotaSuffix() }))));
-        card.append(h("div", { style: "margin:10px 0 6px" }, bar(w.pct, w.expectedPct)));
-        if (w.resetsAt) card.append(h("div", { class: "muted", text: `Resets in ${countdown(w.resetsAt)} (${clock(w.resetsAt)})` }));
-        const chip = runsOutChip(w);
-        if (chip) card.append(h("div", { class: "actions" }, chip));
-        wrap.append(card);
-      }
-      const rest = ws.filter((x) => x !== hero).sort((a, b) => (a.model - b.model) || (a.kind === b.kind ? 0 : a.kind === "wk" ? -1 : 1));
-      if (rest.length) wrap.append(h("section", { class: "card" }, ...rest.map(winBlock)));
+    const who = active ? label(active) + (active.disabled ? " (disabled)" : "")
+      : !caps.switch && accts.length ? `${accts.length} account${accts.length > 1 ? "s" : ""} · picks one per run`
+      : accts.length ? "No active account" : "No accounts yet";
+    const age = active && typeof active.usageAgeSeconds === "number" ? `Checked ${dur(active.usageAgeSeconds * 1000) || "0m"} ago` : "";
+    const use = active && useLine(active);
+    const outer = pick(ws, "wk"), inner = pick(ws, "5h");
+    const idc = h("section", { class: "card idcard" },
+      h("div", { class: "head" }, h("span", { class: "ltile lg" }, logo(prov.id)),
+        h("div", { class: "meta" },
+          h("div", { class: "name" }, h("span", { text: prov.label }), plan ? h("span", { class: "chip plan", text: plan }) : null),
+          h("div", { class: "who" }, h("span", { class: "em", title: who, text: who }), active ? h("span", { class: "chip active", text: "Active" }) : null),
+          use ? h("div", { class: "sub", text: use.textContent }) : age ? h("div", { class: "sub", text: age }) : null),
+        outer || inner ? ring(outer, inner) : null));
+    if (prov.error) idc.append(h("div", { class: "err", text: prov.error }));
+    const fail = failureRow(prov);
+    if (fail) idc.append(fail);
+    if (active && active.note) idc.append(h("div", { class: "note", text: active.note }));
+    if (active && active.loginNote) idc.append(h("div", { class: "muted", text: active.loginNote }));
+    if (caps.autoSwitch && prov.autoSwitch) {
+      const on = autoOn(prov);
+      idc.append(h("div", { class: "set idauto" }, h("div", { class: "tx" }, h("span", { text: "Auto-switch" }),
+        h("small", { text: on ? `Switches at ${thresholdLabel(thresholdPct(data.settings.threshold, remaining()))}` : "Off" })),
+        sw(on, () => post({ action: "toggleAuto", provider: prov.id, enabled: !on }), "Auto-switch")));
+    }
+    wrap.append(idc);
+    if (active && ws.length) {
+      const order = (x) => (x.model ? 2 : x.kind === "5h" ? 0 : 1);
+      wrap.append(h("div", { class: "sect", text: "Usage" }),
+        h("section", { class: "card usage" }, ...ws.slice().sort((a, b) => order(a) - order(b)).map(winBlock)));
     }
     const strategies = caps.strategies || [];
-    if (strategies.length && (prov.accounts || []).length > 1) wrap.append(switchCard(prov, strategies));
+    if (strategies.length && accts.length > 1) wrap.append(switchCard(prov, strategies));
 
-    const others = (prov.accounts || []).filter((a) => !a.active);
     const adding = busy === keyOf({ action: "addLogin", provider: prov.id }) || busy === keyOf({ action: "addToken", provider: prov.id });
     const add = h("button", { class: "btn" + (adding ? " busy" : ""), text: adding ? BUSY_TEXT.addLogin : "+ Add", disabled: !!busy,
       "aria-busy": adding ? "true" : null, "aria-expanded": String(addOpen), onclick: () => { addOpen = !addOpen; tokenOpen = false; draw(); } });
-    const oc = h("section", { class: "card" }, h("div", { class: "actions" }, h("span", { class: "sect", text: !others.length ? "Add an account" : active ? "Other accounts" : "Accounts" }), h("span", { class: "spacer" }), add));
+    const oc = h("section", { class: "card accounts" });
     if (addOpen && prov.addCommand) {
       oc.append(h("div", { class: "menu hint" }, h("span", { text: "Sign in from Terminal" }),
         h("code", { text: prov.addCommand }), h("span", { class: "muted", text: "Run it once per account." })));
@@ -473,21 +480,45 @@
         prov.addToken ? choice("Setup token or API key", "Same as ccswap add-token", () => { addOpen = false; tokenOpen = true; draw(); }) : null));
     }
     if (prov.addToken && tokenOpen) oc.append(tokenForm(prov));
-    oc.append(...others.map((a) => otherRow(prov, a)));
-    wrap.append(oc);
-
-    // Tools for the active account, under its email so it's clear which account they act on.
-    const tools = [];
-    if (prov.id === "claude") tools.push(actBtn("Refresh credentials", { action: "refreshCreds" }));
-    if (active && caps.disable) tools.push(actBtn(active.disabled ? "Enable" : "Disable", { action: "toggleDisabled", provider: prov.id, number: active.number, disabled: !active.disabled }));
-    if (active) tools.push(actBtn("Remove", { action: "remove", provider: prov.id, number: active.number }, "btn bad"));
-    if (active && tools.length) {
-      // Laid out like an Other accounts row, so the two cards read the same way.
-      wrap.append(h("section", { class: "card" }, h("div", { class: "sect", text: "Active account" }),
-        h("div", { class: "acctwrap" }, h("div", { class: "acct" }, h("span", { class: "em", title: label(active), text: label(active) + (active.disabled ? " (disabled)" : "") })),
-          h("div", { class: "actions" }, h("span", { class: "spacer" }), ...tools))));
-    }
+    const sorted = accts.slice().sort((a, b) => (b.active ? 1 : 0) - (a.active ? 1 : 0));
+    oc.append(...sorted.map((a) => accountRow(prov, a)));
+    if (!accts.length && !addOpen) oc.append(h("div", { class: "muted", text: "No accounts yet." }));
+    wrap.append(h("div", { class: "secthead" }, h("span", { class: "sect", text: "Accounts" }), add), oc);
     return wrap;
+  }
+
+  // A letter avatar; its hue comes from the email so each account keeps its colour.
+  function avatar(acct) {
+    const t = label(acct);
+    let n = 0;
+    for (const ch of t) n = (n * 31 + ch.charCodeAt(0)) % 360;
+    return h("span", { class: "avatar", style: `background:hsl(${n} 45% 42%)`, text: (t.replace(/^#/, "")[0] || "?").toUpperCase() });
+  }
+
+  // An account: avatar, email with one detail line, usage bars, Switch, and a ⋯ menu for the rest.
+  function accountRow(prov, acct) {
+    const caps = prov.capabilities;
+    const key = prov.id + ":" + acct.number;
+    const open = moreOpen === key;
+    const spend = spendLine(acct);
+    const use = useLine(acct);
+    const detail = acct.active ? (use ? use.textContent : "In use") : spend ? spend.textContent : use ? use.textContent : "";
+    const more = h("button", { class: "ib more" + (open ? " sel" : ""), title: "More actions", "aria-label": "More actions",
+      "aria-expanded": String(open), onclick: (e) => { e.stopPropagation(); moreOpen = open ? null : key; draw(); } }, icon("more"));
+    const row = h("div", { class: "acctwrap" + (acct.disabled ? " off" : "") },
+      h("div", { class: "acct" }, avatar(acct),
+        h("div", { class: "who" }, h("span", { class: "em", title: label(acct), text: label(acct) + (acct.disabled ? " (disabled)" : "") }),
+          detail ? h("span", { class: "muted", text: detail }) : null),
+        acct.active ? h("span", { class: "chip active", text: "Active" }) : miniBars(acct),
+        switchButton(prov, acct), more));
+    if (open) {
+      const items = [];
+      if (acct.active && prov.id === "claude") items.push(actBtn("Refresh credentials", { action: "refreshCreds" }, "choice"));
+      if (caps.disable) items.push(actBtn(acct.disabled ? "Enable" : "Disable", { action: "toggleDisabled", provider: prov.id, number: acct.number, disabled: !acct.disabled }, "choice"));
+      items.push(actBtn("Remove", { action: "remove", provider: prov.id, number: acct.number }, "choice bad"));
+      row.append(h("div", { class: "menu" }, ...items));
+    }
+    return row;
   }
 
   // Same as `ccswap add-token [TOKEN] [--email]`: the token is required, the email only labels it.
@@ -510,8 +541,11 @@
   }
 
   // --- settings ---
-  function setRow(text, sub, control, stacked) {
-    return h("div", { class: "set" + (stacked ? " col" : "") },
+  // ic: an ICONS name (tinted tile) or { logo: providerId }
+  function setRow(text, sub, control, stacked, ic) {
+    const lead = !ic ? null : ic.logo ? h("span", { class: "sico logo", "aria-hidden": "true" }, logo(ic.logo))
+      : h("span", { class: "sico", style: `background:${TINT[ic]}`, "aria-hidden": "true" }, icon(ic));
+    return h("div", { class: "set" + (stacked ? " col" : "") }, lead,
       h("div", { class: "tx" }, h("span", { text }), sub ? h("small", { text: sub }) : null), control);
   }
   function sw(on, onclick, label) {
@@ -522,10 +556,10 @@
       h("button", { class: v === current ? "sel" : "", "aria-pressed": String(v === current), "aria-label": name, title: name,
         onclick: () => onpick(v) }, id ? logo(id) : null, text)));
   }
-  function selectRow(text, options, current, action) {
+  function selectRow(text, options, current, action, ic) {
     const sel = h("select", {}, options.map(([v, l]) => h("option", { value: v, text: l, selected: v === current })));
     sel.addEventListener("change", () => post({ action, value: Number(sel.value) }));
-    return setRow(text, null, sel);
+    return setRow(text, null, sel, false, ic);
   }
   function group(title, ...rows) {
     return h("div", {}, h("div", { class: "sect", text: title }), h("section", { class: "card" }, ...rows));
@@ -540,32 +574,33 @@
     const iv = REFRESH.includes(s.refreshInterval) ? REFRESH : REFRESH.concat(s.refreshInterval).sort((a, b) => a - b);
     wrap.append(group("General",
       setRow("Quota display", null, seg([["used", "Count up"], ["remaining", "Count down"]], s.quotaDisplay || "used",
-        (v) => post({ action: "setQuotaDisplay", value: v }))),
+        (v) => post({ action: "setQuotaDisplay", value: v })), false, "gauge"),
       setRow("Quota labels", "Add the word after the percentage", h("div", { class: "seg quota-labels", role: "group", "aria-label": "Quota labels" },
         ["used", "left"].map((word) => {
           const on = showLabel(word);
           return h("button", { class: on ? "sel" : "", text: word === "left" ? "Left" : "Used", "aria-pressed": String(on),
             onclick: () => post({ action: "toggleQuotaLabel", value: word }) });
-        }))),
-      selectRow("Refresh every", iv.map((v) => [v, `${v} s`]), s.refreshInterval, "setInterval"),
+        })), false, "tag"),
+      selectRow("Refresh every", iv.map((v) => [v, `${v} s`]), s.refreshInterval, "setInterval", "clock"),
       setRow("Launch at login", s.launchAtLogin === "requiresApproval" ? "Allow ccswap in System Settings › General › Login Items." : null,
-        sw(launchAtLogin, () => post({ action: "setLaunchAtLogin", value: !launchAtLogin }), "Launch at login")),
-      setRow("Style", null, seg([["popover", "Popover"], ["classic", "Classic"]], s.style, (v) => post({ action: "setStyle", value: v }))),
+        sw(launchAtLogin, () => post({ action: "setLaunchAtLogin", value: !launchAtLogin }), "Launch at login"), false, "power"),
+      setRow("Style", null, seg([["popover", "Popover"], ["classic", "Classic"]], s.style, (v) => post({ action: "setStyle", value: v })), false, "layout"),
       setRow("Background", null, seg([["translucent", "Translucent"], ["solid", "Solid"]], s.background === "solid" ? "solid" : "translucent",
-        (v) => post({ action: "setBackground", value: v }))),
-      ...Object.keys(ci).map((key) => setRow(names[key] || `Claude ${key}`, null, sw(ci[key], () => post({ action: "toggleIntegration", key }))))));
+        (v) => post({ action: "setBackground", value: v })), false, "layers"),
+      ...Object.keys(ci).map((key) => setRow(names[key] || `Claude ${key}`, null, sw(ci[key], () => post({ action: "toggleIntegration", key })),
+        false, key === "statusline" ? "terminal" : "plug"))));
     wrap.append(group("Menu bar title",
       setRow("Show", "Auto follows the account closest to its limit",
         seg([["auto", "Auto"]].concat(data.providers.map((p) => [p.id, null, p.id, p.label])), data.title.setting,
-          (v) => post({ action: "setTitleProvider", value: v }), true), true),
+          (v) => post({ action: "setTitleProvider", value: v }), true), true, "bar"),
       setRow("Percentages", null, seg(TITLE_PCT.map((v) => [v, v === "both" ? "Both" : v === "off" ? "Off" : v]), s.titlePct,
-        (v) => post({ action: "setTitlePct", value: v }))),
-      setRow("Account name", null, sw(s.showAccountName, () => post({ action: "toggleName", value: !s.showAccountName }))),
-      setRow("Per-model limits", "e.g. Fable", sw(s.titleScoped, () => post({ action: "toggleScoped", value: !s.titleScoped })))));
+        (v) => post({ action: "setTitlePct", value: v })), false, "percent"),
+      setRow("Account name", null, sw(s.showAccountName, () => post({ action: "toggleName", value: !s.showAccountName })), false, "user"),
+      setRow("Per-model limits", "e.g. Fable", sw(s.titleScoped, () => post({ action: "toggleScoped", value: !s.titleScoped })), false, "cube")));
     const capable = data.providers.filter((x) => x.capabilities.autoSwitch && x.autoSwitch);
     wrap.append(group("Auto-switch",
       ...capable.map((p) => setRow(p.label, null, sw(p.autoSwitch.enabled,
-        () => post({ action: "toggleAuto", provider: p.id, enabled: !p.autoSwitch.enabled })))),
+        () => post({ action: "toggleAuto", provider: p.id, enabled: !p.autoSwitch.enabled })), false, { logo: p.id })),
       (() => {
         const left = remaining();
         const value = thresholdPct(s.threshold, left);
@@ -578,10 +613,15 @@
           rng.setAttribute("aria-valuetext", out.textContent);
         });
         rng.addEventListener("change", () => post({ action: "setThreshold", value: thresholdPct(Number(rng.value), left) }));
-        return setRow("Switch at", null, h("div", { class: "row" }, rng, out));
+        return setRow("Switch at", null, h("div", { class: "row" }, rng, out), false, "target");
       })()));
     const lines = Array.isArray(data.history) ? data.history : [];
-    wrap.append(group("Switch history", ...lines.map((l) => h("div", { class: "logline", text: l })),
+    const histRow = (l) => {
+      const m = /^(\S+) → (\S+)\s{2,}(.+)$/.exec(l); // menubar.parse_switch_history: "3 → 1   2026-06-27 02:06"
+      return m ? h("div", { class: "logline" }, h("span", { text: `#${m[1]} → #${m[2]}` }), h("span", { class: "muted", text: m[3] }))
+        : h("div", { class: "logline", text: l });
+    };
+    wrap.append(group("Switch history", ...lines.map(histRow),
       lines.length ? null : h("div", { class: "muted", text: "No switches logged yet" }),
       h("div", { class: "actions" }, h("button", { class: "btn", text: "Open log", onclick: () => post({ action: "openLog" }) }))));
     return wrap;
@@ -688,6 +728,7 @@
       // refused because another action is still running: that one's reply clears busy
       if (r.busy) { note = { text: r.error || "Another action is still running", bad: true, until: Date.now() + 5000 }; if (!editing()) draw(); return; }
       busy = null;
+      moreOpen = null;
       clearTimeout(busyTimer);
       if (r.note && r.ok) note = { text: r.note, until: Date.now() + 8000 };
       else if (r.restart && r.ok) note = { text: "Restart running sessions to use the new account.", until: Date.now() + 8000 };
