@@ -62,7 +62,7 @@ For personal Google Antigravity accounts, sign in with `agy`, then run `ccswap a
 
 For OpenCode with several personal Google AI Ultra accounts, run `ccswap opencode-ultra login` once per account. Each account gets its own isolated OpenCode data directory, and `ccswap opencode-ultra run --auto-pick -- <args>` launches OpenCode on one that has not hit its monthly 402. [OpenCode Ultra accounts](docs/opencode-ultra.md)
 
-You usually don't need to restart Claude Code after a switch. Codex always needs one. See [restarts](https://github.com/errhythm/ccswap/blob/main/docs/how-it-works.md#restarts-and-session-behavior).
+You usually don't need to restart Claude Code after a switch. Running Codex sessions do; ccswap restarts Codex's background server for you when none is running. See [restarts](https://github.com/errhythm/ccswap/blob/main/docs/how-it-works.md#restarts-and-session-behavior).
 
 ## Common tasks
 

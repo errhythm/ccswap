@@ -103,16 +103,17 @@ def _engine_class(provider_id: str):
     return None
 
 
-def _restart_note(spec, switcher=None) -> str:
-    """What to tell the user after a switch of this provider."""
+def _restart_note(spec, daemon: str | None = None) -> str:
+    """What to tell the user after a switch of this provider.
+
+    ``daemon`` is what happened to Codex's background server on this switch.
+    """
     if spec.id == "claude":
         return CLAUDE_RESTART_NOTE
     if spec.id == "codex":
         from ccswap.codex import _codex_restart_hint
 
-        # What the switch did with Codex's background server, when known.
-        outcome = getattr(switcher, "last_daemon_outcome", None)
-        return _codex_restart_hint(outcome if isinstance(outcome, str) else None)
+        return _codex_restart_hint(daemon)
     return f"Restart existing {spec.label} sessions to use the selected account."
 
 
@@ -125,6 +126,12 @@ class _Capture:
     def take(self, **kwargs):
         self.raw = self.source.take(**kwargs)
         return self.raw
+
+
+def _keep(into: dict, result) -> None:
+    """Copy a switcher's result dict (Codex reports its daemon outcome there)."""
+    if isinstance(result, dict):
+        into.update(result)
 
 
 def _spawn(fn, *args) -> threading.Thread:
@@ -759,9 +766,14 @@ class MenuBarController:
         spec = self.providers.get(provider_id)
         sw = self._usable(provider_id, spec and spec.capabilities.switch)
         self.last_switch_note = None
-        if sw is None or not self._guard(lambda: sw.switch_to(str(number))):
+        if sw is None:
             return False
-        self._notified_switch(spec, sw)
+        # Codex's background-server reload can take a minute: not on this thread.
+        kwargs = {"reload_daemon": False} if spec.id == "codex" else {}
+        result: dict = {}
+        if not self._guard(lambda: _keep(result, sw.switch_to(str(number), **kwargs))):
+            return False
+        self._notified_switch(spec, sw, result)
         return self._done(provider_id)
 
     def rotate(self, provider_id: str, strategy: str | None) -> bool:
@@ -779,25 +791,46 @@ class MenuBarController:
             models = parse_model_names(load_settings(self.backup_root).model)
             if models:
                 kwargs.update(models=models, model_source="autoswitch.model")
+        if provider_id == "codex":
+            kwargs["reload_daemon"] = False  # reloaded off this thread, below
         self.last_note = None
         self.last_switch_note = None
         before = self._active_number(sw)
-        if not self._guard(lambda: sw.switch(**kwargs)):
+        result: dict = {}
+        if not self._guard(lambda: _keep(result, sw.switch(**kwargs))):
             return False
         after = self._active_number(sw)
         self.last_switch_changed = before is None or after != before
         if self.last_switch_changed:
-            self._notified_switch(spec, sw)
+            self._notified_switch(spec, sw, result)
         else:
             self.last_note = f"{spec.label}: already on the best account ({after})"
         return self._done(provider_id)
 
-    def _notified_switch(self, spec, sw=None) -> None:
+    def _notified_switch(self, spec, sw=None, result: dict | None = None) -> None:
         title = "Account switched" if spec.id == "claude" else f"{spec.label} account switched"
-        note = _restart_note(spec, sw)
-        # Codex's note says whether its background server was restarted.
-        self.last_switch_note = note if spec.id == "codex" else None
-        self.notify(APP, title, note)
+        daemon = (result or {}).get("daemon")
+        if spec.id != "codex" or daemon is None:
+            self.notify(APP, title, _restart_note(spec))
+            return
+        from ccswap.codex_daemon import PENDING
+
+        # The popover reply says the reload is under way; the notification
+        # reports how it went, from this switch's own result.
+        self.last_switch_note = _restart_note(spec, daemon)
+        if daemon != PENDING:
+            self.notify(APP, title, self.last_switch_note)
+            return
+        self._track(self._spawn(self._reload_codex_daemon, sw, title))
+
+    def _reload_codex_daemon(self, sw, title: str) -> None:  # worker thread
+        from ccswap.codex_daemon import UNKNOWN, reload_after_switch
+
+        try:
+            daemon = reload_after_switch(sw.codex_home)
+        except Exception:  # never let a worker die silently
+            daemon = UNKNOWN
+        self.notify(APP, title, _restart_note(self.providers["codex"], daemon))
 
     def set_disabled(self, provider_id: str, number: int, disabled: bool) -> bool:
         spec = self.providers.get(provider_id)

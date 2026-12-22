@@ -1537,7 +1537,8 @@ def _codex_command(argv: list[str]) -> None:
         help="Switch Codex accounts when the active quota nears its limit",
         description=(
             "Watch Codex subscription usage and select a better saved account. "
-            "A running Codex session must be restarted after a switch."
+            "A Codex session already running must be restarted after a switch; "
+            "Codex's background server is restarted when none is running."
         ),
     )
     auto.add_argument("--once", action="store_true", help="Evaluate once and exit")

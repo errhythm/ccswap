@@ -160,12 +160,36 @@ def test_missing_codex_cli_without_a_socket_means_no_server(monkeypatch, tmp_pat
 
 
 @pytest.mark.real_codex_daemon
-def test_missing_codex_cli_beside_a_socket_is_unknown(monkeypatch, tmp_path):
+def test_missing_codex_cli_beside_a_socket_has_its_own_outcome(monkeypatch, tmp_path):
     monkeypatch.setattr(cd.shutil, "which", lambda name: None)
     sock = cd._control_socket(tmp_path)
     sock.parent.mkdir(parents=True)
     sock.symlink_to(tmp_path / "gone")
-    assert cd.reload_after_switch(tmp_path) == cd.UNKNOWN
+    assert cd.reload_after_switch(tmp_path) == cd.NO_CLI
+    hint = codex._codex_restart_hint(cd.NO_CLI)
+    assert "Couldn't find the codex command" in hint and cd.RESTART_COMMAND not in hint
+
+
+# Codex 0.179's answers, from a throwaway CODEX_HOME.
+NOT_LISTENING = ("Error: failed to connect to /tmp/h/app-server-control/app-server-control.sock"
+                 "\n\nCaused by:\n    No such file or directory (os error 2)\n")
+
+
+@pytest.mark.parametrize("completed,expected", [
+    (_status("running"), True),
+    (_status("stopped"), False),
+    (_status("starting"), None),
+    (CompletedProcess([], 1, stdout="", stderr=NOT_LISTENING), False),
+    (CompletedProcess([], 1, stdout="", stderr=NOT_LISTENING.replace(
+        "No such file or directory (os error 2)", "Connection refused (os error 61)")), False),
+    (CompletedProcess([], 2, stdout="", stderr="error: unrecognized subcommand 'daemon'\n"), False),
+    (CompletedProcess([], 1, stdout="", stderr="Error: permission denied\n"), None),
+    (CompletedProcess([], 0, stdout="garbage", stderr=""), None),
+], ids=["running", "stopped", "other-status", "no-socket", "stale-socket", "old-cli",
+        "other-error", "no-json"])
+def test_daemon_running_says_no_only_when_there_is_no_server(monkeypatch, completed, expected):
+    monkeypatch.setattr(cd.spawn, "run", lambda cmd, **_: completed)
+    assert cd.daemon_running("/bin/codex") is expected
 
 
 def test_launchd_path_falls_back_to_the_managed_cli(monkeypatch, tmp_path):
@@ -222,20 +246,31 @@ def test_accepted_connection_is_a_client(monkeypatch, tmp_path):
 def test_no_listener_or_failed_lsof_is_unknown(monkeypatch, tmp_path):
     _lsof(monkeypatch, tmp_path, "p4242\nf7\nn->0x1\n")
     assert cd.clients_connected(tmp_path, 4242) is None
+
+    def no_lsof(cmd, **_):
+        raise FileNotFoundError("lsof")
+
+    for platform in ("linux", "darwin"):
+        monkeypatch.setattr(cd.sys, "platform", platform)
+        monkeypatch.setattr(cd.subprocess, "run", no_lsof)
+        assert cd.clients_connected(tmp_path, 4242) is None
     monkeypatch.setattr(cd.subprocess, "run",
                         lambda cmd, **_: CompletedProcess(cmd, 1, stdout=""))
     assert cd.clients_connected(tmp_path, 4242) is None
 
 
-def test_restart_environment_drops_codex_helper_dirs(monkeypatch, tmp_path):
-    helper = tmp_path / "tmp/arg0-macos/codex-arg0abc"
+def test_restart_environment_drops_only_codex_helper_dirs(monkeypatch, tmp_path):
+    arg0 = tmp_path / "tmp/arg0-macos/codex-arg0abc"
+    tools = tmp_path / "packages/standalone/releases/0.179.0-aarch64-apple-darwin/codex-path"
+    mine = tmp_path / "bin"
     monkeypatch.setattr(cd, "_process_environment", lambda pid: {
         "HOME": "/home/me",
-        "PATH": os.pathsep.join([str(helper), "/opt/bin", "/usr/bin"]),
+        "PATH": os.pathsep.join([str(arg0), str(tools), str(mine), "/opt/bin", "/usr/bin"]),
     })
     monkeypatch.delenv("CODEX_HOME", raising=False)
     env = cd._restart_environment(tmp_path, 4242)
-    assert env == {"HOME": "/home/me", "PATH": os.pathsep.join(["/opt/bin", "/usr/bin"])}
+    assert env == {"HOME": "/home/me",
+                   "PATH": os.pathsep.join([str(mine), "/opt/bin", "/usr/bin"])}
 
     monkeypatch.setenv("CODEX_HOME", str(tmp_path))
     assert cd._restart_environment(tmp_path, 4242)["CODEX_HOME"] == str(tmp_path)
@@ -295,8 +330,21 @@ def test_switch_reloads_the_server_after_writing_the_login(
     assert seen == [(home, _auth("one@example.com", "account-one"))]
     assert result["daemon"] == outcome
     assert text in result["note"]
-    assert instance.last_daemon_outcome == outcome
-    assert text in capsys.readouterr().out
+    out = capsys.readouterr().out
+    # Said before the (possibly slow) checks start, then the outcome.
+    assert out.index("Switched to Codex Account 1") < out.index("Checking Codex's background server")
+    assert text in out
+
+
+def test_switch_can_leave_the_reload_to_the_caller(two_accounts, monkeypatch):
+    instance, _home = two_accounts
+    monkeypatch.setattr(cd, "reload_after_switch",
+                        lambda codex_home=None: pytest.fail("caller reloads it"))
+
+    result = instance.switch(json_output=True, reload_daemon=False)
+
+    assert result["switched"] and result["daemon"] == cd.PENDING
+    assert result["note"] == codex._codex_restart_hint(cd.PENDING)
 
 
 def test_already_active_switch_leaves_the_server_alone(two_accounts, monkeypatch):
@@ -307,7 +355,7 @@ def test_already_active_switch_leaves_the_server_alone(two_accounts, monkeypatch
     result = instance.switch_to("2", json_output=True)
 
     assert result["switched"] is False
-    assert instance.last_daemon_outcome is None
+    assert "daemon" not in result
 
 
 def test_auto_switch_warning_reports_the_restart(tmp_path):

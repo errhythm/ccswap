@@ -78,6 +78,14 @@ def _codex_restart_hint(daemon: str | None = None) -> str:
     if daemon == cd.FAILED:
         return ("Couldn't restart Codex's background server; run "
                 f"'{cd.RESTART_COMMAND}' to use the selected account.")
+    if daemon == cd.PENDING:
+        return ("Restarting Codex's background server unless a Codex session is "
+                "running; a notification says how it went.")
+    if daemon == cd.NO_CLI:
+        return ("Couldn't find the codex command, so Codex's background server "
+                "wasn't restarted and still uses the previous account. Quit Codex "
+                "and restart that server from your Codex install to use the "
+                "selected account.")
     if daemon == cd.UNKNOWN:
         return ("Couldn't safely restart Codex's background server, so it still "
                 "uses the previous account. Quit any open Codex session, then run "
@@ -176,8 +184,6 @@ class CodexAccountSwitcher:
         self.auth_file = self.codex_home / "auth.json"
         self.debug = debug
         self._usage_cache: dict[str, UsageEntry] = {}
-        # What the last switch_to did with Codex's background server.
-        self.last_daemon_outcome: str | None = None
 
     def _setup_directories(self) -> None:
         for directory in (self.backup_dir, self.provider_dir, self.credentials_dir):
@@ -746,10 +752,13 @@ class CodexAccountSwitcher:
             raise SwitchError("Codex state changed during switch; retry")
         raise ConfigError("Current Codex auth.json is unreadable; refusing to overwrite it")
 
-    def switch_to(self, identifier: str, json_output: bool = False, force: bool = False) -> dict[str, Any]:
+    def switch_to(self, identifier: str, json_output: bool = False, force: bool = False,
+                  *, reload_daemon: bool = True) -> dict[str, Any]:
         """Switch under R/.lock; Codex itself does not take this lock.
 
         A residual race remains between the final D check and activation write.
+        ``reload_daemon=False`` leaves Codex's background server to the caller
+        (the menu bar reloads it off its main thread) and reports ``pending``.
         """
         from ccswap.codex_session import (
             auth_fingerprint, default_write_decision, extract_identity, with_baseline,
@@ -757,7 +766,6 @@ class CodexAccountSwitcher:
         from ccswap.exceptions import SessionError
 
         del force
-        self.last_daemon_outcome = None
         with FileLock(self.lock_file):
             data = self._read_sequence()
             number = self._resolve(identifier, data)
@@ -869,14 +877,20 @@ class CodexAccountSwitcher:
                         and self._read_json(self.auth_file) in (auth, original_auth)):
                     self._write_json(self.auth_file, original_auth)
                 raise
-        from ccswap.codex_daemon import reload_after_switch
+        from ccswap.codex_daemon import PENDING, reload_after_switch
         from ccswap.logging_config import log_switch
 
         if current != number:
             log_switch(self.backup_dir, "codex", current, number)
-        # Outside the store lock: the restart can take a few seconds.
-        daemon = reload_after_switch(self.codex_home)
-        self.last_daemon_outcome = daemon
+        if not json_output:
+            print(f"Switched to Codex Account {number}: {target['email']}")
+        if reload_daemon:
+            if not json_output:
+                print(dimmed("Checking Codex's background server..."), flush=True)
+            # Outside the store lock: the checks and restart can take a while.
+            daemon = reload_after_switch(self.codex_home)
+        else:
+            daemon = PENDING
         hint = _codex_restart_hint(daemon)
         result = {
             "switched": True,
@@ -887,13 +901,13 @@ class CodexAccountSwitcher:
             "note": hint,
         }
         if not json_output:
-            print(f"Switched to Codex Account {number}: {target['email']}")
             print(hint)
         return result
 
-    def switch(self, strategy: str | None = None, json_output: bool = False) -> dict[str, Any]:
+    def switch(self, strategy: str | None = None, json_output: bool = False,
+               *, reload_daemon: bool = True) -> dict[str, Any]:
         if strategy is not None:
-            return self._switch_with_strategy(strategy, json_output)
+            return self._switch_with_strategy(strategy, json_output, reload_daemon=reload_daemon)
         data = self._read_sequence()
         numbers = sorted(data["accounts"], key=int)
         if not numbers:
@@ -914,7 +928,8 @@ class CodexAccountSwitcher:
                     candidates.append(number)
         for target in candidates:
             try:
-                return self.switch_to(target, json_output=json_output)
+                return self.switch_to(target, json_output=json_output,
+                                      reload_daemon=reload_daemon)
             except SwitchError as exc:
                 if "session conflict" not in str(exc):
                     raise
@@ -1026,7 +1041,8 @@ class CodexAccountSwitcher:
             )
         return target, "", ""
 
-    def _switch_with_strategy(self, strategy: str, json_output: bool) -> dict[str, Any]:
+    def _switch_with_strategy(self, strategy: str, json_output: bool,
+                              *, reload_daemon: bool = True) -> dict[str, Any]:
         selectors = {
             "best": self._select_best,
             "next-available": self._select_next_available,
@@ -1054,7 +1070,8 @@ class CodexAccountSwitcher:
             )
         else:
             selection = self._select_regular_first(selectors[strategy], current, others)
-        return self._finish_strategy_switch(current, strategy, selection, json_output)
+        return self._finish_strategy_switch(current, strategy, selection, json_output,
+                                            reload_daemon=reload_daemon)
 
     def _select_regular_first(self, select, current: AccountSnapshot, others: list) -> tuple:
         """Run a strategy selector over regular accounts first, standby ones only behind them."""
@@ -1089,11 +1106,13 @@ class CodexAccountSwitcher:
         strategy: str,
         selection: tuple[str | None, str, str],
         json_output: bool,
+        *,
+        reload_daemon: bool = True,
     ) -> dict[str, Any]:
         """Apply the selected target or report a stay without changing the login."""
         target, reason, message = selection
         if target is not None:
-            result = self.switch_to(target, json_output=json_output)
+            result = self.switch_to(target, json_output=json_output, reload_daemon=reload_daemon)
             result["strategy"] = strategy
             return result
         active = {

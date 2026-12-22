@@ -13,8 +13,10 @@ attached to the server's control socket (ChatGPT.app's Codex talks to it
 directly). Whatever cannot be told counts as "a session is running": the
 restart is skipped and the hint says how to do it by hand.
 
-``codex app-server daemon restart`` starts the new server as a child of the
-caller, with the caller's environment, which every Codex session then runs its
+``codex app-server daemon restart`` detaches the new server itself (its own
+session, stdin/stdout on /dev/null, stderr to its log, reparented to init;
+checked against Codex 0.179), so the call returns in about a second and the
+server outlives ccswap. It does start it with the caller's environment, which every Codex session then runs its
 tools under. So the restart reuses the running server's own environment rather
 than ccswap's (a menu bar or launchd agent has a bare PATH; a dev shell may
 carry a virtualenv). If that environment cannot be read, the restart is skipped.
@@ -41,7 +43,9 @@ RESTARTED = "restarted"        # server restarted; new sessions use the new logi
 SKIPPED_SESSIONS = "skipped-sessions"  # a session is running; server left alone
 NOT_RUNNING = "not-running"    # no shared server; the next launch reads auth.json
 UNKNOWN = "unknown"            # couldn't tell; server left alone
+NO_CLI = "no-cli"              # a server may be running, but no codex command to restart it
 FAILED = "failed"              # restart attempted and did not succeed
+PENDING = "pending"            # the caller reloads it later (the menu bar, off its main thread)
 
 _VERSION_TIMEOUT_S = 15
 _RESTART_TIMEOUT_S = 60
@@ -76,12 +80,12 @@ def _last_json(text: str) -> dict | None:
     return None
 
 
-def daemon_running(codex_home: Path) -> bool | None:
-    """Whether this Codex home's shared server is running; ``None`` if unknown."""
-    binary = _codex_binary(codex_home)
-    if binary is None:
-        # No CLI to ask; a control socket means a server may still be there.
-        return None if os.path.lexists(_control_socket(codex_home)) else False
+def daemon_running(binary: str) -> bool | None:
+    """Whether this Codex home's shared server is running; ``None`` if unknown.
+
+    ``False`` only for the two answers that mean "no server": a CLI without the
+    ``daemon`` subcommand, and a control socket nothing is listening on.
+    """
     try:
         completed = spawn.run(
             [binary, "app-server", "daemon", "version"],
@@ -91,10 +95,19 @@ def daemon_running(codex_home: Path) -> bool | None:
         logger.debug("codex daemon version failed: %s", exc)
         return None
     payload = _last_json(completed.stdout or "")
-    if payload is None:
-        # Older CLIs have no daemon subcommand: no shared server to reload.
-        return False if completed.returncode != 0 else None
-    return payload.get("status") == "running"
+    if payload is not None:
+        status = payload.get("status")
+        if status == "running":
+            return True
+        return False if status in ("stopped", "not_running", "notRunning") else None
+    stderr = completed.stderr or ""
+    if completed.returncode != 0 and "unrecognized subcommand" in stderr:
+        return False  # this CLI predates the shared server
+    if completed.returncode != 0 and "failed to connect" in stderr and (
+        "No such file or directory" in stderr or "Connection refused" in stderr
+    ):
+        return False  # no socket, or a stale one with no listener
+    return None
 
 
 def _is_daemon_process(command: str) -> bool:
@@ -172,11 +185,9 @@ def clients_connected(codex_home: Path, pid: int) -> bool | None:
             ["lsof", "-a", "-U", "-p", str(pid), "-F", "n"],
             capture_output=True, text=True, timeout=_SCAN_TIMEOUT_S,
         )
-    except FileNotFoundError:
-        # No lsof: on macOS that's unexpected, so unknown. Elsewhere the process
-        # scan already covered every client (ChatGPT.app is macOS-only).
-        return None if sys.platform == "darwin" else False
     except (OSError, subprocess.SubprocessError) as exc:
+        # Includes a missing lsof: without it a client not named codex (an
+        # editor integration, a wrapper) would go unseen, so it is unknown.
         logger.debug("Codex client scan failed: %s", exc)
         return None
     if listed.returncode != 0:
@@ -216,27 +227,40 @@ def _process_environment(pid: int) -> dict[str, str] | None:
     return env if "HOME" in env and "PATH" in env else None
 
 
+def _codex_helper_dir(entry: str, home: Path) -> bool:
+    """A PATH entry Codex prepends itself on every start.
+
+    ``<home>/tmp/arg0-*/<dir>`` (its arg0 dispatch links, per process) and
+    ``<home>/packages/<pkg>/releases/<version>/codex-path`` (bundled tools such
+    as rg). Anything else under CODEX_HOME, e.g. ``~/.codex/bin``, is the user's.
+    """
+    try:
+        parts = Path(entry).resolve().relative_to(home).parts
+    except (OSError, ValueError):
+        return False
+    if len(parts) >= 2 and parts[0] == "tmp" and parts[1].startswith("arg0-"):
+        return True
+    return (len(parts) == 5 and parts[0] == "packages" and parts[2] == "releases"
+            and parts[4] == "codex-path")
+
+
 def _restart_environment(codex_home: Path, pid: int) -> dict[str, str] | None:
     """The running server's environment, minus what Codex itself prepends."""
     env = _process_environment(pid)
     if env is None:
         return None
-    home = os.path.realpath(codex_home)
-    # Codex puts its own helper dirs (inside CODEX_HOME) at the front of PATH
-    # on every start; drop them so restarts don't pile up stale entries.
+    home = Path(codex_home).resolve()
+    # Drop Codex's own helper dirs so restarts don't pile up stale entries.
     env["PATH"] = os.pathsep.join(
         entry for entry in env["PATH"].split(os.pathsep)
-        if entry and not os.path.realpath(entry).startswith(home + os.sep)
+        if entry and not _codex_helper_dir(entry, home)
     )
     if "CODEX_HOME" in os.environ:
         env["CODEX_HOME"] = os.environ["CODEX_HOME"]  # address the same server
     return env
 
 
-def restart_daemon(codex_home: Path, env: dict[str, str]) -> bool:
-    binary = _codex_binary(codex_home)
-    if binary is None:
-        return False
+def restart_daemon(binary: str, env: dict[str, str]) -> bool:
     try:
         completed = spawn.run(
             [binary, "app-server", "daemon", "restart"],
@@ -252,7 +276,11 @@ def restart_daemon(codex_home: Path, env: dict[str, str]) -> bool:
 def reload_after_switch(codex_home: Path) -> str:
     """Restart the shared server so it loads the new login, unless that would
     interrupt a running session. Returns one of the outcome constants."""
-    running = daemon_running(codex_home)
+    binary = _codex_binary(codex_home)
+    if binary is None:
+        # No CLI to ask; a control socket means a server may still be there.
+        return NO_CLI if os.path.lexists(_control_socket(codex_home)) else NOT_RUNNING
+    running = daemon_running(binary)
     if running is False:
         return NOT_RUNNING
     if running is None:
@@ -273,4 +301,4 @@ def reload_after_switch(codex_home: Path) -> str:
     env = _restart_environment(codex_home, pid)
     if env is None:
         return UNKNOWN
-    return RESTARTED if restart_daemon(codex_home, env) else FAILED
+    return RESTARTED if restart_daemon(binary, env) else FAILED

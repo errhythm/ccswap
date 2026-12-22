@@ -71,10 +71,10 @@ class FakeSwitcher:
         if self.raise_on:
             raise self.raise_on
 
-    def switch_to(self, identifier, json_output=False):
+    def switch_to(self, identifier, json_output=False, **kwargs):
         self._record("switch_to", identifier)
 
-    def switch(self, strategy=None, json_output=False):
+    def switch(self, strategy=None, json_output=False, **kwargs):
         self._record("switch", strategy)
 
     def set_account_disabled(self, identifier, disabled):
@@ -329,6 +329,35 @@ def test_restart_note_per_provider_on_switch(env):
         ("ccswap", "Antigravity account switched", "restart agy"),
     ]
     assert env.sw["codex"].calls == [("switch_to", ("1",), {})]
+
+
+def test_codex_daemon_reload_runs_on_a_worker_and_notifies_its_outcome(env, monkeypatch):
+    from ccswap import codex_daemon as cd
+
+    ctl, sw = env.ctl, env.sw["codex"]
+    sw.codex_home = env.root / "codex-home"
+    seen = []
+
+    def switch_to(identifier, json_output=False, **kwargs):
+        seen.append(kwargs)
+        return {"switched": True, "daemon": cd.PENDING}
+
+    monkeypatch.setattr(sw, "switch_to", switch_to)
+    monkeypatch.setattr(mc, "_restart_note", lambda spec, daemon=None: f"{spec.id}:{daemon}")
+    reloads = []
+    monkeypatch.setattr(cd, "reload_after_switch",
+                        lambda home: reloads.append(home) or cd.RESTARTED)
+    spawned = []
+    ctl._spawn = lambda fn, *a: spawned.append((fn, a))
+
+    assert ctl.switch_to("codex", 1)
+    assert seen == [{"reload_daemon": False}]  # never on the calling thread
+    assert ctl.last_switch_note == "codex:pending" and reloads == [] and env.notes == []
+
+    fn, args = spawned[0]
+    fn(*args)  # the worker
+    assert reloads == [sw.codex_home]
+    assert env.notes == [("ccswap", "Codex account switched", "codex:restarted")]
 
 
 def test_real_restart_notes_name_the_provider():

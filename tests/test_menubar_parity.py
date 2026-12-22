@@ -44,6 +44,8 @@ def norm(pid, name, args, kwargs):
     params = dict(bound.arguments)
     params.pop("self")
     params.pop("json_output", None)
+    # Where Codex's daemon reload runs (the menu bar: off its main thread), not what is done.
+    params.pop("reload_daemon", None)
     return name, params
 
 
@@ -134,8 +136,7 @@ def test_rotate_matches_cli(menu, pid, strategy, monkeypatch):
     reply, calls = menu({"action": "rotate", "provider": pid, "strategy": strategy})
     assert reply["ok"] and calls == expected and calls[0][1]["strategy"] == strategy
     assert reply["restart"] is PROVIDERS[pid].capabilities.restart_after_switch
-    # Codex's note says whether its background server was restarted.
-    assert ("note" in reply) is (pid == "codex")
+    assert "note" not in reply
 
 
 @pytest.mark.parametrize("pid", ["claude", "codex"])
