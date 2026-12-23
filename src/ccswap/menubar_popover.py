@@ -33,7 +33,7 @@ from ccswap.quota_display import QuotaDirection
 BRIDGE_ACTIONS = frozenset({
     "ready", "refresh", "switch", "rotate", "toggleAuto", "restartEngine",
     "toggleDisabled", "remove", "addLogin", "addToken", "setTitleProvider",
-    "setTitlePct", "setQuotaDisplay", "toggleQuotaLabel", "setInterval", "setThreshold", "toggleName", "toggleScoped",
+    "setTitlePct", "setQuotaDisplay", "toggleQuotaLabel", "setInterval", "setThreshold", "setStrategy", "toggleName", "toggleScoped",
     "setStyle", "setBackground", "setLaunchAtLogin", "toggleIntegration", "refreshCreds", "openLog", "upgrade", "quit",
 })
 
@@ -175,6 +175,10 @@ def dispatch(controller, body, confirm=None) -> dict | None:
             if pct is None or not 1 <= pct <= 100:
                 return bad()
             reply["ok"] = bool(controller.set_threshold(pct))
+        elif action == "setStrategy":
+            if value not in ("best", "consume-first"):
+                return bad()
+            reply["ok"] = bool(controller.set_strategy(value))
         elif action in ("toggleName", "toggleScoped"):
             if not isinstance(value, bool):
                 return bad()

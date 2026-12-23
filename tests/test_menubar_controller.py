@@ -375,6 +375,10 @@ def test_threshold_restarts_running_engines(env):
     assert ctl.set_threshold(99.9) is True
     assert old.stopped and ctl.states["claude"].engine is not old
     assert ctl.threshold() == 99.9
+    old = ctl.states["claude"].engine
+    assert ctl.set_strategy("consume-first") is True
+    assert old.stopped and ctl.states["claude"].engine is not old
+    assert ctl.strategy() == "consume-first"
 
 
 # ---- watchers -----------------------------------------------------------------------

@@ -75,6 +75,8 @@ def test_settings_actions_validated():
     assert run({"action": "setTitleProvider", "value": "auto"})[1] == [("set_display", ("title_provider", "auto"), {})]
     assert not run({"action": "setInterval", "value": 1})[0]["ok"]
     assert not run({"action": "setThreshold", "value": 500})[0]["ok"]
+    assert not run({"action": "setStrategy", "value": "next-available"})[0]["ok"]
+    assert run({"action": "setStrategy", "value": "consume-first"})[1] == [("set_strategy", ("consume-first",), {})]
     assert not run({"action": "toggleName", "value": "yes"})[0]["ok"]
     assert not run({"action": "toggleIntegration", "key": "rm"})[0]["ok"]
 

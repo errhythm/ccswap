@@ -32,7 +32,7 @@ class Fake:
 
     def payload(self):
         return {
-            "settings": {"threshold": 95, "claudeIntegrations": {"statusline": True, "mod": False}},
+            "settings": {"threshold": 95, "strategy": "consume-first", "claudeIntegrations": {"statusline": True, "mod": False}},
             "providers": [
                 {"id": "claude", "autoSwitch": {"enabled": True, "running": True}},
                 {"id": "codex", "autoSwitch": {"enabled": False, "running": False}},
@@ -167,6 +167,8 @@ def test_classic_threshold_uses_the_quota_display_chosen_in_settings():
     assert [row.args for row in labels.children if row.state] == [("left",)]
     threshold = next(row for row in rows if row.label == "Switch at 5% left")
     assert [(row.label, row.args) for row in threshold.children if row.state] == [("5% left", (95,))]
+    strategy, = _find(rows, "Auto-switch strategy")
+    assert [(row.action, row.args) for row in strategy.children if row.state] == [("set_strategy", ("consume-first",))]
 
 
 def test_account_label_carries_use_plan():

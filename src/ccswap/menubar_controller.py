@@ -925,6 +925,15 @@ class MenuBarController:
         self._restart_running_engines()  # the shared setting applies immediately
         return True
 
+    def set_strategy(self, name: str) -> bool:
+        try:
+            set_setting(self.backup_root, "autoswitch.strategy", name)
+        except Exception as e:
+            self.alert(APP, f"Couldn't set strategy: {e}")
+            return False
+        self._restart_running_engines()  # the shared setting applies immediately
+        return True
+
     def set_quota_display(self, value: str) -> bool:
         return self._save_quota_preference("ui.quotaDisplay", value)
 

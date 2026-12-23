@@ -456,6 +456,11 @@ test("quota display stays in Settings and controls the threshold editor and head
   used.value = "80";
   used.dispatchEvent(new w.Event("change"));
   assert.deepEqual(lastPost(), { action: "setThreshold", value: 80 });
+  click(btn("Consume first"));
+  assert.deepEqual(lastPost(), { action: "setStrategy", value: "consume-first" });
+  p.settings.strategy = "consume-first";
+  w.ccswap.render(structuredClone(p));
+  assert.ok(btn("Consume first").classList.contains("sel"));
 });
 
 test("label toggles change only the suffix on quotas, gauges and switch points", () => {

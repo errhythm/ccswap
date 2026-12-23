@@ -24,6 +24,7 @@ _TITLE_PCT_LABELS = {
 }
 _INTERVAL_LABELS = {30: "30 seconds", 60: "60 seconds", 300: "5 minutes"}
 _STRATEGY_LABELS = {"best": "Switch to best", "next-available": "Next available"}
+_AUTO_STRATEGIES = (("best", "Best"), ("consume-first", "Consume first (soonest weekly reset)"))
 _INTEGRATIONS = (("statusline", "Claude Code statusline"), ("mod", "Claude Code mod"))
 
 
@@ -174,6 +175,7 @@ def menu_spec(controller) -> list[MenuRow]:
                     MenuRow(f"Update to ccswap {update['version']}", action="start_upgrade"))
     mode = controller.quota_display
     current = (payload.get("settings") or {}).get("threshold")
+    strategy = (payload.get("settings") or {}).get("strategy")
     choices = menubar.AUTO_THRESHOLD_CHOICES
     label = "Auto-switch threshold"
     if current:
@@ -184,6 +186,10 @@ def menu_spec(controller) -> list[MenuRow]:
             MenuRow(mode.switch_point(p),
                     action="set_threshold", args=(p,), state=current == p)
             for p in choices
+        )),
+        MenuRow("Auto-switch strategy", children=tuple(
+            MenuRow(text, action="set_strategy", args=(name,), state=strategy == name)
+            for name, text in _AUTO_STRATEGIES
         )),
         _SEP,
     ))
