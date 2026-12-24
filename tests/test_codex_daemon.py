@@ -94,16 +94,18 @@ def test_a_real_process_arguments_are_read_exactly():
 
     if _sys.platform != "darwin" and not _sys.platform.startswith("linux"):
         pytest.skip("macOS and Linux only")
-    child = subprocess.Popen(["/bin/sh", "-c", "sleep 30", "two words", "--managed-daemon"])
+    # cat blocks on its stdin pipe and never re-execs (sh would exec its last
+    # command, so its arguments could change under the test).
+    expected = ["/bin/cat", "--", "-", "two words", "--managed-daemon"]
+    child = subprocess.Popen(expected, stdin=subprocess.PIPE, stdout=subprocess.DEVNULL,
+                             stderr=subprocess.DEVNULL)
     try:
         import time as _time
 
-        for _ in range(50):  # until exec has happened
-            argv = cd._process_argv(child.pid)
-            if argv and argv[0] == "/bin/sh":
-                break
-            _time.sleep(0.02)
-        assert argv == ["/bin/sh", "-c", "sleep 30", "two words", "--managed-daemon"]
+        deadline = _time.monotonic() + 10  # until exec has happened, even on a busy machine
+        while (argv := cd._process_argv(child.pid)) != expected and _time.monotonic() < deadline:
+            _time.sleep(0.05)
+        assert argv == expected
     finally:
         child.kill()
         child.wait()
