@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import os
 import subprocess
+from pathlib import Path
 from subprocess import CompletedProcess
 
 import pytest
@@ -25,6 +26,7 @@ def _scan(monkeypatch, *, pgrep: CompletedProcess, ps: str = ""):
     calls = []
 
     def run(cmd, **_):
+        cmd = [os.path.basename(cmd[0]), *cmd[1:]]  # spawn.run resolves the path
         calls.append(cmd)
         if cmd[0] == "pgrep":
             return pgrep
@@ -32,6 +34,7 @@ def _scan(monkeypatch, *, pgrep: CompletedProcess, ps: str = ""):
 
     monkeypatch.setattr(cd.sys, "platform", "darwin")
     monkeypatch.setattr(cd.subprocess, "run", run)
+    monkeypatch.setattr(cd, "_process_argv", lambda pid: None)  # judge from ps
     return calls
 
 
@@ -61,7 +64,42 @@ def test_tui_beside_the_server_is_a_session(monkeypatch):
     calls = _scan(monkeypatch, pgrep=CompletedProcess([], 0, stdout="39489\n500\n"),
                   ps=f"39489 {DAEMON}\n  500 /Users/me/.local/bin/codex\n")
     assert cd.sessions_running() is True
+    assert calls[0] == ["pgrep", "-x", "-u", str(os.getuid()), "codex"]
     assert calls[1] == ["ps", "-o", "pid=,args=", "-p", "39489,500"]
+
+
+@pytest.mark.parametrize("argv,expected", [
+    (["/x/bin/codex", "app-server", "--listen", "unix://", "--managed-daemon"], True),
+    (["/x/bin/codex", "app-server", "daemon", "pid-update-loop"], True),
+    (["/opt/codex stuff/codex", "app-server", "--managed-daemon"], True),
+    (["codex", "exec", "codex app-server --managed-daemon"], False),
+    (["codex", "app-server --managed-daemon"], False),
+    (["codex"], False),
+])
+def test_exact_arguments_decide_when_readable(monkeypatch, argv, expected):
+    _scan(monkeypatch, pgrep=CompletedProcess([], 0, stdout="7\n"), ps=f"7 {' '.join(argv)}\n")
+    monkeypatch.setattr(cd, "_process_argv", lambda pid: argv)
+    assert cd.sessions_running() is (not expected)
+
+
+def test_a_real_process_arguments_are_read_exactly():
+    import sys as _sys
+
+    if _sys.platform != "darwin" and not _sys.platform.startswith("linux"):
+        pytest.skip("macOS and Linux only")
+    child = subprocess.Popen(["/bin/sh", "-c", "sleep 30", "two words", "--managed-daemon"])
+    try:
+        import time as _time
+
+        for _ in range(50):  # until exec has happened
+            argv = cd._process_argv(child.pid)
+            if argv and argv[0] == "/bin/sh":
+                break
+            _time.sleep(0.02)
+        assert argv == ["/bin/sh", "-c", "sleep 30", "two words", "--managed-daemon"]
+    finally:
+        child.kill()
+        child.wait()
 
 
 def test_no_codex_process_is_no_session(monkeypatch):
@@ -297,6 +335,7 @@ def test_restart_environment_drops_only_codex_helper_dirs(monkeypatch, tmp_path)
     arg0 = tmp_path / "tmp/arg0-macos/codex-arg0abc"
     tools = tmp_path / "packages/standalone/releases/0.179.0-aarch64-apple-darwin/codex-path"
     mine = tmp_path / "bin"
+    monkeypatch.setattr(cd, "_process_cwd", lambda pid: None)
     monkeypatch.setattr(cd, "_process_environment", lambda pid: {
         "HOME": "/home/me",
         "PATH": os.pathsep.join([str(arg0), str(tools), str(mine), "/opt/bin", "/usr/bin"]),
@@ -314,6 +353,7 @@ def test_restart_environment_with_another_codex_home_does_not_grow(monkeypatch, 
     # The standalone CLI's tools live under ~/.codex even when CODEX_HOME is elsewhere.
     tools = "/home/me/.codex/packages/standalone/releases/0.180.0/codex-path"
     arg0 = "/home/me/.codex/tmp/arg0-linux/codex-arg0xyz"
+    monkeypatch.setattr(cd, "_process_cwd", lambda pid: None)
     monkeypatch.setattr(cd, "_process_environment", lambda pid: {
         "HOME": "/home/me", "CODEX_HOME": "~/alt",
         "PATH": os.pathsep.join([tools, arg0, tools, "/usr/bin", "/opt/bin", "/usr/bin"]),
@@ -322,6 +362,45 @@ def test_restart_environment_with_another_codex_home_does_not_grow(monkeypatch, 
     env = cd._restart_environment(tmp_path / "alt", 4242)
     assert env["PATH"] == os.pathsep.join(["/usr/bin", "/opt/bin"])
     assert env["CODEX_HOME"] == str(tmp_path / "alt")  # expanded, as ccswap resolved it
+
+
+def test_restart_environment_takes_the_real_cwd_and_drops_codex_internals(monkeypatch, tmp_path):
+    monkeypatch.setattr(cd, "_process_cwd", lambda pid: str(tmp_path))
+    monkeypatch.setattr(cd, "_process_environment", lambda pid: {
+        "HOME": "/home/me", "PATH": "/usr/bin", "PWD": "/stale",
+        "CODEX_INTERNAL_APP_SERVER_REMOTE_CONTROL_DISABLED": "1", "CODEX_SANDBOX": "keep",
+    })
+    monkeypatch.delenv("CODEX_HOME", raising=False)
+    env = cd._restart_environment(tmp_path, 4242)
+    assert env == {"HOME": "/home/me", "PATH": "/usr/bin", "PWD": str(tmp_path),
+                   "CODEX_SANDBOX": "keep"}
+
+
+def test_real_cwd_of_a_process_is_read(tmp_path):
+    import sys as _sys
+
+    if _sys.platform != "darwin" and not _sys.platform.startswith("linux"):
+        pytest.skip("macOS and Linux only")
+    child = subprocess.Popen(["sleep", "30"], cwd=tmp_path)
+    try:
+        assert os.path.realpath(cd._process_cwd(child.pid)) == os.path.realpath(tmp_path)
+    finally:
+        child.kill()
+        child.wait()
+
+
+def test_user_tmp_dirs_named_like_arg0_are_kept():
+    assert not cd._codex_helper_dir("/home/u/tmp/arg0-notes/bin")
+    assert cd._codex_helper_dir("/home/u/.codex/tmp/arg0-linux/codex-arg0abc")
+
+
+@pytest.mark.real_codex_daemon
+def test_relative_codex_home_is_made_absolute(monkeypatch, tmp_path):
+    seen = []
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setattr(cd, "_check_and_restart", lambda home: seen.append(home) or cd.NOT_RUNNING)
+    cd.reload_after_switch(Path("rel-home"))
+    assert seen == [Path(os.path.realpath(tmp_path)) / "rel-home"]
 
 
 def test_restart_runs_where_the_old_server_did(monkeypatch, tmp_path):
@@ -339,8 +418,11 @@ def test_undecodable_process_arguments_do_not_raise(monkeypatch):
     monkeypatch.setattr(cd.sys, "platform", "darwin")
     real = subprocess.run
 
+    monkeypatch.setattr(cd, "_process_argv", lambda pid: None)
+
     def run(cmd, **kwargs):
-        script = {"pgrep": "printf '77\\n'", "ps": "printf '77 codex exec \\377\\n'"}[cmd[0]]
+        script = {"pgrep": "printf '77\\n'",
+                  "ps": "printf '77 codex exec \\377\\n'"}[os.path.basename(cmd[0])]
         return real(["sh", "-c", script], **kwargs)
 
     monkeypatch.setattr(cd.subprocess, "run", run)
@@ -442,6 +524,66 @@ def test_failed_or_stale_retry_is_not_repeated(monkeypatch, tmp_path):
 
 
 @pytest.mark.real_codex_daemon
+def test_retry_skipped_again_keeps_the_switch_time(monkeypatch, tmp_path):
+    home, state = _pending_setup(monkeypatch, tmp_path)
+    monkeypatch.setattr(cd, "_check_and_restart", lambda codex_home: cd.SKIPPED_SESSIONS)
+    cd.reload_after_switch(home, state)
+    first = cd.read_pending(state, home)
+    monkeypatch.setattr(cd, "sessions_running", lambda: False)  # a client not named codex
+    monkeypatch.setattr(cd.time, "time", lambda: first["since"] + 3600)
+    assert cd.retry_pending(home, state) is None
+    assert cd.read_pending(state, home) == first
+    monkeypatch.setattr(cd.time, "time", lambda: first["since"] + cd._PENDING_MAX_AGE_S + 1)
+    assert cd.retry_pending(home, state) is None  # given up after a day
+    assert cd.read_pending(state, home) is None
+
+
+@pytest.mark.real_codex_daemon
+def test_retry_steps_aside_while_a_reload_holds_the_lock(monkeypatch, tmp_path):
+    home, state = _pending_setup(monkeypatch, tmp_path)
+    monkeypatch.setattr(cd, "_check_and_restart", lambda codex_home: cd.SKIPPED_SESSIONS)
+    cd.reload_after_switch(home, state)
+    marker = cd.read_pending(state, home)
+    held = cd._reload_lock(state)
+    assert held.acquire(timeout=0)
+    try:
+        # Even a changed server pid must not let it touch the marker unlocked.
+        monkeypatch.setattr(cd, "daemon_pid", lambda codex_home: 9999)
+        monkeypatch.setattr(cd, "sessions_running", lambda: pytest.fail("no scan"))
+        assert cd.retry_pending(home, state) is None
+        assert cd.read_pending(state, home) == marker
+        monkeypatch.setattr(cd, "_SWITCH_LOCK_WAIT_S", 0.1)
+        assert cd.reload_after_switch(home, state) == cd.UNKNOWN  # gave up waiting
+    finally:
+        held.release()
+
+
+@pytest.mark.real_codex_daemon
+def test_two_threads_never_reload_at_once(monkeypatch, tmp_path):
+    import threading
+    import time as _time
+
+    home, state = _pending_setup(monkeypatch, tmp_path)
+    active, overlap = [0], []
+
+    def check(codex_home):
+        active[0] += 1
+        overlap.append(active[0])
+        _time.sleep(0.2)
+        active[0] -= 1
+        return cd.RESTARTED
+
+    monkeypatch.setattr(cd, "_check_and_restart", check)
+    threads = [threading.Thread(target=cd.reload_after_switch, args=(home, state))
+               for _ in range(3)]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join()
+    assert overlap == [1, 1, 1]
+
+
+@pytest.mark.real_codex_daemon
 def test_retry_marker_is_per_codex_home(monkeypatch, tmp_path):
     home, state = _pending_setup(monkeypatch, tmp_path)
     monkeypatch.setattr(cd, "_check_and_restart", lambda codex_home: cd.SKIPPED_SESSIONS)
@@ -519,6 +661,20 @@ def test_switch_can_leave_the_reload_to_the_caller(two_accounts, monkeypatch):
 
     assert result["switched"] and result["daemon"] == cd.PENDING
     assert result["note"] == codex._codex_restart_hint(cd.PENDING)
+
+
+def test_switch_to_the_active_account_finishes_a_skipped_reload(two_accounts, monkeypatch):
+    instance, home = two_accounts
+    monkeypatch.setattr(cd, "read_pending", lambda state, codex_home: {"since": 1})
+    seen = []
+    monkeypatch.setattr(cd, "reload_after_switch",
+                        lambda codex_home=None, state_dir=None: seen.append(state_dir) or cd.RESTARTED)
+
+    result = instance.switch_to("2", json_output=True)
+
+    assert result["switched"] is False and result["daemon"] == cd.RESTARTED
+    assert result["note"] == codex._codex_restart_hint(cd.RESTARTED)
+    assert seen == [instance.backup_dir]
 
 
 def test_already_active_switch_leaves_the_server_alone(two_accounts, monkeypatch):

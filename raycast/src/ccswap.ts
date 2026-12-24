@@ -142,7 +142,7 @@ export function canBest(provider: Pick<ProviderData, "strategies">): boolean {
   return provider.strategies.includes("best");
 }
 
-// A Codex switch may restart Codex's background server, which ccswap bounds at ~40s.
+// A Codex switch may restart Codex's background server, which ccswap bounds at ~50s.
 export const SWITCH_TIMEOUT_MS = 60_000;
 
 /** The reminder a switch's JSON carries (Codex reports what happened to its background server). */

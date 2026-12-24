@@ -504,7 +504,7 @@ async function doSwitch(
   await update($, switching, () => true).catch(() => undefined)
   try {
     if (provider === 'codex') {
-      // A switch may restart Codex's background server (bounded at ~40s).
+      // A switch may restart Codex's background server (bounded at ~50s).
       const ran = await ccswap($, ['codex', 'switch', target, '--json'], CODEX_SWITCH_TIMEOUT_MS)
       if (!ran.ok) return { text: ran.error, switched: false }
       await loadCodex($).catch(() => undefined)

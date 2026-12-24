@@ -390,6 +390,19 @@ def test_skipped_codex_reload_is_retried_now_and_then(env, monkeypatch):
     assert len(retries) == 2
 
 
+def test_codex_retry_that_cannot_start_does_not_block_later_ones(env):
+    ctl, sw = env.ctl, env.sw["codex"]
+    sw.codex_home, sw.backup_dir = env.root / "codex-home", env.root
+    ctl.states["codex"].engine = None
+
+    def no_thread(fn, *a):
+        raise RuntimeError("can't start new thread")
+
+    ctl._spawn = no_thread
+    ctl._maybe_retry_daemon_reload()
+    assert ctl._daemon_retrying is False
+
+
 def test_real_restart_notes_name_the_provider():
     claude = mc._restart_note(PROVIDERS["claude"])
     agy = mc._restart_note(PROVIDERS["agy"])

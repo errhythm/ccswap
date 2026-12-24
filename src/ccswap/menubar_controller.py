@@ -78,7 +78,7 @@ Alert = Callable[[str, str], None]  # title, message
 
 APP = "ccswap"
 UPDATE_CHECK_S = 6 * 3600  # update_check caches PyPI for a day; this only rereads it
-DAEMON_RETRY_S = 60  # how often to retry a Codex server reload a session blocked
+DAEMON_RETRY_S = 60  # how often to retry a Codex server reload a session blocked (no engine)
 STYLE_LATER = ("A refresh or switch is still running, so the menu bar didn't restart. "
                "The new style applies the next time it starts.")
 STYLE_CHOICES = ("popover", "classic")
@@ -855,7 +855,11 @@ class MenuBarController:
             return
         self._daemon_retried = now
         self._daemon_retrying = True
-        self._track(self._spawn(self._retry_daemon_reload, state.switcher))
+        try:
+            self._track(self._spawn(self._retry_daemon_reload, state.switcher))
+        except Exception:  # no worker: don't block every later retry
+            self._daemon_retrying = False
+            self._logger.debug("Codex server reload retry not started", exc_info=True)
 
     def _retry_daemon_reload(self, sw) -> None:  # worker thread
         from ccswap.codex_daemon import retry_pending

@@ -760,6 +760,28 @@ class CodexAccountSwitcher:
 
     def switch_to(self, identifier: str, json_output: bool = False, force: bool = False,
                   *, reload_daemon: bool = True) -> dict[str, Any]:
+        """Switch to an account; see :meth:`_switch_to`.
+
+        Switching to the account that is already active also finishes a
+        background-server reload an earlier switch had to skip.
+        """
+        result = self._switch_to(identifier, json_output, force, reload_daemon=reload_daemon)
+        if result.get("reason") != "already-active" or not reload_daemon:
+            return result
+        from ccswap.codex_daemon import read_pending, reload_after_switch
+
+        if read_pending(self.backup_dir, self.codex_home) is None:
+            return result
+        if not json_output:
+            print(dimmed("Checking Codex's background server..."), flush=True)
+        daemon = reload_after_switch(self.codex_home, self.backup_dir)
+        result.update(daemon=daemon, note=_codex_restart_hint(daemon))
+        if not json_output:
+            print(result["note"])
+        return result
+
+    def _switch_to(self, identifier: str, json_output: bool = False, force: bool = False,
+                   *, reload_daemon: bool = True) -> dict[str, Any]:
         """Switch under R/.lock; Codex itself does not take this lock.
 
         A residual race remains between the final D check and activation write.
