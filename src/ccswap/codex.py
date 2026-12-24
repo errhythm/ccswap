@@ -73,8 +73,9 @@ def _codex_restart_hint(daemon: str | None = None) -> str:
     if daemon == cd.SKIPPED_SESSIONS:
         return ("Codex is running, so its background server was left alone and "
                 "still uses the previous account (it may also write that login "
-                "back). Quit Codex, then run "
-                f"'{cd.RESTART_COMMAND}' to use the selected account.")
+                "back). ccswap restarts it once no Codex session is running "
+                "(while 'ccswap codex auto' or the menu bar runs); or quit "
+                f"Codex and run '{cd.RESTART_COMMAND}'.")
     if daemon == cd.FAILED:
         return ("Couldn't restart Codex's background server; run "
                 f"'{cd.RESTART_COMMAND}' to use the selected account.")
@@ -86,6 +87,11 @@ def _codex_restart_hint(daemon: str | None = None) -> str:
                 "wasn't restarted and still uses the previous account. Quit Codex "
                 "and restart that server from your Codex install to use the "
                 "selected account.")
+    if daemon == cd.REMOTE_CONTROL:
+        return ("Codex remote control is on, so its background server may be "
+                "running remote sessions; it was left alone and still uses the "
+                "previous account. When none are running, run "
+                f"'{cd.RESTART_COMMAND}' to use the selected account.")
     if daemon == cd.UNKNOWN:
         return ("Couldn't safely restart Codex's background server, so it still "
                 "uses the previous account. Quit any open Codex session, then run "
@@ -888,7 +894,7 @@ class CodexAccountSwitcher:
             if not json_output:
                 print(dimmed("Checking Codex's background server..."), flush=True)
             # Outside the store lock: the checks and restart can take a while.
-            daemon = reload_after_switch(self.codex_home)
+            daemon = reload_after_switch(self.codex_home, self.backup_dir)
         else:
             daemon = PENDING
         hint = _codex_restart_hint(daemon)

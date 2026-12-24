@@ -43,6 +43,9 @@ def _scan(monkeypatch, *, pgrep: CompletedProcess, ps: str = ""):
     ("codex --no-daemon", False),
     ("codex app-server proxy", False),
     ("/Applications/ChatGPT.app/Contents/Resources/codex-cli/bin/codex app-server", False),
+    ('codex exec "is codex app-server --managed-daemon slow?"', False),
+    ("codex exec app-server daemon", False),
+    ("/Users/me/Library/Application Support/x/codex app-server daemon pid-update-loop", True),
 ])
 def test_only_the_shared_server_is_not_a_session(command, expected):
     assert cd._is_daemon_process(command) is expected
@@ -192,6 +195,26 @@ def test_daemon_running_says_no_only_when_there_is_no_server(monkeypatch, comple
     assert cd.daemon_running("/bin/codex") is expected
 
 
+def test_old_cli_beside_a_control_socket_is_unknown(monkeypatch, tmp_path):
+    # Another install may run the server this CLI doesn't know about.
+    sock = cd._control_socket(tmp_path)
+    sock.parent.mkdir(parents=True)
+    sock.touch()
+    monkeypatch.setattr(cd.spawn, "run", lambda cmd, **_: CompletedProcess(
+        [], 2, stdout="", stderr="error: unrecognized subcommand 'daemon'\n"))
+    assert cd.daemon_running("/bin/codex", tmp_path) is None
+
+
+def test_managed_cli_is_preferred_over_path(monkeypatch, tmp_path):
+    monkeypatch.setattr(cd.shutil, "which", lambda name: "/usr/local/bin/codex")
+    assert cd._codex_binary(tmp_path) == "/usr/local/bin/codex"
+    managed = tmp_path / "packages/app-server-daemon/current/bin/codex"
+    managed.parent.mkdir(parents=True)
+    managed.write_text("#!/bin/sh\n")
+    managed.chmod(0o755)
+    assert cd._codex_binary(tmp_path) == str(managed)
+
+
 def test_launchd_path_falls_back_to_the_managed_cli(monkeypatch, tmp_path):
     monkeypatch.setattr(cd.shutil, "which", lambda name: None)
     managed = tmp_path / "packages/app-server-daemon/current/bin/codex"
@@ -243,6 +266,17 @@ def test_accepted_connection_is_a_client(monkeypatch, tmp_path):
     assert cd.clients_connected(tmp_path, 4242) is True
 
 
+def test_linux_lsof_names_carry_a_type_suffix(monkeypatch, tmp_path):
+    # lsof 4.95 on Linux: "n<path> type=STREAM".
+    target = _lsof(monkeypatch, tmp_path, "")
+    monkeypatch.setattr(cd.subprocess, "run", lambda cmd, **_: CompletedProcess(
+        cmd, 0, stdout=f"p4242\nf7\nntype=STREAM\nf31\nn{target} type=STREAM\n"))
+    assert cd.clients_connected(tmp_path, 4242) is False
+    monkeypatch.setattr(cd.subprocess, "run", lambda cmd, **_: CompletedProcess(
+        cmd, 0, stdout=f"p4242\nf31\nn{target} type=STREAM\nf34\nn{target} type=STREAM\n"))
+    assert cd.clients_connected(tmp_path, 4242) is True
+
+
 def test_no_listener_or_failed_lsof_is_unknown(monkeypatch, tmp_path):
     _lsof(monkeypatch, tmp_path, "p4242\nf7\nn->0x1\n")
     assert cd.clients_connected(tmp_path, 4242) is None
@@ -274,6 +308,145 @@ def test_restart_environment_drops_only_codex_helper_dirs(monkeypatch, tmp_path)
 
     monkeypatch.setenv("CODEX_HOME", str(tmp_path))
     assert cd._restart_environment(tmp_path, 4242)["CODEX_HOME"] == str(tmp_path)
+
+
+def test_restart_environment_with_another_codex_home_does_not_grow(monkeypatch, tmp_path):
+    # The standalone CLI's tools live under ~/.codex even when CODEX_HOME is elsewhere.
+    tools = "/home/me/.codex/packages/standalone/releases/0.180.0/codex-path"
+    arg0 = "/home/me/.codex/tmp/arg0-linux/codex-arg0xyz"
+    monkeypatch.setattr(cd, "_process_environment", lambda pid: {
+        "HOME": "/home/me", "CODEX_HOME": "~/alt",
+        "PATH": os.pathsep.join([tools, arg0, tools, "/usr/bin", "/opt/bin", "/usr/bin"]),
+    })
+    monkeypatch.delenv("CODEX_HOME", raising=False)
+    env = cd._restart_environment(tmp_path / "alt", 4242)
+    assert env["PATH"] == os.pathsep.join(["/usr/bin", "/opt/bin"])
+    assert env["CODEX_HOME"] == str(tmp_path / "alt")  # expanded, as ccswap resolved it
+
+
+def test_restart_runs_where_the_old_server_did(monkeypatch, tmp_path):
+    seen = []
+    monkeypatch.setattr(cd.spawn, "run", lambda cmd, **kw: seen.append(kw) or _status("restarted"))
+    assert cd.restart_daemon("/bin/codex", {"PWD": str(tmp_path)})
+    assert seen[-1]["cwd"] == str(tmp_path)
+    assert cd.restart_daemon("/bin/codex", {"PWD": str(tmp_path / "gone")})
+    assert "cwd" not in seen[-1]
+
+
+@pytest.mark.real_codex_daemon
+def test_undecodable_process_arguments_do_not_raise(monkeypatch):
+    # A process's arguments can hold any bytes; the scan decodes them leniently.
+    monkeypatch.setattr(cd.sys, "platform", "darwin")
+    real = subprocess.run
+
+    def run(cmd, **kwargs):
+        script = {"pgrep": "printf '77\\n'", "ps": "printf '77 codex exec \\377\\n'"}[cmd[0]]
+        return real(["sh", "-c", script], **kwargs)
+
+    monkeypatch.setattr(cd.subprocess, "run", run)
+    assert cd.sessions_running() is True
+
+
+@pytest.mark.real_codex_daemon
+def test_any_unexpected_error_is_unknown_not_raised(monkeypatch, tmp_path):
+    _codex_cli(monkeypatch, version=_status("running"))
+    monkeypatch.setattr(cd, "sessions_running", lambda: (_ for _ in ()).throw(ValueError("x")))
+    assert cd.reload_after_switch(tmp_path, tmp_path / "state") == cd.UNKNOWN
+
+
+@pytest.mark.real_codex_daemon
+@pytest.mark.parametrize("settings,outcome", [
+    ({"remoteControlEnabled": True}, cd.REMOTE_CONTROL),
+    ({"remoteControlEnabled": False}, cd.RESTARTED),
+    ("not json", cd.UNKNOWN),
+])
+def test_remote_control_keeps_the_server_running(monkeypatch, tmp_path, settings, outcome):
+    path = tmp_path / "app-server-daemon/settings.json"
+    path.parent.mkdir()
+    path.write_text(settings if isinstance(settings, str) else json.dumps(settings))
+    _codex_cli(monkeypatch, version=_status("running"), restart=_status("restarted"))
+    _idle_server(monkeypatch)
+    assert cd.reload_after_switch(tmp_path) == outcome
+    if outcome == cd.REMOTE_CONTROL:
+        assert "remote control" in codex._codex_restart_hint(outcome)
+
+
+# --- retrying a reload a running session blocked ------------------------------
+
+
+def _pending_setup(monkeypatch, tmp_path, *, pid=4242):
+    home, state = tmp_path / "home", tmp_path / "state"
+    sock = cd._control_socket(home)
+    sock.parent.mkdir(parents=True)
+    sock.touch()
+    state.mkdir()
+    monkeypatch.setattr(cd, "daemon_pid", lambda codex_home: pid)
+    return home, state
+
+
+@pytest.mark.real_codex_daemon
+def test_skipped_reload_is_remembered_and_retried_once_idle(monkeypatch, tmp_path):
+    home, state = _pending_setup(monkeypatch, tmp_path)
+    monkeypatch.setattr(cd, "_check_and_restart", lambda codex_home: cd.SKIPPED_SESSIONS)
+    assert cd.reload_after_switch(home, state) == cd.SKIPPED_SESSIONS
+    record = cd.read_pending(state, home)
+    assert record is not None and record["daemonPid"] == 4242
+
+    monkeypatch.setattr(cd, "sessions_running", lambda: True)
+    monkeypatch.setattr(cd, "_check_and_restart", lambda codex_home: pytest.fail("busy"))
+    assert cd.retry_pending(home, state) is None  # still busy
+    assert cd.read_pending(state, home) is not None
+
+    monkeypatch.setattr(cd, "sessions_running", lambda: False)
+    monkeypatch.setattr(cd, "_check_and_restart", lambda codex_home: cd.RESTARTED)
+    assert cd.retry_pending(home, state) == cd.RESTARTED
+    assert cd.read_pending(state, home) is None
+    assert cd.retry_pending(home, state) is None  # nothing left
+
+
+@pytest.mark.real_codex_daemon
+def test_retry_is_dropped_when_the_server_restarted_meanwhile(monkeypatch, tmp_path):
+    home, state = _pending_setup(monkeypatch, tmp_path)
+    monkeypatch.setattr(cd, "_check_and_restart", lambda codex_home: cd.SKIPPED_SESSIONS)
+    cd.reload_after_switch(home, state)
+    monkeypatch.setattr(cd, "daemon_pid", lambda codex_home: 5555)  # a new server
+    monkeypatch.setattr(cd, "sessions_running", lambda: pytest.fail("no scan needed"))
+    assert cd.retry_pending(home, state) is None
+    assert cd.read_pending(state, home) is None
+
+
+@pytest.mark.real_codex_daemon
+def test_retry_is_dropped_when_the_server_is_gone(monkeypatch, tmp_path):
+    home, state = _pending_setup(monkeypatch, tmp_path)
+    monkeypatch.setattr(cd, "_check_and_restart", lambda codex_home: cd.SKIPPED_SESSIONS)
+    cd.reload_after_switch(home, state)
+    cd._control_socket(home).unlink()
+    assert cd.retry_pending(home, state) is None
+    assert cd.read_pending(state, home) is None
+
+
+@pytest.mark.real_codex_daemon
+def test_failed_or_stale_retry_is_not_repeated(monkeypatch, tmp_path):
+    home, state = _pending_setup(monkeypatch, tmp_path)
+    monkeypatch.setattr(cd, "_check_and_restart", lambda codex_home: cd.SKIPPED_SESSIONS)
+    cd.reload_after_switch(home, state)
+    monkeypatch.setattr(cd, "sessions_running", lambda: False)
+    monkeypatch.setattr(cd, "_check_and_restart", lambda codex_home: cd.FAILED)
+    assert cd.retry_pending(home, state) == cd.FAILED
+    assert cd.read_pending(state, home) is None  # reported once
+
+    monkeypatch.setattr(cd, "_check_and_restart", lambda codex_home: cd.SKIPPED_SESSIONS)
+    cd.reload_after_switch(home, state)
+    monkeypatch.setattr(cd.time, "time", lambda: 10**12)
+    assert cd.read_pending(state, home) is None
+
+
+@pytest.mark.real_codex_daemon
+def test_retry_marker_is_per_codex_home(monkeypatch, tmp_path):
+    home, state = _pending_setup(monkeypatch, tmp_path)
+    monkeypatch.setattr(cd, "_check_and_restart", lambda codex_home: cd.SKIPPED_SESSIONS)
+    cd.reload_after_switch(home, state)
+    assert cd.read_pending(state, tmp_path / "other") is None
 
 
 def test_daemon_pid_must_be_the_managed_server(monkeypatch, tmp_path):
@@ -318,9 +491,10 @@ def test_switch_reloads_the_server_after_writing_the_login(
     instance, home = two_accounts
     seen = []
 
-    def reload(codex_home=None):
+    def reload(codex_home=None, state_dir=None):
         # The new login is on disk before the server is asked to reload it.
         seen.append((codex_home, json.loads((home / "auth.json").read_text())))
+        assert state_dir == instance.backup_dir
         return outcome
 
     monkeypatch.setattr(cd, "reload_after_switch", reload)
@@ -339,7 +513,7 @@ def test_switch_reloads_the_server_after_writing_the_login(
 def test_switch_can_leave_the_reload_to_the_caller(two_accounts, monkeypatch):
     instance, _home = two_accounts
     monkeypatch.setattr(cd, "reload_after_switch",
-                        lambda codex_home=None: pytest.fail("caller reloads it"))
+                        lambda codex_home=None, state_dir=None: pytest.fail("caller reloads it"))
 
     result = instance.switch(json_output=True, reload_daemon=False)
 
@@ -350,7 +524,7 @@ def test_switch_can_leave_the_reload_to_the_caller(two_accounts, monkeypatch):
 def test_already_active_switch_leaves_the_server_alone(two_accounts, monkeypatch):
     instance, _home = two_accounts
     monkeypatch.setattr(cd, "reload_after_switch",
-                        lambda codex_home=None: pytest.fail("no reload for a no-op"))
+                        lambda codex_home=None, state_dir=None: pytest.fail("no reload for a no-op"))
 
     result = instance.switch_to("2", json_output=True)
 
@@ -358,16 +532,49 @@ def test_already_active_switch_leaves_the_server_alone(two_accounts, monkeypatch
     assert "daemon" not in result
 
 
-def test_auto_switch_warning_reports_the_restart(tmp_path):
-    class Restarting(FakeCodexSwitcher):
-        def switch_to(self, number, *, json_output):
-            return {**super().switch_to(number, json_output=json_output),
-                    "daemon": cd.RESTARTED}
-
-    switcher = Restarting(tmp_path, (_account("1", 95, active=True), _account("2", 20)))
+def test_auto_switch_reloads_after_releasing_its_lock(tmp_path, monkeypatch):
+    switcher = FakeCodexSwitcher(tmp_path, (_account("1", 95, active=True), _account("2", 20)))
     events = []
     engine = CodexAutoSwitchEngine(switcher, AutoSwitchSettings(), events.append,
                                    clock=lambda: 1_000)
+    reloads = []
+
+    def reload(codex_home, state_dir):
+        # The state lock is free again and the switch is already recorded.
+        lock = engine._state_lock()
+        assert lock.acquire(timeout=0)
+        lock.release()
+        assert json.loads(engine.state_path.read_text())["lastSwitchTo"] == "2"
+        reloads.append((codex_home, state_dir))
+        return cd.RESTARTED
+
+    monkeypatch.setattr(cd, "reload_after_switch", reload)
 
     assert engine.tick() is TickOutcome.SWITCHED
-    assert events[-1].warnings == [codex._codex_restart_hint(cd.RESTARTED)]
+    assert switcher.reload_daemon == [False]
+    assert reloads == [(switcher.codex_home, switcher.backup_dir)]
+    switch = next(e for e in events if e.kind == "switch")
+    assert switch.warnings == [codex._codex_restart_hint(cd.RESTARTED)]
+
+
+def test_auto_switch_tick_finishes_a_skipped_reload(tmp_path, monkeypatch):
+    switcher = FakeCodexSwitcher(tmp_path, (_account("1", 20, active=True), _account("2", 20)))
+    events = []
+    engine = CodexAutoSwitchEngine(switcher, AutoSwitchSettings(), events.append,
+                                   clock=lambda: 1_000)
+    monkeypatch.setattr(cd, "retry_pending", lambda home, state: cd.RESTARTED)
+
+    engine.tick()
+
+    reload = [e for e in events if e.kind == "daemon-reload"]
+    assert [(e.outcome, e.message) for e in reload] == [
+        (cd.RESTARTED, codex._codex_restart_hint(cd.RESTARTED))]
+    assert reload[0].to_json()["outcome"] == cd.RESTARTED
+
+
+def test_dry_run_never_retries_a_reload(tmp_path, monkeypatch):
+    switcher = FakeCodexSwitcher(tmp_path, (_account("1", 20, active=True),))
+    engine = CodexAutoSwitchEngine(switcher, AutoSwitchSettings(), lambda e: None,
+                                   clock=lambda: 1_000, dry_run=True)
+    monkeypatch.setattr(cd, "retry_pending", lambda *a: pytest.fail("dry run"))
+    engine.tick()

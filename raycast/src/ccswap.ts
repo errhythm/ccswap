@@ -118,9 +118,14 @@ export function partialList(stdout: string): boolean {
   }
 }
 
-export function run(bin: string, args: string[], usable?: (stdout: string) => boolean): Promise<string> {
+export function run(
+  bin: string,
+  args: string[],
+  usable?: (stdout: string) => boolean,
+  timeout = 30_000,
+): Promise<string> {
   return new Promise((resolve, reject) => {
-    const child = execFile(bin, args, { timeout: 30_000 }, (error, stdout, stderr) => {
+    const child = execFile(bin, args, { timeout }, (error, stdout, stderr) => {
       if (error && !usable?.(stdout)) reject(new Error(errorMessage(stdout, stderr) ?? error.message));
       else resolve(stdout);
     });
@@ -135,6 +140,19 @@ export function listAccounts(bin: string): Promise<ProviderData[]> {
 
 export function canBest(provider: Pick<ProviderData, "strategies">): boolean {
   return provider.strategies.includes("best");
+}
+
+// A Codex switch may restart Codex's background server, which ccswap bounds at ~40s.
+export const SWITCH_TIMEOUT_MS = 60_000;
+
+/** The reminder a switch's JSON carries (Codex reports what happened to its background server). */
+export function switchNote(stdout: string): string | undefined {
+  try {
+    const note = (JSON.parse(stdout) as { note?: unknown }).note;
+    return typeof note === "string" && note ? note : undefined;
+  } catch {
+    return undefined;
+  }
 }
 
 // Claude keeps the bare form so the extension still works with older ccswap.

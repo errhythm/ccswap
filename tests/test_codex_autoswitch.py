@@ -34,8 +34,10 @@ def _account(number: str, pct: float, *, active: bool = False) -> AccountSnapsho
 class FakeCodexSwitcher:
     def __init__(self, tmp_path: Path, accounts: tuple[AccountSnapshot, ...]) -> None:
         self.backup_dir = tmp_path
+        self.codex_home = tmp_path / "codex-home"
         self.accounts = accounts
         self.switched_to: list[str] = []
+        self.reload_daemon: list[bool] = []
         self.fetches: list[set[str] | None] = []
 
     def accounts_snapshot(self, fetch: set[str] | None = None) -> AccountsSnapshot:
@@ -43,8 +45,9 @@ class FakeCodexSwitcher:
         active = next((a.number for a in self.accounts if a.is_active), None)
         return AccountsSnapshot(active, self.accounts, taken_at=0)
 
-    def switch_to(self, number: str, *, json_output: bool) -> dict:
+    def switch_to(self, number: str, *, json_output: bool, reload_daemon: bool = True) -> dict:
         self.switched_to.append(number)
+        self.reload_daemon.append(reload_daemon)
         source = next(account for account in self.accounts if account.is_active)
         target = next(account for account in self.accounts if account.number == number)
         return {

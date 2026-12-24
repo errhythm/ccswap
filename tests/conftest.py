@@ -565,7 +565,12 @@ def block_real_codex_daemon(request, monkeypatch):
     from ccswap import codex_daemon
 
     monkeypatch.setattr(
-        codex_daemon, "reload_after_switch", lambda codex_home=None: codex_daemon.NOT_RUNNING
+        codex_daemon, "reload_after_switch",
+        lambda codex_home=None, state_dir=None: codex_daemon.NOT_RUNNING,
+    )
+    # Autoswitch ticks and the menu bar retry a skipped reload.
+    monkeypatch.setattr(
+        codex_daemon, "retry_pending", lambda codex_home=None, state_dir=None: None
     )
     # The "not running" hint then asks whether Codex is live; tests that care
     # patch this themselves, the rest must not scan the real process table.

@@ -77,9 +77,9 @@ type Raw = { ok: true; stdout: string; stderr: string; exitCode: number } | { ok
 type Ran = { ok: true; data: any } | { ok: false; error: string }
 
 /** Runs `ccswap <args>`; never throws. */
-async function runRaw($: $, args: string[]): Promise<Raw> {
+async function runRaw($: $, args: string[], timeoutMs = 20_000): Promise<Raw> {
   try {
-    const out = await $.process.run(['ccswap', ...args], { timeoutMs: 20_000 })
+    const out = await $.process.run(['ccswap', ...args], { timeoutMs })
     if (out.exitCode === 127) return { ok: false, error: NOT_FOUND }
     return { ok: true, stdout: out.stdout, stderr: out.stderr, exitCode: out.exitCode }
   } catch (err) {
@@ -89,8 +89,8 @@ async function runRaw($: $, args: string[]): Promise<Raw> {
 }
 
 /** Runs `ccswap <args>` expecting JSON on stdout; never throws. */
-async function ccswap($: $, args: string[]): Promise<Ran> {
-  const out = await runRaw($, args)
+async function ccswap($: $, args: string[], timeoutMs?: number): Promise<Ran> {
+  const out = await runRaw($, args, timeoutMs)
   if (!out.ok) return out
   let data: any
   try {
@@ -490,6 +490,7 @@ function listText(snap: CcswapSnapshot): string {
 }
 
 const BUSY = 'a switch is already running'
+const CODEX_SWITCH_TIMEOUT_MS = 60_000
 // Module-level so the guard is synchronous; the `switching` atom mirrors it for drawing.
 let switchInFlight = false
 
@@ -503,12 +504,15 @@ async function doSwitch(
   await update($, switching, () => true).catch(() => undefined)
   try {
     if (provider === 'codex') {
-      const ran = await ccswap($, ['codex', 'switch', target, '--json'])
+      // A switch may restart Codex's background server (bounded at ~40s).
+      const ran = await ccswap($, ['codex', 'switch', target, '--json'], CODEX_SWITCH_TIMEOUT_MS)
       if (!ran.ok) return { text: ran.error, switched: false }
       await loadCodex($).catch(() => undefined)
       const to = ran.data?.to
+      // Older ccswap has no `note`: it never restarted the server itself.
+      const note = typeof ran.data?.note === 'string' && ran.data.note ? shown(ran.data.note) : 'Restart Codex to use it.'
       return ran.data?.switched === true
-        ? { text: `Switched Codex to #${to?.number} ${shown(String(to?.email ?? ''))}. Restart Codex to use it.`, switched: true }
+        ? { text: `Switched Codex to #${to?.number} ${shown(String(to?.email ?? ''))}. ${note}`, switched: true }
         : { text: `Codex is already on #${to?.number ?? target}.`, switched: false }
     }
     const args =
@@ -645,7 +649,7 @@ export const register: Register = on => {
             {!a.active && !busy && switchButton(a.number, 'codex')}
           </Box>
         )),
-        <Text color={c.muted}>Codex reads its login once at start: restart it after a switch.</Text>,
+        <Text color={c.muted}>Open Codex sessions keep their login; ccswap restarts Codex's background server when none is running.</Text>,
       )
     }
 

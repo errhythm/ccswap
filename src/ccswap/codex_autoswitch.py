@@ -22,6 +22,7 @@ from ccswap import oauth
 from ccswap.autoswitch import (
     AllExhaustedEvent,
     AutoSwitchEvent,
+    DaemonReloadEvent,
     ErrorEvent,
     NoSwitchEvent,
     PollEvent,
@@ -264,6 +265,7 @@ class CodexAutoSwitchEngine:
         try:
             outcome = self._tick()
             self._warm()
+            self._retry_daemon_reload()
             return outcome
         except Exception as exc:
             self._emit(ErrorEvent(message=f"{type(exc).__name__}: {exc}"))
@@ -484,7 +486,10 @@ class CodexAutoSwitchEngine:
             if trigger in ("proactive", "consume-first") and self._in_cooldown(state):
                 self._emit(NoSwitchEvent(reason="cooldown"))
                 return TickOutcome.NO_ACTION
-            result = self.switcher.switch_to(target, json_output=True)
+            # Codex's background server is reloaded after the lock is
+            # released: that can take a while, and other engines share it.
+            kwargs = {"reload_daemon": False} if self.PROVIDER == "codex" else {}
+            result = self.switcher.switch_to(target, json_output=True, **kwargs)
             if not result.get("switched"):
                 self._emit(NoSwitchEvent(reason="already-active"))
                 return TickOutcome.NO_ACTION
@@ -493,15 +498,38 @@ class CodexAutoSwitchEngine:
             state["lastSwitchTo"] = target
             atomic_write_json(self.state_path, state)
 
+        daemon = result.get("daemon")
+        if self.PROVIDER == "codex":
+            daemon = self._reload_daemon()
         self._emit(
             SwitchEvent(
                 trigger=trigger,
                 from_ref=result.get("from"),
                 to_ref=result.get("to"),
-                warnings=[self._restart_hint(result.get("daemon"))],
+                warnings=[self._restart_hint(daemon)],
             )
         )
         return TickOutcome.SWITCHED
+
+    def _reload_daemon(self) -> str:
+        """Reload Codex's background server for the login just written."""
+        from ccswap.codex_daemon import reload_after_switch
+
+        return reload_after_switch(self.switcher.codex_home, self.switcher.backup_dir)
+
+    def _retry_daemon_reload(self) -> None:
+        """Finish a reload an earlier switch skipped, once Codex is idle."""
+        if self.PROVIDER != "codex" or self.dry_run or self._stop.is_set():
+            return
+        codex_home = getattr(self.switcher, "codex_home", None)
+        if codex_home is None:
+            return
+        from ccswap.codex_daemon import retry_pending
+
+        outcome = retry_pending(codex_home, self.switcher.backup_dir)
+        if outcome is None:
+            return
+        self._emit(DaemonReloadEvent(outcome=outcome, message=_codex_restart_hint(outcome)))
 
     def stop(self) -> None:
         self._stop.set()

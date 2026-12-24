@@ -10,16 +10,28 @@ After a switch, :func:`reload_after_switch` restarts that server, unless a
 Codex session is running, because restarting it interrupts their work. A
 "session" is any ``codex`` process other than the server's own, or any client
 attached to the server's control socket (ChatGPT.app's Codex talks to it
-directly). Whatever cannot be told counts as "a session is running": the
-restart is skipped and the hint says how to do it by hand.
+directly). With Codex remote control on, sessions can run inside the server
+unseen, so it is left alone. Whatever cannot be told counts as "a session is
+running": the restart is skipped and the hint says how to do it by hand.
+
+A restart skipped for running sessions is remembered in ccswap's folder and
+retried by :func:`retry_pending` (autoswitch ticks, the menu bar) once they
+are gone, unless the server was restarted some other way meanwhile.
+
+Platforms: macOS and Linux (``pgrep``, ``ps`` and ``lsof`` must be present).
+On Windows the outcome is always "unknown" and the restart is left to the user.
 
 ``codex app-server daemon restart`` detaches the new server itself (its own
 session, stdin/stdout on /dev/null, stderr to its log, reparented to init;
-checked against Codex 0.179), so the call returns in about a second and the
-server outlives ccswap. It does start it with the caller's environment, which every Codex session then runs its
-tools under. So the restart reuses the running server's own environment rather
-than ccswap's (a menu bar or launchd agent has a bare PATH; a dev shell may
-carry a virtualenv). If that environment cannot be read, the restart is skipped.
+checked against Codex 0.179 and 0.180), so the call returns in about a
+second and the server outlives ccswap. It does start it with the caller's
+environment, which every Codex session then runs its tools under. So the
+restart reuses the running server's own environment rather than ccswap's (a
+menu bar or launchd agent has a bare PATH; a dev shell may carry a
+virtualenv). If that environment cannot be read, the restart is skipped.
+
+The checks and the restart are not atomic: a session started in the second
+between them attaches to the old server and is cut off by the restart.
 """
 
 from __future__ import annotations
@@ -27,9 +39,11 @@ from __future__ import annotations
 import json
 import logging
 import os
+import re
 import shutil
 import subprocess
 import sys
+import time
 from pathlib import Path
 
 from ccswap import spawn
@@ -46,24 +60,39 @@ UNKNOWN = "unknown"            # couldn't tell; server left alone
 NO_CLI = "no-cli"              # a server may be running, but no codex command to restart it
 FAILED = "failed"              # restart attempted and did not succeed
 PENDING = "pending"            # the caller reloads it later (the menu bar, off its main thread)
+REMOTE_CONTROL = "skipped-remote-control"  # remote control is on; its sessions can't be seen
 
-_VERSION_TIMEOUT_S = 15
-_RESTART_TIMEOUT_S = 60
-_SCAN_TIMEOUT_S = 5
+# Bounded so `ccswap codex switch --json` (worst case ~40s) stays inside the
+# mod's and Raycast's 60s budget; a healthy restart takes about a second.
+_VERSION_TIMEOUT_S = 5
+_RESTART_TIMEOUT_S = 20
+_SCAN_TIMEOUT_S = 3
+
+# A skipped reload is retried later (autoswitch ticks, the menu bar) once the
+# sessions are gone. The marker lives in ccswap's own folder, not Codex's.
+PENDING_FILENAME = "codex-daemon-reload.json"
+_LOCK_FILENAME = ".codex-daemon-reload.lock"
+_SWITCH_LOCK_WAIT_S = 30
+_PENDING_MAX_AGE_S = 24 * 3600  # give up on a retry nobody could finish
 
 
 def _control_socket(codex_home: Path) -> Path:
     return codex_home / "app-server-control" / "app-server-control.sock"
 
 
-def _codex_binary(codex_home: Path) -> str | None:
-    """The Codex CLI; launchd's PATH lacks ``~/.local/bin``, so fall back to
-    the copy Codex installs for its managed server."""
-    found = shutil.which("codex")
-    if found:
-        return found
+def _managed_binary(codex_home: Path) -> str | None:
     managed = codex_home / "packages" / "app-server-daemon" / "current" / "bin" / "codex"
     return str(managed) if managed.is_file() and os.access(managed, os.X_OK) else None
+
+
+def _codex_binary(codex_home: Path) -> str | None:
+    """The Codex CLI to drive the server with.
+
+    Prefer the copy Codex installs for its managed server: it is the one that
+    runs it, so it knows the ``daemon`` commands even when an older ``codex``
+    comes first on PATH (and launchd's PATH lacks ``~/.local/bin``).
+    """
+    return _managed_binary(codex_home) or shutil.which("codex")
 
 
 def _last_json(text: str) -> dict | None:
@@ -80,18 +109,25 @@ def _last_json(text: str) -> dict | None:
     return None
 
 
-def daemon_running(binary: str) -> bool | None:
+def _run(args: list[str], **kwargs) -> subprocess.CompletedProcess:
+    """``subprocess.run`` with text output that can't fail to decode (a
+    process's arguments can hold any bytes)."""
+    return subprocess.run(args, capture_output=True, text=True, errors="replace", **kwargs)
+
+
+def daemon_running(binary: str, codex_home: Path | None = None) -> bool | None:
     """Whether this Codex home's shared server is running; ``None`` if unknown.
 
     ``False`` only for the two answers that mean "no server": a CLI without the
-    ``daemon`` subcommand, and a control socket nothing is listening on.
+    ``daemon`` subcommand (when no control socket exists either), and a control
+    socket nothing is listening on.
     """
     try:
         completed = spawn.run(
             [binary, "app-server", "daemon", "version"],
-            capture_output=True, text=True, timeout=_VERSION_TIMEOUT_S,
+            capture_output=True, text=True, errors="replace", timeout=_VERSION_TIMEOUT_S,
         )
-    except (OSError, subprocess.SubprocessError) as exc:
+    except (OSError, ValueError, subprocess.SubprocessError) as exc:
         logger.debug("codex daemon version failed: %s", exc)
         return None
     payload = _last_json(completed.stdout or "")
@@ -102,7 +138,10 @@ def daemon_running(binary: str) -> bool | None:
         return False if status in ("stopped", "not_running", "notRunning") else None
     stderr = completed.stderr or ""
     if completed.returncode != 0 and "unrecognized subcommand" in stderr:
-        return False  # this CLI predates the shared server
+        # This CLI predates the shared server; a control socket means another
+        # install may run one anyway.
+        socket_exists = codex_home is not None and os.path.lexists(_control_socket(codex_home))
+        return None if socket_exists else False
     if completed.returncode != 0 and "failed to connect" in stderr and (
         "No such file or directory" in stderr or "Connection refused" in stderr
     ):
@@ -110,14 +149,23 @@ def daemon_running(binary: str) -> bool | None:
     return None
 
 
+_EXECUTABLE = re.compile(r"(?:^|/)codex(?= |$)")
+
+
 def _is_daemon_process(command: str) -> bool:
-    """The shared server's own processes, which are not sessions."""
-    tokens = command.split()
-    if "--managed-daemon" in tokens:
-        return True
-    return any(
-        tokens[i:i + 2] == ["app-server", "daemon"] for i in range(len(tokens) - 1)
-    )
+    """The shared server's own processes, which are not sessions.
+
+    Only the words right after the executable count, so a session whose prompt
+    mentions ``--managed-daemon`` is still a session. The executable is the
+    first path ending in ``codex`` (its directory may hold spaces).
+    """
+    found = _EXECUTABLE.search(command)
+    if found is None:
+        return False
+    rest = command[found.end():].split()
+    if rest[:1] != ["app-server"]:
+        return False
+    return rest[1:2] == ["daemon"] or "--managed-daemon" in rest
 
 
 def sessions_running() -> bool | None:
@@ -130,10 +178,7 @@ def sessions_running() -> bool | None:
     if sys.platform == "win32":
         return None  # tasklist has no command lines to tell the server apart
     try:
-        found = subprocess.run(
-            ["pgrep", "-x", "codex"], capture_output=True, text=True,
-            timeout=_SCAN_TIMEOUT_S,
-        )
+        found = _run(["pgrep", "-x", "codex"], timeout=_SCAN_TIMEOUT_S)
         if found.returncode == 1:
             return False
         if found.returncode != 0:
@@ -141,11 +186,9 @@ def sessions_running() -> bool | None:
         pids = [pid for pid in found.stdout.split() if pid.isdigit()]
         if not pids:
             return False
-        listed = subprocess.run(
-            ["ps", "-o", "pid=,args=", "-p", ",".join(pids)],
-            capture_output=True, text=True, timeout=_SCAN_TIMEOUT_S,
-        )
-    except (OSError, subprocess.SubprocessError) as exc:
+        listed = _run(["ps", "-o", "pid=,args=", "-p", ",".join(pids)],
+                      timeout=_SCAN_TIMEOUT_S)
+    except (OSError, ValueError, subprocess.SubprocessError) as exc:
         logger.debug("Codex session scan failed: %s", exc)
         return None
     for line in (listed.stdout or "").splitlines():
@@ -164,13 +207,13 @@ def daemon_pid(codex_home: Path) -> int | None:
         pid = record.get("pid") if isinstance(record, dict) else None
         if type(pid) is not int or pid <= 0:
             return None
-        listed = subprocess.run(
-            ["ps", "-o", "args=", "-p", str(pid)], capture_output=True, text=True,
-            timeout=_SCAN_TIMEOUT_S,
-        )
+        listed = _run(["ps", "-o", "args=", "-p", str(pid)], timeout=_SCAN_TIMEOUT_S)
     except (OSError, ValueError, subprocess.SubprocessError):
         return None
     return pid if "--managed-daemon" in (listed.stdout or "").split() else None
+
+
+_LSOF_SUFFIX = re.compile(r" type=\S+.*$")
 
 
 def clients_connected(codex_home: Path, pid: int) -> bool | None:
@@ -181,22 +224,40 @@ def clients_connected(codex_home: Path, pid: int) -> bool | None:
     """
     try:
         target = os.path.realpath(_control_socket(codex_home))
-        listed = subprocess.run(
-            ["lsof", "-a", "-U", "-p", str(pid), "-F", "n"],
-            capture_output=True, text=True, timeout=_SCAN_TIMEOUT_S,
-        )
-    except (OSError, subprocess.SubprocessError) as exc:
+        listed = _run(["lsof", "-a", "-U", "-p", str(pid), "-F", "n"],
+                      timeout=_SCAN_TIMEOUT_S)
+    except (OSError, ValueError, subprocess.SubprocessError) as exc:
         # Includes a missing lsof: without it a client not named codex (an
         # editor integration, a wrapper) would go unseen, so it is unknown.
         logger.debug("Codex client scan failed: %s", exc)
         return None
     if listed.returncode != 0:
         return None
-    names = [line[1:] for line in (listed.stdout or "").splitlines() if line.startswith("n")]
+    # Linux lsof appends " type=STREAM" (and sometimes more) to the name.
+    names = [_LSOF_SUFFIX.sub("", line[1:])
+             for line in (listed.stdout or "").splitlines() if line.startswith("n")]
     on_socket = sum(1 for name in names if os.path.realpath(name) == target)
     if on_socket == 0:
         return None  # not even the listener: this isn't the server we think
     return on_socket > 1
+
+
+def remote_control_enabled(codex_home: Path) -> bool | None:
+    """Whether the server takes sessions over Codex remote control.
+
+    Those run inside the server with no local process or socket client, so
+    nothing here can see them. ``None`` when the settings can't be read.
+    """
+    path = codex_home / "app-server-daemon" / "settings.json"
+    try:
+        settings = json.loads(path.read_text(encoding="utf-8"))
+    except FileNotFoundError:
+        return False
+    except (OSError, ValueError):
+        return None
+    if not isinstance(settings, dict):
+        return None
+    return settings.get("remoteControlEnabled") is True
 
 
 def _process_environment(pid: int) -> dict[str, str] | None:
@@ -227,21 +288,21 @@ def _process_environment(pid: int) -> dict[str, str] | None:
     return env if "HOME" in env and "PATH" in env else None
 
 
-def _codex_helper_dir(entry: str, home: Path) -> bool:
+def _codex_helper_dir(entry: str) -> bool:
     """A PATH entry Codex prepends itself on every start.
 
-    ``<home>/tmp/arg0-*/<dir>`` (its arg0 dispatch links, per process) and
-    ``<home>/packages/<pkg>/releases/<version>/codex-path`` (bundled tools such
-    as rg). Anything else under CODEX_HOME, e.g. ``~/.codex/bin``, is the user's.
+    ``.../tmp/arg0-*/<dir>`` (its arg0 dispatch links, per process) and
+    ``.../packages/<pkg>/releases/<version>/codex-path`` (bundled tools such as
+    rg). Matched under any root: the standalone install lives under
+    ``~/.codex`` even when CODEX_HOME points elsewhere. Anything else, e.g.
+    ``~/.codex/bin``, is the user's.
     """
-    try:
-        parts = Path(entry).resolve().relative_to(home).parts
-    except (OSError, ValueError):
-        return False
-    if len(parts) >= 2 and parts[0] == "tmp" and parts[1].startswith("arg0-"):
+    parts = Path(entry).parts
+    if any(parts[i] == "tmp" and parts[i + 1].startswith("arg0-")
+           for i in range(len(parts) - 1)):
         return True
-    return (len(parts) == 5 and parts[0] == "packages" and parts[2] == "releases"
-            and parts[4] == "codex-path")
+    return (len(parts) >= 5 and parts[-5] == "packages" and parts[-3] == "releases"
+            and parts[-1] == "codex-path")
 
 
 def _restart_environment(codex_home: Path, pid: int) -> dict[str, str] | None:
@@ -249,42 +310,50 @@ def _restart_environment(codex_home: Path, pid: int) -> dict[str, str] | None:
     env = _process_environment(pid)
     if env is None:
         return None
-    home = Path(codex_home).resolve()
-    # Drop Codex's own helper dirs so restarts don't pile up stale entries.
-    env["PATH"] = os.pathsep.join(
-        entry for entry in env["PATH"].split(os.pathsep)
-        if entry and not _codex_helper_dir(entry, home)
-    )
-    if "CODEX_HOME" in os.environ:
-        env["CODEX_HOME"] = os.environ["CODEX_HOME"]  # address the same server
+    # Drop Codex's own helper dirs (and repeats) so restarts don't pile up entries.
+    kept: list[str] = []
+    for entry in env["PATH"].split(os.pathsep):
+        if entry and entry not in kept and not _codex_helper_dir(entry):
+            kept.append(entry)
+    env["PATH"] = os.pathsep.join(kept)
+    if "CODEX_HOME" in os.environ or "CODEX_HOME" in env:
+        env["CODEX_HOME"] = str(codex_home)  # address the same server, ~ expanded
     return env
 
 
 def restart_daemon(binary: str, env: dict[str, str]) -> bool:
+    # Start it where the old one ran, so its PWD and working directory agree.
+    # (Only passed when usable: any ``cwd`` sends spawn.run down the fork path.)
+    cwd = env.get("PWD")
+    extra = {"cwd": cwd} if cwd and os.path.isdir(cwd) else {}
     try:
         completed = spawn.run(
             [binary, "app-server", "daemon", "restart"],
-            capture_output=True, text=True, timeout=_RESTART_TIMEOUT_S, env=env,
+            capture_output=True, text=True, errors="replace",
+            timeout=_RESTART_TIMEOUT_S, env=env, **extra,
         )
-    except (OSError, subprocess.SubprocessError) as exc:
+    except (OSError, ValueError, subprocess.SubprocessError) as exc:
         logger.debug("codex daemon restart failed: %s", exc)
         return False
     payload = _last_json(completed.stdout or "")
     return completed.returncode == 0 and (payload or {}).get("status") == "restarted"
 
 
-def reload_after_switch(codex_home: Path) -> str:
-    """Restart the shared server so it loads the new login, unless that would
-    interrupt a running session. Returns one of the outcome constants."""
+def _check_and_restart(codex_home: Path) -> str:
     binary = _codex_binary(codex_home)
     if binary is None:
         # No CLI to ask; a control socket means a server may still be there.
         return NO_CLI if os.path.lexists(_control_socket(codex_home)) else NOT_RUNNING
-    running = daemon_running(binary)
+    running = daemon_running(binary, codex_home)
     if running is False:
         return NOT_RUNNING
     if running is None:
         return UNKNOWN
+    remote = remote_control_enabled(codex_home)
+    if remote is None:
+        return UNKNOWN
+    if remote:
+        return REMOTE_CONTROL
     sessions = sessions_running()
     if sessions is None:
         return UNKNOWN
@@ -302,3 +371,117 @@ def reload_after_switch(codex_home: Path) -> str:
     if env is None:
         return UNKNOWN
     return RESTARTED if restart_daemon(binary, env) else FAILED
+
+
+def _pending_path(state_dir: Path) -> Path:
+    return Path(state_dir) / PENDING_FILENAME
+
+
+def _home_key(codex_home: Path) -> str:
+    return str(Path(codex_home).expanduser().resolve())
+
+
+def read_pending(state_dir: Path, codex_home: Path) -> dict | None:
+    """The retry marker for this Codex home, if a skipped reload is waiting."""
+    try:
+        record = json.loads(_pending_path(state_dir).read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return None
+    if not isinstance(record, dict) or record.get("codexHome") != _home_key(codex_home):
+        return None
+    since = record.get("since")
+    if not isinstance(since, (int, float)) or time.time() - since > _PENDING_MAX_AGE_S:
+        return None
+    return record
+
+
+def _record_pending(state_dir: Path, codex_home: Path, outcome: str) -> None:
+    path = _pending_path(state_dir)
+    try:
+        if outcome == SKIPPED_SESSIONS:
+            from ccswap.settings import atomic_write_json
+
+            atomic_write_json(path, {
+                "codexHome": _home_key(codex_home),
+                "daemonPid": daemon_pid(codex_home),
+                "since": time.time(),
+            })
+        elif outcome in (RESTARTED, NOT_RUNNING, NO_CLI, REMOTE_CONTROL, FAILED):
+            # Done, nothing to reload, or nothing a retry could change (a
+            # failed restart is reported once, not retried every minute).
+            path.unlink(missing_ok=True)
+    except OSError as exc:
+        logger.debug("Codex reload marker not updated: %s", exc)
+
+
+def _reload_lock(state_dir: Path):
+    from ccswap.locking import FileLock
+
+    return FileLock(Path(state_dir) / _LOCK_FILENAME)
+
+
+def reload_after_switch(codex_home: Path, state_dir: Path | None = None) -> str:
+    """Restart the shared server so it loads the new login, unless that would
+    interrupt a running session. Returns one of the outcome constants; never
+    raises, since the switch it follows has already been written.
+
+    With ``state_dir`` (ccswap's folder), reloads are serialised and a reload
+    skipped for running sessions is remembered for :func:`retry_pending`.
+    """
+    lock = None
+    try:
+        if state_dir is not None:
+            lock = _reload_lock(state_dir)
+            if not lock.acquire(timeout=_SWITCH_LOCK_WAIT_S):
+                lock = None
+                return UNKNOWN
+        outcome = _check_and_restart(Path(codex_home))
+        if state_dir is not None:
+            _record_pending(state_dir, codex_home, outcome)
+        return outcome
+    except Exception:  # the switch is written; report, don't fail it
+        logger.debug("Codex background-server reload failed", exc_info=True)
+        return UNKNOWN
+    finally:
+        if lock is not None:
+            lock.release()
+
+
+def retry_pending(codex_home: Path, state_dir: Path) -> str | None:
+    """Finish a reload an earlier switch skipped, once no session is running.
+
+    Returns the outcome when a restart was attempted, else ``None`` (nothing
+    pending, still waiting, or another process is already on it). Cheap when
+    nothing is pending: one file read. Never raises.
+    """
+    lock = None
+    try:
+        record = read_pending(state_dir, codex_home)
+        if record is None:
+            return None
+        codex_home = Path(codex_home)
+        if not os.path.lexists(_control_socket(codex_home)):
+            _record_pending(state_dir, codex_home, NOT_RUNNING)
+            return None  # the server is gone; the next one reads auth.json
+        recorded = record.get("daemonPid")
+        if recorded is not None and daemon_pid(codex_home) not in (None, recorded):
+            # Restarted since (by hand or by Codex), so it has the new login.
+            _record_pending(state_dir, codex_home, RESTARTED)
+            return None
+        if sessions_running() is not False:
+            return None  # still busy, or can't tell: try again later
+        lock = _reload_lock(state_dir)
+        if not lock.acquire(timeout=0):
+            lock = None
+            return None
+        if read_pending(state_dir, codex_home) is None:
+            return None  # another process finished it meanwhile
+        outcome = _check_and_restart(codex_home)
+        _record_pending(state_dir, codex_home, outcome)
+        return outcome if outcome in (RESTARTED, FAILED) else None
+    except Exception:
+        logger.debug("Codex background-server retry failed", exc_info=True)
+        return None
+    finally:
+        if lock is not None:
+            lock.release()

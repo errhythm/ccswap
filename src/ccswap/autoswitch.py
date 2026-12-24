@@ -351,6 +351,22 @@ class WarmupEvent(AutoSwitchEvent):
 
 
 @dataclass(frozen=True)
+class DaemonReloadEvent(AutoSwitchEvent):
+    """Codex's background server was restarted (or failed to) for a reload an
+    earlier switch had to skip because a Codex session was running."""
+
+    kind: ClassVar[str] = "daemon-reload"
+    outcome: str
+    message: str
+
+    def _fields(self) -> dict:
+        return {"outcome": self.outcome, "message": self.message}
+
+    def human(self, mode: QuotaDisplay = QuotaDisplay()) -> str:
+        return self.message
+
+
+@dataclass(frozen=True)
 class WasteWarningEvent(AutoSwitchEvent):
     """A weekly window is about to reset with much of it still unused."""
 
