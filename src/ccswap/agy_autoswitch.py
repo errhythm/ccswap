@@ -174,7 +174,8 @@ class AgyAutoSwitchEngine(CodexAutoSwitchEngine):
     ) -> list[tuple[str, float, str | None]]:
         return gemini_windows(usage, now)
 
-    def _restart_hint(self) -> str:
+    def _restart_hint(self, daemon: str | None = None) -> str:
+        del daemon  # Antigravity has no shared background server to reload
         return SWITCH_NOTE
 
     def _poll_windows(self, usage: dict | None, now: float) -> dict[str, float]:

@@ -44,6 +44,8 @@ def norm(pid, name, args, kwargs):
     params = dict(bound.arguments)
     params.pop("self")
     params.pop("json_output", None)
+    # Where Codex's daemon reload runs (the menu bar: off its main thread), not what is done.
+    params.pop("reload_daemon", None)
     return name, params
 
 

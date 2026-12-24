@@ -9,6 +9,7 @@ import {
   quotaLabel,
   rowWindows,
   switchArgs,
+  switchNote,
   windowsOf,
 } from "../raycast/src/ccswap.ts";
 
@@ -107,6 +108,13 @@ test("switchArgs builds Claude and Codex commands", () => {
   ]);
   assert.deepEqual(switchArgs("codex", 2), ["codex", "switch", "2", "--json"]);
   assert.deepEqual(switchArgs("agy", 3), ["agy", "switch", "3", "--json"]);
+});
+
+test("switchNote reads a switch's reminder, if any", () => {
+  assert.equal(switchNote('{"switched":true,"note":"Restarted it."}'), "Restarted it.");
+  assert.equal(switchNote('{"switched":true}'), undefined);
+  assert.equal(switchNote('{"note":""}'), undefined);
+  assert.equal(switchNote("not json"), undefined);
 });
 
 const PROVIDERS = JSON.stringify({

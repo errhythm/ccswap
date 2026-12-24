@@ -71,10 +71,10 @@ class FakeSwitcher:
         if self.raise_on:
             raise self.raise_on
 
-    def switch_to(self, identifier, json_output=False):
+    def switch_to(self, identifier, json_output=False, **kwargs):
         self._record("switch_to", identifier)
 
-    def switch(self, strategy=None, json_output=False):
+    def switch(self, strategy=None, json_output=False, **kwargs):
         self._record("switch", strategy)
 
     def set_account_disabled(self, identifier, disabled):
@@ -139,7 +139,7 @@ def env(tmp_path, monkeypatch):
     providers = {"claude": PROVIDERS["claude"], **providers}
     notes, alerts = [], []
     monkeypatch.setattr(mc, "_engine_class", lambda pid: Silent if pid in ("claude", "codex") else None)
-    monkeypatch.setattr(mc, "_restart_note", lambda spec: f"restart {spec.id}")
+    monkeypatch.setattr(mc, "_restart_note", lambda spec, daemon=None: f"restart {spec.id}")
     monkeypatch.setattr("ccswap.claude_integration.is_enabled", lambda key: key == "claude.mod")
     ctl = mc.MenuBarController(
         switchers["claude"], tmp_path, tmp_path / "claude-swap.log",
@@ -329,6 +329,78 @@ def test_restart_note_per_provider_on_switch(env):
         ("ccswap", "Antigravity account switched", "restart agy"),
     ]
     assert env.sw["codex"].calls == [("switch_to", ("1",), {})]
+
+
+def test_codex_daemon_reload_runs_on_a_worker_and_notifies_its_outcome(env, monkeypatch):
+    from ccswap import codex_daemon as cd
+
+    ctl, sw = env.ctl, env.sw["codex"]
+    sw.codex_home = env.root / "codex-home"
+    seen = []
+
+    def switch_to(identifier, json_output=False, **kwargs):
+        seen.append(kwargs)
+        return {"switched": True, "daemon": cd.PENDING}
+
+    monkeypatch.setattr(sw, "switch_to", switch_to)
+    monkeypatch.setattr(mc, "_restart_note", lambda spec, daemon=None: f"{spec.id}:{daemon}")
+    reloads = []
+    monkeypatch.setattr(cd, "reload_after_switch",
+                        lambda home, state_dir=None: reloads.append(home) or cd.RESTARTED)
+    spawned = []
+    ctl._spawn = lambda fn, *a: spawned.append((fn, a))
+
+    assert ctl.switch_to("codex", 1)
+    assert seen == [{"reload_daemon": False}]  # never on the calling thread
+    assert ctl.last_switch_note == "codex:pending" and reloads == [] and env.notes == []
+
+    fn, args = spawned[0]
+    fn(*args)  # the worker
+    assert reloads == [sw.codex_home]
+    assert env.notes == [("ccswap", "Codex account switched", "codex:restarted")]
+
+
+def test_codex_switch_to_the_active_account_says_so(env, monkeypatch):
+    sw = env.sw["codex"]
+    monkeypatch.setattr(sw, "switch_to", lambda identifier, json_output=False, **kw: {
+        "switched": False, "to": {"number": 1}, "reason": "already-active"})
+    assert env.ctl.switch_to("codex", 1)
+    assert env.notes == [("ccswap", "Codex", "Already on account 1.")]
+
+
+def test_skipped_codex_reload_is_retried_now_and_then(env, monkeypatch):
+    from ccswap import codex_daemon as cd
+
+    ctl, sw = env.ctl, env.sw["codex"]
+    sw.codex_home, sw.backup_dir = env.root / "codex-home", env.root
+    ctl.states["codex"].engine = None  # an engine retries on its own ticks
+    monkeypatch.setattr(mc, "_restart_note", lambda spec, daemon=None: f"{spec.id}:{daemon}")
+    retries = []
+    monkeypatch.setattr(cd, "retry_pending",
+                        lambda home, state: retries.append((home, state)) or cd.RESTARTED)
+    clock = [1000.0]
+    monkeypatch.setattr(mc.time, "monotonic", lambda: clock[0])
+
+    ctl._maybe_retry_daemon_reload()
+    ctl._maybe_retry_daemon_reload()  # too soon
+    assert retries == [(sw.codex_home, env.root)]
+    assert env.notes == [("ccswap", "Codex background server", "codex:restarted")]
+    clock[0] += mc.DAEMON_RETRY_S + 1
+    ctl._maybe_retry_daemon_reload()
+    assert len(retries) == 2
+
+
+def test_codex_retry_that_cannot_start_does_not_block_later_ones(env):
+    ctl, sw = env.ctl, env.sw["codex"]
+    sw.codex_home, sw.backup_dir = env.root / "codex-home", env.root
+    ctl.states["codex"].engine = None
+
+    def no_thread(fn, *a):
+        raise RuntimeError("can't start new thread")
+
+    ctl._spawn = no_thread
+    ctl._maybe_retry_daemon_reload()
+    assert ctl._daemon_retrying is False
 
 
 def test_real_restart_notes_name_the_provider():

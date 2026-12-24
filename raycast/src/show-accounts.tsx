@@ -23,7 +23,9 @@ import {
   quotaLabel,
   resolveBinary,
   run,
+  SWITCH_TIMEOUT_MS,
   switchArgs,
+  switchNote,
   rowWindows,
   windowsOf,
 } from "./ccswap";
@@ -70,8 +72,9 @@ export default function Command() {
 
   async function switchTo(provider: ProviderData, number?: number) {
     const toast = await showToast({ style: Toast.Style.Animated, title: "Switching…" });
+    let note: string | undefined;
     try {
-      await run(bin!, switchArgs(provider.id, number));
+      note = switchNote(await run(bin!, switchArgs(provider.id, number), undefined, SWITCH_TIMEOUT_MS));
     } catch (error) {
       await showFailureToast(error, { title: "Switch failed" });
       return;
@@ -83,9 +86,12 @@ export default function Command() {
     revalidate();
     toast.style = Toast.Style.Success;
     toast.title = `${provider.label}: ${active ? label(active) : "switched"}`;
-    toast.message = provider.restartAfterSwitch
-      ? `Restart any open ${provider.label} session to use it`
-      : "Open sessions pick it up within about 30 seconds";
+    toast.message =
+      note && provider.id === "codex"
+        ? note
+        : provider.restartAfterSwitch
+          ? `Restart any open ${provider.label} session to use it`
+          : "Open sessions pick it up within about 30 seconds";
   }
 
   if (!bin) {

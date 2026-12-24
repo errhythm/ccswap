@@ -376,7 +376,7 @@ function fakeTabs(on: On, codex: unknown[], calls: string[][]) {
     if (sub === 'config list --json') return ran(SETTINGS)
     if (argv[1] === 'config' && argv[2] === 'set') return ran(`${argv[3]} = ${argv[4]}\n`)
     if (argv[1] === 'codex' && argv[2] === 'switch') {
-      return ran(JSON.stringify({ switched: true, from: { number: 1 }, to: { number: Number(argv[3]), email: 'cx2@example.com' } }))
+      return ran(JSON.stringify({ switched: true, from: { number: 1 }, to: { number: Number(argv[3]), email: 'cx2@example.com' }, daemon: 'restarted', note: 'Restarted Codex\'s background server.' }))
     }
     return ran('{}')
   })
@@ -408,7 +408,7 @@ test('tab bar switches the pane between all four tabs on terminal and desktop', 
     calls.length = 0
     await ui.press({ key: 'codex-switch-2' })
     expect(calls[0]).toEqual(['ccswap', 'codex', 'switch', '2', '--json'])
-    expect(toasts.at(-1)).toBe('ccswap: Switched Codex to #2 cx2@example.com. Restart Codex to use it.')
+    expect(toasts.at(-1)).toBe('ccswap: Switched Codex to #2 cx2@example.com. Restarted Codex\'s background server.')
 
     await ui.press({ key: 'tab-history' })
     expect(await ui.find({ type: 'Text', text: '2026-10-08 12:51  ' })).toBeDefined()

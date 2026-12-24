@@ -1,7 +1,7 @@
 """Explanations shared by menu tooltips and keyboard help."""
 
 OPTION_HELP = {
-    "switch": "Choose a saved account to use. Codex must be restarted after switching to load the selected login.",
+    "switch": "Choose a saved account to use. Codex's background server is restarted after switching to load the selected login, unless a Codex session is running.",
     "watch": "Monitor account quotas without switching. Press s in Watch to enable account selection.",
     "auto": "Open the auto-switch view for a provider. It starts as a dry-run preview; press l and confirm to switch live. Closing the view stops its engine.",
     "add-menu": "Save your current login, or add a Claude setup token or API key, as a managed account.",

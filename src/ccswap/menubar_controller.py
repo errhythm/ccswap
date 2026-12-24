@@ -79,6 +79,7 @@ Alert = Callable[[str, str], None]  # title, message
 
 APP = "ccswap"
 UPDATE_CHECK_S = 6 * 3600  # update_check caches PyPI for a day; this only rereads it
+DAEMON_RETRY_S = 60  # how often to retry a Codex server reload a session blocked (no engine)
 STYLE_LATER = ("A refresh or switch is still running, so the menu bar didn't restart. "
                "The new style applies the next time it starts.")
 STYLE_CHOICES = ("popover", "classic")
@@ -104,14 +105,17 @@ def _engine_class(provider_id: str):
     return None
 
 
-def _restart_note(spec) -> str:
-    """What to tell the user after a switch of this provider."""
+def _restart_note(spec, daemon: str | None = None) -> str:
+    """What to tell the user after a switch of this provider.
+
+    ``daemon`` is what happened to Codex's background server on this switch.
+    """
     if spec.id == "claude":
         return CLAUDE_RESTART_NOTE
     if spec.id == "codex":
         from ccswap.codex import _codex_restart_hint
 
-        return _codex_restart_hint()
+        return _codex_restart_hint(daemon)
     return f"Restart existing {spec.label} sessions to use the selected account."
 
 
@@ -124,6 +128,12 @@ class _Capture:
     def take(self, **kwargs):
         self.raw = self.source.take(**kwargs)
         return self.raw
+
+
+def _keep(into: dict, result) -> None:
+    """Copy a switcher's result dict (Codex reports its daemon outcome there)."""
+    if isinstance(result, dict):
+        into.update(result)
 
 
 def _spawn(fn, *args) -> threading.Thread:
@@ -223,6 +233,7 @@ class MenuBarController:
         self.alert = lambda *a: self._on_main(alert, *a)
         self.on_interval_changed = on_interval_changed
         self.last_note: str | None = None  # outcome of the last add_login, for the popover reply
+        self.last_switch_note: str | None = None  # Codex's post-switch note, for the popover reply
         self.last_switch_changed = True  # False when the last rotate kept the same account
         self._logger = getattr(claude_switcher, "_logger", None) or logging.getLogger("ccswap")
         self.settings = MenuBarSettings.load(backup_root)
@@ -251,6 +262,8 @@ class MenuBarController:
         self.updating = False
         self._update_checked: float | None = None  # monotonic
         self._update_dirty = False
+        self._daemon_retried: float | None = None  # monotonic
+        self._daemon_retrying = False
         self._restart_asked = False  # set from a signal handler; see request_restart()
         for pid, spec in providers.items():
             self.states[pid] = self._build_state(pid, spec, claude_switcher)
@@ -419,6 +432,7 @@ class MenuBarController:
         if self._update_dirty:
             self._update_dirty = False
             changed = True
+        self._maybe_retry_daemon_reload()
         for pid in list(self._watch):
             self._detect_active_change(pid)
         for pid in list(self._roster_watch):
@@ -623,6 +637,8 @@ class MenuBarController:
                 self.notify(APP, "Quota about to go unused", ev.human(self.quota_display))
             elif kind == "config-warning":
                 self.notify(APP, "Configuration warning", ev.human())
+            elif kind == "daemon-reload":
+                self.notify(APP, f"{own}background server", ev.human())
             elif kind in ("spend-active", "spend-increase"):
                 self.notify(APP, notify.event_title(kind, pid), ev.human())
             elif kind == "error":
@@ -756,9 +772,15 @@ class MenuBarController:
     def switch_to(self, provider_id: str, number: int) -> bool:
         spec = self.providers.get(provider_id)
         sw = self._usable(provider_id, spec and spec.capabilities.switch)
-        if sw is None or not self._guard(lambda: sw.switch_to(str(number))):
+        self.last_switch_note = None
+        if sw is None:
             return False
-        self._notified_switch(spec)
+        # Codex's background-server reload can take a minute: not on this thread.
+        kwargs = {"reload_daemon": False} if spec.id == "codex" else {}
+        result: dict = {}
+        if not self._guard(lambda: _keep(result, sw.switch_to(str(number), **kwargs))):
+            return False
+        self._notified_switch(spec, sw, result)
         return self._done(provider_id)
 
     def rotate(self, provider_id: str, strategy: str | None) -> bool:
@@ -776,21 +798,83 @@ class MenuBarController:
             models = parse_model_names(load_settings(self.backup_root).model)
             if models:
                 kwargs.update(models=models, model_source="autoswitch.model")
+        if provider_id == "codex":
+            kwargs["reload_daemon"] = False  # reloaded off this thread, below
         self.last_note = None
+        self.last_switch_note = None
         before = self._active_number(sw)
-        if not self._guard(lambda: sw.switch(**kwargs)):
+        result: dict = {}
+        if not self._guard(lambda: _keep(result, sw.switch(**kwargs))):
             return False
         after = self._active_number(sw)
         self.last_switch_changed = before is None or after != before
         if self.last_switch_changed:
-            self._notified_switch(spec)
+            self._notified_switch(spec, sw, result)
         else:
             self.last_note = f"{spec.label}: already on the best account ({after})"
         return self._done(provider_id)
 
-    def _notified_switch(self, spec) -> None:
+    def _notified_switch(self, spec, sw=None, result: dict | None = None) -> None:
         title = "Account switched" if spec.id == "claude" else f"{spec.label} account switched"
-        self.notify(APP, title, _restart_note(spec))
+        daemon = (result or {}).get("daemon")
+        if spec.id == "codex" and (result or {}).get("switched") is False:
+            to = (result.get("to") or {}).get("number")
+            self.notify(APP, spec.label, f"Already on account {to}." if to else "Already active.")
+            return
+        if spec.id != "codex" or daemon is None:
+            self.notify(APP, title, _restart_note(spec))
+            return
+        from ccswap.codex_daemon import PENDING
+
+        # The popover reply says the reload is under way; the notification
+        # reports how it went, from this switch's own result.
+        self.last_switch_note = _restart_note(spec, daemon)
+        if daemon != PENDING:
+            self.notify(APP, title, self.last_switch_note)
+            return
+        self._track(self._spawn(self._reload_codex_daemon, sw, title))
+
+    def _reload_codex_daemon(self, sw, title: str) -> None:  # worker thread
+        from ccswap.codex_daemon import UNKNOWN, reload_after_switch
+
+        try:
+            daemon = reload_after_switch(sw.codex_home, getattr(sw, "backup_dir", None))
+        except Exception:  # never let a worker die silently
+            daemon = UNKNOWN
+        self.notify(APP, title, _restart_note(self.providers["codex"], daemon))
+
+    def _maybe_retry_daemon_reload(self) -> None:
+        """Main thread: now and then, finish a Codex server reload that a running
+        session blocked. A running Codex auto-switch engine does this itself."""
+        state = self.states.get("codex")
+        if state is None or state.switcher is None or state.engine is not None:
+            return
+        if self._daemon_retrying:
+            return
+        now = time.monotonic()
+        if self._daemon_retried is not None and now - self._daemon_retried < DAEMON_RETRY_S:
+            return
+        self._daemon_retried = now
+        self._daemon_retrying = True
+        try:
+            self._track(self._spawn(self._retry_daemon_reload, state.switcher))
+        except Exception:  # no worker: don't block every later retry
+            self._daemon_retrying = False
+            self._logger.debug("Codex server reload retry not started", exc_info=True)
+
+    def _retry_daemon_reload(self, sw) -> None:  # worker thread
+        from ccswap.codex_daemon import retry_pending
+
+        try:
+            backup = getattr(sw, "backup_dir", None)
+            outcome = None if backup is None else retry_pending(sw.codex_home, backup)
+            if outcome is not None:
+                self.notify(APP, "Codex background server",
+                            _restart_note(self.providers["codex"], outcome))
+        except Exception:
+            self._logger.debug("Codex server reload retry failed", exc_info=True)
+        finally:
+            self._daemon_retrying = False
 
     def set_disabled(self, provider_id: str, number: int, disabled: bool) -> bool:
         spec = self.providers.get(provider_id)

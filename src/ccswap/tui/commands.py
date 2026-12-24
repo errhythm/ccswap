@@ -60,11 +60,19 @@ def _switch_or_ask(app: "CswapApp", provider: str, run: Callable[[], None]) -> C
         return run
 
     def ask() -> None:
+        message = (
+            app.gettext(
+                "Switch Codex? Its background server restarts to load the new login, "
+                "unless a Codex session is running."
+            )
+            if provider == "codex"
+            else app.gettext(
+                "Switch {provider}? Restart its sessions afterwards to load the new login."
+            ).format(provider=PROVIDER_LABELS[provider])
+        )
         app.push_screen(
             ConfirmModal(
-                app.gettext(
-                    "Switch {provider}? Restart its sessions afterwards to load the new login."
-                ).format(provider=PROVIDER_LABELS[provider]),
+                message,
                 title=app.gettext("Switch account"),
                 yes_label=app.gettext("Switch"),
             ),

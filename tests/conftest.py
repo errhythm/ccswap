@@ -552,6 +552,32 @@ def block_real_keychain(request, monkeypatch):
 
 
 @pytest.fixture(autouse=True)
+def block_real_codex_daemon(request, monkeypatch):
+    """Safety net: no test may restart the developer's Codex background server.
+
+    Every Codex ``switch_to`` reloads that server after a switch. Stubbed to
+    "not running", the post-switch hint keeps phrasing itself from
+    ``is_codex_running``, which tests patch. ``@pytest.mark.real_codex_daemon``
+    opts out for tests that mock the subprocess calls themselves.
+    """
+    if request.node.get_closest_marker("real_codex_daemon"):
+        return
+    from ccswap import codex_daemon
+
+    monkeypatch.setattr(
+        codex_daemon, "reload_after_switch",
+        lambda codex_home=None, state_dir=None: codex_daemon.NOT_RUNNING,
+    )
+    # Autoswitch ticks and the menu bar retry a skipped reload.
+    monkeypatch.setattr(
+        codex_daemon, "retry_pending", lambda codex_home=None, state_dir=None: None
+    )
+    # The "not running" hint then asks whether Codex is live; tests that care
+    # patch this themselves, the rest must not scan the real process table.
+    monkeypatch.setattr("ccswap.codex.is_codex_running", lambda: False)
+
+
+@pytest.fixture(autouse=True)
 def block_real_oauth_profile_fetch(request, monkeypatch):
     """Safety net: no test may make a live ``/api/oauth/profile`` request.
 

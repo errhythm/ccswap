@@ -80,6 +80,7 @@ _TITLES = {
     "codex-credits-spent": "Credits spent",
     "codex-credit-override": "Credit guard overridden",
     "burn-switch": "Switched default model",
+    "daemon-reload": "Codex background server",
 }
 
 _PROVIDER_NAMES = {
