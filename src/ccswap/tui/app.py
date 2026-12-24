@@ -610,11 +610,15 @@ class CswapApp(App):
                     target = self.gettext("account {number}").format(
                         number=to.get("number")
                     )
-                from ccswap.codex_daemon import FAILED, SKIPPED_SESSIONS, UNKNOWN
+                from ccswap.codex_daemon import (
+                    FAILED, NO_CLI, REMOTE_CONTROL, SKIPPED_SESSIONS, UNKNOWN,
+                )
 
                 # A Codex switch that left the background server on the old
                 # account must not flash by: warn, and keep it up longer.
-                stale = payload.get("daemon") in (SKIPPED_SESSIONS, UNKNOWN, FAILED)
+                stale = payload.get("daemon") in (
+                    SKIPPED_SESSIONS, UNKNOWN, FAILED, NO_CLI, REMOTE_CONTROL,
+                )
                 self.notify(
                     self.gettext("Switched to {target}").format(target=target)
                     + (f"\n{payload['note']}" if payload.get("note") else ""),

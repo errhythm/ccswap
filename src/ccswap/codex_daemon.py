@@ -234,6 +234,8 @@ def sessions_running() -> bool | None:
     except (OSError, ValueError, subprocess.SubprocessError) as exc:
         logger.debug("Codex session scan failed: %s", exc)
         return None
+    if listed.returncode != 0 and not (listed.stdout or "").strip():
+        return None  # ps failed (or every pid just exited): can't tell, so don't restart
     for line in (listed.stdout or "").splitlines():
         fields = line.split(None, 2)
         if len(fields) < 2 or not fields[0].isdigit():
@@ -456,20 +458,34 @@ def _home_key(codex_home: Path) -> str:
 
 def read_pending(state_dir: Path, codex_home: Path) -> dict | None:
     """The retry marker for this Codex home, if a skipped reload is waiting."""
+    path = _pending_path(state_dir)
     try:
-        record = json.loads(_pending_path(state_dir).read_text(encoding="utf-8"))
-    except (OSError, ValueError):
+        record = json.loads(path.read_text(encoding="utf-8"))
+    except OSError:
         return None
-    if not isinstance(record, dict) or record.get("codexHome") != _home_key(codex_home):
-        return None
-    since = record.get("since")
+    except ValueError:
+        record = None
+    since = record.get("since") if isinstance(record, dict) else None
     if not isinstance(since, (int, float)) or time.time() - since > _PENDING_MAX_AGE_S:
+        path.unlink(missing_ok=True)  # unreadable or given up on: stop checking it
+        return None
+    if record.get("codexHome") != _home_key(codex_home):
         return None
     return record
 
 
+def _write_pending(state_dir: Path, codex_home: Path, pid: int | None) -> None:
+    from ccswap.settings import atomic_write_json
+
+    atomic_write_json(_pending_path(state_dir), {
+        "codexHome": _home_key(codex_home),
+        "daemonPid": pid,
+        "since": time.time(),
+    })
+
+
 def _record_pending(state_dir: Path, codex_home: Path, outcome: str,
-                    previous: dict | None = None) -> None:
+                    previous: dict | None = None, started: float | None = None) -> None:
     """Remember or forget a skipped reload. Call with the reload lock held.
 
     ``previous`` is the marker a retry is working on: skipped again, it keeps
@@ -480,14 +496,12 @@ def _record_pending(state_dir: Path, codex_home: Path, outcome: str,
         if outcome == SKIPPED_SESSIONS:
             if previous is not None:
                 return
-            from ccswap.settings import atomic_write_json
-
-            atomic_write_json(path, {
-                "codexHome": _home_key(codex_home),
-                "daemonPid": daemon_pid(codex_home),
-                "since": time.time(),
-            })
+            _write_pending(state_dir, codex_home, daemon_pid(codex_home))
         elif outcome in (RESTARTED, NOT_RUNNING, NO_CLI, REMOTE_CONTROL, FAILED):
+            if started is not None:
+                current = read_pending(state_dir, codex_home)
+                if current is not None and current["since"] > started:
+                    return  # a switch that timed out on the lock queued a newer reload
             # Done, nothing to reload, or nothing a retry could change (a
             # failed restart is reported once, not retried every minute).
             path.unlink(missing_ok=True)
@@ -516,10 +530,15 @@ def reload_after_switch(codex_home: Path, state_dir: Path | None = None) -> str:
             lock = _reload_lock(state_dir)
             if not lock.acquire(timeout=_SWITCH_LOCK_WAIT_S):
                 lock = None
+                # A retry is mid-restart and may load the old login: queue
+                # another. No pid, so the retry can't mistake its own restart
+                # for one that already picked up this switch.
+                _write_pending(state_dir, codex_home, None)
                 return UNKNOWN
+        started = time.time()
         outcome = _check_and_restart(codex_home)
         if state_dir is not None:
-            _record_pending(state_dir, codex_home, outcome)
+            _record_pending(state_dir, codex_home, outcome, started=started)
         return outcome
     except Exception:  # the switch is written; report, don't fail it
         logger.debug("Codex background-server reload failed", exc_info=True)
@@ -545,22 +564,23 @@ def retry_pending(codex_home: Path, state_dir: Path) -> str | None:
             lock = None
             return None  # a switch or another retry is on it
         # Re-read under the lock: a switch may have replaced or cleared it.
+        started = time.time()
         record = read_pending(state_dir, codex_home)
         if record is None:
             return None
         codex_home = Path(_home_key(codex_home))
         if not os.path.lexists(_control_socket(codex_home)):
-            _record_pending(state_dir, codex_home, NOT_RUNNING)
+            _record_pending(state_dir, codex_home, NOT_RUNNING, record, started)
             return None  # the server is gone; the next one reads auth.json
         recorded = record.get("daemonPid")
         if recorded is not None and daemon_pid(codex_home) not in (None, recorded):
             # Restarted since (by hand or by Codex), so it has the new login.
-            _record_pending(state_dir, codex_home, RESTARTED)
+            _record_pending(state_dir, codex_home, RESTARTED, record, started)
             return None
         if sessions_running() is not False:
             return None  # still busy, or can't tell: try again later
         outcome = _check_and_restart(codex_home)
-        _record_pending(state_dir, codex_home, outcome, previous=record)
+        _record_pending(state_dir, codex_home, outcome, record, started)
         return outcome if outcome in (RESTARTED, FAILED) else None
     except Exception:
         logger.debug("Codex background-server retry failed", exc_info=True)

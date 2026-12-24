@@ -3165,8 +3165,9 @@ def _finish_pending_codex_reload(argv: list[str]) -> None:
     (a Codex session was running) and no session is left now.
 
     Any command does this, so the restart isn't left to ``codex auto`` or the
-    menu bar. Costs one file check when nothing is pending; never raises; says
-    what happened on stderr so ``--json`` output stays clean.
+    menu bar. Costs one file check when nothing is pending; never raises. The
+    retry runs in a detached process: its scans and restart can take ~45s,
+    longer than the mod and Raycast wait for ``list --json``.
     """
     try:
         head = argv[:2]
@@ -3179,14 +3180,32 @@ def _finish_pending_codex_reload(argv: list[str]) -> None:
         backup = paths.get_backup_root()
         if not (backup / PENDING_FILENAME).exists():
             return
-        from ccswap.codex import _codex_restart_hint, get_codex_home
-        from ccswap.codex_daemon import retry_pending
-
-        outcome = retry_pending(get_codex_home(), backup)
-        if outcome is not None:
-            print(dimmed(_codex_restart_hint(outcome)), file=sys.stderr)
+        _spawn_codex_reload_retry()
     except Exception:
         pass  # a convenience; never block the command on it
+
+
+def _spawn_codex_reload_retry() -> None:
+    import subprocess
+
+    if sys.platform == "win32":
+        return  # sessions_running can't tell sessions apart there, so no restart
+    subprocess.Popen(
+        # -P: never import from the user's cwd (a stray json.py would run)
+        [sys.executable, "-P", "-c",
+         "from ccswap.cli import _retry_codex_reload; _retry_codex_reload()"],
+        cwd=paths.get_backup_root(),
+        stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+        start_new_session=True,  # outlives this command and its terminal
+    )
+
+
+def _retry_codex_reload() -> None:
+    """Entry point of the detached retry process."""
+    from ccswap.codex import get_codex_home
+    from ccswap.codex_daemon import retry_pending
+
+    retry_pending(get_codex_home(), paths.get_backup_root())
 
 
 def _main(argv: list[str]) -> None:

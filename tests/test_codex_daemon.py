@@ -22,6 +22,12 @@ DAEMON = "/x/bin/codex app-server --listen unix:// -c a=b --managed-daemon"
 UPDATER = "/x/bin/codex app-server daemon pid-update-loop"
 
 
+@pytest.fixture(autouse=True)
+def _posix_uid(monkeypatch):
+    # The scan tests pretend to be macOS; Windows has no os.getuid.
+    monkeypatch.setattr(os, "getuid", lambda: 501, raising=False)
+
+
 def _scan(monkeypatch, *, pgrep: CompletedProcess, ps: str = ""):
     calls = []
 
@@ -114,6 +120,14 @@ def test_a_real_process_arguments_are_read_exactly():
 def test_no_codex_process_is_no_session(monkeypatch):
     _scan(monkeypatch, pgrep=CompletedProcess([], 1, stdout=""))
     assert cd.sessions_running() is False
+
+
+def test_failed_ps_is_unknown_not_idle(monkeypatch):
+    _scan(monkeypatch, pgrep=CompletedProcess([], 0, stdout="500\n"))
+    monkeypatch.setattr(cd.subprocess, "run", lambda cmd, **_: (
+        CompletedProcess(cmd, 0, stdout="500\n") if "pgrep" in cmd[0]
+        else CompletedProcess(cmd, 1, stdout="")))
+    assert cd.sessions_running() is None
 
 
 @pytest.mark.parametrize("pgrep", [CompletedProcess([], 2, stdout="")])
@@ -563,8 +577,57 @@ def test_retry_steps_aside_while_a_reload_holds_the_lock(monkeypatch, tmp_path):
         assert cd.read_pending(state, home) == marker
         monkeypatch.setattr(cd, "_SWITCH_LOCK_WAIT_S", 0.1)
         assert cd.reload_after_switch(home, state) == cd.UNKNOWN  # gave up waiting
+        queued = cd.read_pending(state, home)
+        assert queued is not None and queued["daemonPid"] is None  # retried later
     finally:
         held.release()
+
+
+@pytest.mark.real_codex_daemon
+def test_retry_keeps_a_reload_queued_while_it_restarted(monkeypatch, tmp_path):
+    home, state = _pending_setup(monkeypatch, tmp_path)
+    monkeypatch.setattr(cd, "_check_and_restart", lambda codex_home: cd.SKIPPED_SESSIONS)
+    cd.reload_after_switch(home, state)
+    monkeypatch.setattr(cd, "sessions_running", lambda: False)
+
+    def restart_while_a_switch_queues(codex_home):
+        # The switch timed out on the lock after this restart loaded the old login.
+        monkeypatch.setattr(cd.time, "time", lambda: 10**9 + 5)
+        cd._write_pending(state, home, None)
+        return cd.RESTARTED
+
+    monkeypatch.setattr(cd.time, "time", lambda: 10**9)
+    monkeypatch.setattr(cd, "_check_and_restart", restart_while_a_switch_queues)
+    assert cd.retry_pending(home, state) == cd.RESTARTED
+    queued = cd.read_pending(state, home)
+    assert queued is not None and queued["since"] == 10**9 + 5
+
+
+@pytest.mark.real_codex_daemon
+def test_switch_keeps_a_reload_queued_while_another_switch_restarted(monkeypatch, tmp_path):
+    home, state = _pending_setup(monkeypatch, tmp_path)
+    clock = [10**9]
+    monkeypatch.setattr(cd.time, "time", lambda: clock[0])
+
+    def restart_while_a_switch_queues(codex_home):
+        clock[0] += 5
+        cd._write_pending(state, home, None)  # switch B timed out on the lock
+        return cd.RESTARTED
+
+    monkeypatch.setattr(cd, "_check_and_restart", restart_while_a_switch_queues)
+    assert cd.reload_after_switch(home, state) == cd.RESTARTED
+    assert cd.read_pending(state, home) is not None
+
+
+def test_unreadable_or_expired_marker_is_deleted(tmp_path):
+    marker = tmp_path / cd.PENDING_FILENAME
+    for body in ("not json", "{}", json.dumps({"codexHome": "x", "since": 1})):
+        marker.write_text(body)
+        assert cd.read_pending(tmp_path, tmp_path / "home") is None
+        assert not marker.exists()
+    marker.write_text(json.dumps({"codexHome": "x", "since": cd.time.time()}))
+    assert cd.read_pending(tmp_path, tmp_path / "home") is None
+    assert marker.exists()  # another Codex home's live marker is left alone
 
 
 @pytest.mark.real_codex_daemon
@@ -755,20 +818,38 @@ def pending_root(tmp_path, monkeypatch):
     monkeypatch.setattr(cli.paths, "get_backup_root", lambda: tmp_path)
     monkeypatch.setenv("CODEX_HOME", str(tmp_path / "codex-home"))
     calls = []
-    monkeypatch.setattr(cd, "retry_pending",
-                        lambda home, state: calls.append((home, state)) or cd.RESTARTED)
+    monkeypatch.setattr(cli, "_spawn_codex_reload_retry", lambda: calls.append("spawn"))
     return cli, tmp_path, calls
 
 
-def test_any_command_finishes_a_pending_reload_on_stderr(pending_root, capsys):
+def test_any_command_hands_a_pending_reload_to_a_detached_process(pending_root, capsys):
     cli, root, calls = pending_root
     cli._finish_pending_codex_reload(["list", "--json"])
-    assert calls == []  # nothing pending: not even the import
+    assert calls == []  # nothing pending: no process
     (root / cd.PENDING_FILENAME).write_text("{}")
     cli._finish_pending_codex_reload(["list", "--json"])
-    assert calls == [(root / "codex-home", root)]
-    out, err = capsys.readouterr()
-    assert out == "" and codex._codex_restart_hint(cd.RESTARTED) in err
+    assert calls == ["spawn"]
+    assert capsys.readouterr() == ("", "")  # never waits on or prints the retry
+
+
+def test_detached_retry_targets_this_codex_home(pending_root, monkeypatch):
+    cli, root, _calls = pending_root
+    seen = []
+    monkeypatch.setattr(cd, "retry_pending", lambda home, state: seen.append((home, state)))
+    cli._retry_codex_reload()
+    assert seen == [(root / "codex-home", root)]
+
+
+def test_spawned_retry_is_detached(monkeypatch):
+    from ccswap import cli
+
+    seen = {}
+    monkeypatch.setattr("subprocess.Popen", lambda cmd, **kw: seen.update(cmd=cmd, **kw))
+    monkeypatch.setattr(cli.sys, "platform", "darwin")
+    cli._spawn_codex_reload_retry()
+    assert seen["cmd"][:3] == [cli.sys.executable, "-P", "-c"]  # -P: not from cwd
+    assert seen["stdout"] == subprocess.DEVNULL and seen["stdin"] == subprocess.DEVNULL
+    assert seen["start_new_session"] is True
 
 
 @pytest.mark.parametrize("argv", [
@@ -785,7 +866,8 @@ def test_commands_that_handle_it_themselves_skip_it(pending_root, argv):
 def test_a_failing_retry_never_breaks_the_command(pending_root, monkeypatch):
     cli, root, _calls = pending_root
     (root / cd.PENDING_FILENAME).write_text("{}")
-    monkeypatch.setattr(cd, "retry_pending", lambda *a: (_ for _ in ()).throw(RuntimeError()))
+    monkeypatch.setattr(cli, "_spawn_codex_reload_retry",
+                        lambda: (_ for _ in ()).throw(OSError()))
     cli._finish_pending_codex_reload(["list"])
 
 
@@ -808,7 +890,8 @@ def test_tui_retry_notifies_its_outcome(monkeypatch, tmp_path):
 
 
 @pytest.mark.parametrize("daemon,severity", [
-    (cd.SKIPPED_SESSIONS, "warning"), (cd.RESTARTED, "information"), (None, "information"),
+    (cd.SKIPPED_SESSIONS, "warning"), (cd.NO_CLI, "warning"), (cd.REMOTE_CONTROL, "warning"),
+    (cd.RESTARTED, "information"), (None, "information"),
 ])
 def test_tui_switch_notice_warns_when_the_server_kept_the_old_login(daemon, severity):
     from types import SimpleNamespace
