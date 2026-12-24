@@ -229,15 +229,18 @@ def sessions_running() -> bool | None:
         pids = [pid for pid in found.stdout.split() if pid.isdigit()]
         if not pids:
             return False
-        listed = _run(["ps", "-o", "pid=,args=", "-p", ",".join(pids)],
+        listed = _run(["ps", "-o", "pid=,stat=,args=", "-p", ",".join(pids)],
                       timeout=_SCAN_TIMEOUT_S)
     except (OSError, ValueError, subprocess.SubprocessError) as exc:
         logger.debug("Codex session scan failed: %s", exc)
         return None
     for line in (listed.stdout or "").splitlines():
-        pid, _, command = line.strip().partition(" ")
-        if not pid.isdigit():
+        fields = line.split(None, 2)
+        if len(fields) < 2 or not fields[0].isdigit():
             continue
+        pid, stat, command = fields[0], fields[1], (fields[2] if len(fields) > 2 else "")
+        if stat.startswith("Z"):
+            continue  # exited, not yet reaped (e.g. the server just replaced)
         argv = _process_argv(int(pid))
         daemon = _is_daemon_argv(argv) if argv else _is_daemon_process(command)
         if not daemon:

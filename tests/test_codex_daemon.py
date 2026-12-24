@@ -56,16 +56,23 @@ def test_only_the_shared_server_is_not_a_session(command, expected):
 
 def test_server_alone_is_no_session(monkeypatch):
     _scan(monkeypatch, pgrep=CompletedProcess([], 0, stdout="1863\n39489\n"),
-          ps=f" 1863 {UPDATER}\n39489 {DAEMON}\n")
+          ps=f" 1863 S    {UPDATER}\n39489 Ss   {DAEMON}\n")
     assert cd.sessions_running() is False
 
 
 def test_tui_beside_the_server_is_a_session(monkeypatch):
     calls = _scan(monkeypatch, pgrep=CompletedProcess([], 0, stdout="39489\n500\n"),
-                  ps=f"39489 {DAEMON}\n  500 /Users/me/.local/bin/codex\n")
+                  ps=f"39489 Ss   {DAEMON}\n  500 S+   /Users/me/.local/bin/codex\n")
     assert cd.sessions_running() is True
     assert calls[0] == ["pgrep", "-x", "-u", str(os.getuid()), "codex"]
-    assert calls[1] == ["ps", "-o", "pid=,args=", "-p", "39489,500"]
+    assert calls[1] == ["ps", "-o", "pid=,stat=,args=", "-p", "39489,500"]
+
+
+def test_an_unreaped_old_server_is_no_session(monkeypatch):
+    # Right after a restart the old server can linger as a zombie named codex.
+    _scan(monkeypatch, pgrep=CompletedProcess([], 0, stdout="45\n195\n"),
+          ps=f"   45 Z    [codex] <defunct>\n  195 Ss   {DAEMON}\n")
+    assert cd.sessions_running() is False
 
 
 @pytest.mark.parametrize("argv,expected", [
@@ -77,7 +84,7 @@ def test_tui_beside_the_server_is_a_session(monkeypatch):
     (["codex"], False),
 ])
 def test_exact_arguments_decide_when_readable(monkeypatch, argv, expected):
-    _scan(monkeypatch, pgrep=CompletedProcess([], 0, stdout="7\n"), ps=f"7 {' '.join(argv)}\n")
+    _scan(monkeypatch, pgrep=CompletedProcess([], 0, stdout="7\n"), ps=f"7 S {' '.join(argv)}\n")
     monkeypatch.setattr(cd, "_process_argv", lambda pid: argv)
     assert cd.sessions_running() is (not expected)
 
@@ -422,7 +429,7 @@ def test_undecodable_process_arguments_do_not_raise(monkeypatch):
 
     def run(cmd, **kwargs):
         script = {"pgrep": "printf '77\\n'",
-                  "ps": "printf '77 codex exec \\377\\n'"}[os.path.basename(cmd[0])]
+                  "ps": "printf '77 S codex exec \\377\\n'"}[os.path.basename(cmd[0])]
         return real(["sh", "-c", script], **kwargs)
 
     monkeypatch.setattr(cd.subprocess, "run", run)
