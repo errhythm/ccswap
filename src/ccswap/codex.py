@@ -73,8 +73,9 @@ def _codex_restart_hint(daemon: str | None = None) -> str:
     if daemon == cd.SKIPPED_SESSIONS:
         return ("Codex is running, so its background server was left alone and "
                 "still uses the previous account (it may also write that login "
-                "back). ccswap restarts it once no Codex session is running "
-                "(while 'ccswap codex auto' or the menu bar runs); or quit "
+                "back). ccswap restarts it once no Codex session is left: on "
+                "its own while the ccswap window, 'ccswap codex auto' or the "
+                "menu bar is open, else with the next ccswap command. Or quit "
                 f"Codex and run '{cd.RESTART_COMMAND}'.")
     if daemon == cd.FAILED:
         return ("Couldn't restart Codex's background server; run "

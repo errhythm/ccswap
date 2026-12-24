@@ -3153,6 +3153,42 @@ def main() -> None:
     return _main(argv)
 
 
+# Commands that finish a pending Codex reload themselves (switch, the auto
+# engines, the TUI), or that run often enough (hooks) to stay lean.
+_NO_CODEX_RELOAD_RETRY = frozenset(
+    {"auto", "guard", "hub", "tui", "--tui", "watch", "--watch", "--no-mouse"}
+)
+
+
+def _finish_pending_codex_reload(argv: list[str]) -> None:
+    """Restart Codex's background server if an earlier switch had to skip it
+    (a Codex session was running) and no session is left now.
+
+    Any command does this, so the restart isn't left to ``codex auto`` or the
+    menu bar. Costs one file check when nothing is pending; never raises; says
+    what happened on stderr so ``--json`` output stays clean.
+    """
+    try:
+        head = argv[:2]
+        if not argv or argv[0] in _NO_CODEX_RELOAD_RETRY or head in (
+            ["codex", "switch"], ["codex", "auto"],
+        ):
+            return  # bare `ccswap` opens the TUI, which retries on its own
+        from ccswap.codex_daemon import PENDING_FILENAME
+
+        backup = paths.get_backup_root()
+        if not (backup / PENDING_FILENAME).exists():
+            return
+        from ccswap.codex import _codex_restart_hint, get_codex_home
+        from ccswap.codex_daemon import retry_pending
+
+        outcome = retry_pending(get_codex_home(), backup)
+        if outcome is not None:
+            print(dimmed(_codex_restart_hint(outcome)), file=sys.stderr)
+    except Exception:
+        pass  # a convenience; never block the command on it
+
+
 def _main(argv: list[str]) -> None:
     # Claude Code's statusLine command: local reads only, so it runs before
     # TLS setup, theme probing, and anything else that could print or block.
@@ -3178,6 +3214,7 @@ def _main(argv: list[str]) -> None:
 
     telemetry.ask_in_terminal(paths.get_backup_root(), argv)
     telemetry.track_command(paths.get_backup_root(), argv)
+    _finish_pending_codex_reload(argv)
 
     # `ccswap claude <verb>` is the explicit spelling of the bare Claude
     # commands; `list` is pinned to Claude since bare `list` covers every provider.

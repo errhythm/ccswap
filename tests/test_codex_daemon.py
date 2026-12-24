@@ -743,3 +743,86 @@ def test_dry_run_never_retries_a_reload(tmp_path, monkeypatch):
                                    clock=lambda: 1_000, dry_run=True)
     monkeypatch.setattr(cd, "retry_pending", lambda *a: pytest.fail("dry run"))
     engine.tick()
+
+
+# --- finishing a pending reload from any command and from the TUI -------------
+
+
+@pytest.fixture
+def pending_root(tmp_path, monkeypatch):
+    from ccswap import cli
+
+    monkeypatch.setattr(cli.paths, "get_backup_root", lambda: tmp_path)
+    monkeypatch.setenv("CODEX_HOME", str(tmp_path / "codex-home"))
+    calls = []
+    monkeypatch.setattr(cd, "retry_pending",
+                        lambda home, state: calls.append((home, state)) or cd.RESTARTED)
+    return cli, tmp_path, calls
+
+
+def test_any_command_finishes_a_pending_reload_on_stderr(pending_root, capsys):
+    cli, root, calls = pending_root
+    cli._finish_pending_codex_reload(["list", "--json"])
+    assert calls == []  # nothing pending: not even the import
+    (root / cd.PENDING_FILENAME).write_text("{}")
+    cli._finish_pending_codex_reload(["list", "--json"])
+    assert calls == [(root / "codex-home", root)]
+    out, err = capsys.readouterr()
+    assert out == "" and codex._codex_restart_hint(cd.RESTARTED) in err
+
+
+@pytest.mark.parametrize("argv", [
+    [], ["codex", "switch", "1"], ["codex", "auto"], ["auto"], ["guard", "x"],
+    ["tui"], ["--no-mouse"], ["watch"],
+])
+def test_commands_that_handle_it_themselves_skip_it(pending_root, argv):
+    cli, root, calls = pending_root
+    (root / cd.PENDING_FILENAME).write_text("{}")
+    cli._finish_pending_codex_reload(argv)
+    assert calls == []
+
+
+def test_a_failing_retry_never_breaks_the_command(pending_root, monkeypatch):
+    cli, root, _calls = pending_root
+    (root / cd.PENDING_FILENAME).write_text("{}")
+    monkeypatch.setattr(cd, "retry_pending", lambda *a: (_ for _ in ()).throw(RuntimeError()))
+    cli._finish_pending_codex_reload(["list"])
+
+
+def test_tui_retry_notifies_its_outcome(monkeypatch, tmp_path):
+    from types import SimpleNamespace
+
+    from ccswap.tui.app import CswapApp
+
+    sw = SimpleNamespace(codex_home=tmp_path / "h", backup_dir=tmp_path)
+    notes = []
+    app = SimpleNamespace(switchers={"codex": sw}, gettext=lambda s: s,
+                          call_from_thread=lambda fn, *a, **kw: fn(*a, **kw),
+                          notify=lambda msg, **kw: notes.append((msg, kw["severity"])))
+    monkeypatch.setattr(cd, "retry_pending", lambda home, state: None)
+    CswapApp._retry_codex_reload_work(app)
+    assert notes == []
+    monkeypatch.setattr(cd, "retry_pending", lambda home, state: cd.RESTARTED)
+    CswapApp._retry_codex_reload_work(app)
+    assert notes == [(codex._codex_restart_hint(cd.RESTARTED), "information")]
+
+
+@pytest.mark.parametrize("daemon,severity", [
+    (cd.SKIPPED_SESSIONS, "warning"), (cd.RESTARTED, "information"), (None, "information"),
+])
+def test_tui_switch_notice_warns_when_the_server_kept_the_old_login(daemon, severity):
+    from types import SimpleNamespace
+
+    from ccswap.tui.app import CswapApp
+    from ccswap.tui.data import ActionResult
+
+    notes = []
+    app = SimpleNamespace(busy=True, request_refresh=lambda: None, mask_accounts=False,
+                          gettext=lambda s: s, NOTIFICATION_TIMEOUT=5,
+                          notify=lambda msg, **kw: notes.append(kw))
+    payload = {"switched": True, "to": {"number": 1, "email": "a@x.com"}, "note": "n"}
+    if daemon:
+        payload["daemon"] = daemon
+    CswapApp._action_done(app, "Switch", ActionResult(True, "", payload), False)
+    assert notes[0]["severity"] == severity
+    assert notes[0]["timeout"] == (20 if severity == "warning" else 5)

@@ -91,6 +91,8 @@ class CswapApp(App):
     HORIZONTAL_BREAKPOINTS = BREAKPOINTS
 
     POLL_INTERVAL_S = 3.0  # matches the old watch view's recapture cadence
+    # How often to retry a Codex background-server restart a session blocked.
+    CODEX_RELOAD_RETRY_S = 15.0
     # Snapshot age stays hidden while polling is healthy (age never exceeds
     # ~POLL_INTERVAL_S); past this it surfaces as a staleness alarm. 60s also
     # keeps format_duration in whole minutes, so the note never ticks per
@@ -240,6 +242,7 @@ class CswapApp(App):
             self.push_screen(WatchScreen())
         self.set_interval(self.POLL_INTERVAL_S, self._tick)
         self.set_interval(1.0, self._update_refresh_status)
+        self.set_interval(self.CODEX_RELOAD_RETRY_S, self._retry_codex_reload)
         self._tick()
         self._maybe_ask_telemetry()
 
@@ -271,6 +274,30 @@ class CswapApp(App):
             ),
             answered,
         )
+
+    # -- Codex background server ---------------------------------------------
+
+    def _retry_codex_reload(self) -> None:
+        """Finish a Codex server restart a running session blocked, once it's gone."""
+        sw = self.switchers.get("codex")
+        if sw is None:
+            return
+        self.run_worker(self._retry_codex_reload_work, thread=True, exclusive=True,
+                        group="codex-reload-retry", exit_on_error=False)
+
+    def _retry_codex_reload_work(self) -> None:  # worker thread
+        from ccswap.codex import _codex_restart_hint
+        from ccswap.codex_daemon import RESTARTED, retry_pending
+
+        sw = self.switchers["codex"]
+        outcome = retry_pending(sw.codex_home, sw.backup_dir)
+        if outcome is not None:
+            self.call_from_thread(
+                self.notify, self.gettext(_codex_restart_hint(outcome)),
+                title=self.gettext("Codex background server"),
+                severity="information" if outcome == RESTARTED else "warning",
+                timeout=10,
+            )
 
     # -- snapshot poll loop ---------------------------------------------------
 
@@ -583,10 +610,17 @@ class CswapApp(App):
                     target = self.gettext("account {number}").format(
                         number=to.get("number")
                     )
+                from ccswap.codex_daemon import FAILED, SKIPPED_SESSIONS, UNKNOWN
+
+                # A Codex switch that left the background server on the old
+                # account must not flash by: warn, and keep it up longer.
+                stale = payload.get("daemon") in (SKIPPED_SESSIONS, UNKNOWN, FAILED)
                 self.notify(
                     self.gettext("Switched to {target}").format(target=target)
                     + (f"\n{payload['note']}" if payload.get("note") else ""),
                     title=self.gettext("Switch"),
+                    severity="warning" if stale else "information",
+                    timeout=20 if stale else self.NOTIFICATION_TIMEOUT,
                 )
             else:
                 reason = str(
