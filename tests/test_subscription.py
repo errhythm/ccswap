@@ -6,7 +6,6 @@ classification test is pinned to them rather than to guessed values.
 
 from __future__ import annotations
 
-import dataclasses
 import io
 import json
 import time

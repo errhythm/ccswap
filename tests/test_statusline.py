@@ -3,6 +3,8 @@
 import io
 import json
 import re
+import subprocess
+import sys
 import time
 from unittest.mock import patch
 
@@ -128,6 +130,39 @@ def test_context_uses_claude_codes_own_percentage(backup):
     assert "57%" in first and "40%" not in first
     # Older Claude Code without the field: our full-window sum.
     assert "40%" in plain(statusline.render(SAMPLE, statusline.DARK, backup)).splitlines()[0]
+
+
+def test_next_is_a_standby_only_when_no_regular_account_has_room(backup):
+    def next_label(regular_pct):
+        cache["accounts"]["1"]["lastGood"]["five_hour"]["pct"] = regular_pct
+        (backup / "cache" / "usage.json").write_text(json.dumps(cache))
+        return re.search(r"next: (#\d)", plain(statusline.render(SAMPLE, statusline.DARK, backup)))[1]
+
+    seq = json.loads((backup / "sequence.json").read_text())
+    seq["sequence"].append(3)
+    seq["accounts"]["3"] = {"email": "c@x.io", "organizationUuid": "o", "standby": True}
+    (backup / "sequence.json").write_text(json.dumps(seq))
+    cache = json.loads((backup / "cache" / "usage.json").read_text())
+    cache["accounts"]["3"] = json.loads(json.dumps(cache["accounts"]["1"]))
+    cache["accounts"]["3"]["email"] = "c@x.io"
+    cache["accounts"]["3"]["lastGood"]["five_hour"]["pct"] = 0
+
+    assert next_label(50) == "#1"
+    assert next_label(95) == "#3"  # over the auto-switch threshold
+
+
+def test_the_command_skips_the_heavy_imports():
+    """Claude Code runs it on every render."""
+    code = (
+        "import sys; sys.argv = ['ccswap', 'statusline']\n"
+        "from ccswap.__main__ import main\n"
+        "try: main()\n"
+        "except SystemExit: pass\n"
+        "heavy = {'ccswap.cli', 'ccswap.switcher', 'ccswap.codex', 'textual', 'ssl', 'urllib.request'}\n"
+        "print(sorted(heavy & set(sys.modules)), file=sys.stderr)"
+    )
+    done = subprocess.run([sys.executable, "-c", code], input="", capture_output=True, text=True, check=True)
+    assert (done.stdout, done.stderr.strip()) == ("Claude", "[]")
 
 
 def test_active_account_is_the_sessions_login(backup):

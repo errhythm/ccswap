@@ -123,10 +123,8 @@ def test_failures_never_raise(tmp_path, monkeypatch):
     assert _record(blocked) is False
 
 
-def test_rows_hold_no_email(tmp_path):
-    assert usage_history.stable_id("someone@example.com") != "someone@example.com"
-    assert "@" not in usage_history.stable_id("")
-    assert usage_history.stable_id("acct-123") == "acct-123"
+def test_hashed_id_hides_the_email():
+    assert "@" not in usage_history.hashed_id("someone@example.com")
 
 
 def test_claude_store_records_on_record_and_adopt(tmp_path):

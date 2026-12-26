@@ -321,9 +321,7 @@ class TestConfigSurface:
 @pytest.mark.asyncio
 class TestTuiToggle:
     async def test_settings_rows_toggle_off_thread(self, tmp_path):
-        from textual.widgets import ListView, Static
 
-        from ccswap.tui.widgets import MenuItem
         from tests.test_tui import (
             FakeSwitcher, make_account, make_app, menu_select, setting_values, settle,
         )

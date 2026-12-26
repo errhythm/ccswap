@@ -9334,7 +9334,7 @@ class TestCreditFallback:
 
 class TestSpendAlerts:
     def test_emits_spend_active_then_step_increases(self, temp_home):
-        from ccswap.autoswitch import SpendActiveEvent, SpendAlertEvent, SpendIncreaseEvent
+        from ccswap.autoswitch import SpendAlertEvent
         from ccswap.settings import set_setting
 
         h = EngineHarness(temp_home)
@@ -9374,7 +9374,7 @@ class TestSpendAlerts:
         assert spend_events[-1].unlimited is True
 
     def test_persists_baseline_across_once_invocations_and_dedupes_engines(self, temp_home):
-        from ccswap.autoswitch import SpendActiveEvent, SpendAlertEvent, SpendIncreaseEvent
+        from ccswap.autoswitch import SpendAlertEvent
         from ccswap.settings import set_setting
         from ccswap.usage_store import UsageEntry
 

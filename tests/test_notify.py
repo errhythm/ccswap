@@ -253,7 +253,7 @@ def test_title_names_the_provider():
 
 
 def test_spend_alerts_bypass_hourly_dedup_and_format_unlimited():
-    from ccswap.autoswitch import SpendActiveEvent, SpendAlertEvent, SpendIncreaseEvent
+    from ccswap.autoswitch import SpendActiveEvent, SpendIncreaseEvent
 
     clock = FakeClock()
     n, rec = _notifier(events="spend-active,spend-increase", clock=clock)
@@ -308,7 +308,7 @@ def test_spend_alert_uses_the_account_currency():
 
 
 def test_spend_alerts_are_included_in_default_events():
-    from ccswap.autoswitch import SpendActiveEvent, SpendAlertEvent, SpendIncreaseEvent
+    from ccswap.autoswitch import SpendActiveEvent, SpendIncreaseEvent
 
     defaults = parse_event_kinds(NOTIFY_DEFAULT_EVENTS)
     assert "spend-active" in defaults

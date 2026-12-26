@@ -18,7 +18,6 @@ from ccswap.fsutil import (
     is_link,
     link_points_at,
     make_dir_link,
-    make_file_link,
     publish_target,
     read_text_with_retry,
     remove_link,
@@ -610,7 +609,7 @@ class TestIsLink:
         if not _host_can_symlink(tmp_path):
             pytest.skip("this host cannot create symlinks")
         (tmp_path / "f").write_text("x")
-        make_file_link(tmp_path / "f", tmp_path / "l")
+        (tmp_path / "l").symlink_to(tmp_path / "f")
         assert is_link(tmp_path / "l")
         assert (tmp_path / "l").read_text() == "x"
 
@@ -690,7 +689,7 @@ class TestRemoveLink:
         if not _host_can_symlink(tmp_path):
             pytest.skip("this host cannot create symlinks")
         (tmp_path / "f").write_text("x")
-        make_file_link(tmp_path / "f", tmp_path / "l")
+        (tmp_path / "l").symlink_to(tmp_path / "f")
 
         remove_link(tmp_path / "l")
 

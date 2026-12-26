@@ -40,7 +40,6 @@ BRIDGE_ACTIONS = frozenset({
 WEB_DIR = Path(__file__).with_name("menubar_web")
 POPOVER_SIZE = (360, 560)
 INTEGRATIONS = ("statusline", "mod")
-_BAD = {"ok": False, "error": "invalid request"}
 
 
 def _int(value):

@@ -1,7 +1,6 @@
 """Containment ordering, failure handling and native Windows release gates."""
 
 import ctypes
-import ntpath
 import os
 import subprocess
 import sys

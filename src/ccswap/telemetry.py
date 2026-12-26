@@ -22,7 +22,7 @@ import uuid
 from pathlib import Path
 
 import ccswap
-from ccswap.fsutil import atomic_write_text
+from ccswap.fsutil import atomic_write_text, read_json_dict
 from ccswap.locking import FileLock
 
 # PostHog project API key. It is write-only and public by design; empty sends nothing.
@@ -103,14 +103,6 @@ def command_of(argv: list[str]) -> tuple[str | None, str | None]:
     return ("tui" if not args else "other"), provider
 
 
-def _read_state(path: Path) -> dict:
-    try:
-        data = json.loads(path.read_text(encoding="utf-8"))
-        return data if isinstance(data, dict) else {}
-    except (OSError, ValueError):
-        return {}
-
-
 def _send(body: bytes) -> None:
     try:
         request = urllib.request.Request(
@@ -164,7 +156,7 @@ def daily_event(install_id: str, backup_root: Path, since: float) -> dict:
         if switch.at > since and f"switches_{switch.provider}" in props:
             props[f"switches_{switch.provider}"] += 1
     for provider, name in ROSTERS.items():
-        accounts = _read_state(root / name).get("accounts")
+        accounts = read_json_dict(root / name).get("accounts")
         props[f"accounts_{provider}"] = bucket(len(accounts) if isinstance(accounts, dict) else 0)
     return _payload(install_id, "daily", props)
 
@@ -205,7 +197,7 @@ def track_command(backup_root: Path, argv: list[str]) -> None:
         # Held across read, due check and write so two commands started together
         # can't both send the same event. Busy for a second: skip, never block.
         with FileLock(path.with_name(".telemetry.lock"), timeout=1.0):
-            state = _read_state(path)
+            state = read_json_dict(path)
             sent = state.get("sent") if isinstance(state.get("sent"), dict) else {}
             install_id = state.get("id") if isinstance(state.get("id"), str) else uuid.uuid4().hex
             last_daily = float(state.get("daily") or 0)

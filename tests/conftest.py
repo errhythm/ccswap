@@ -7,10 +7,8 @@ import gc
 import ipaddress
 import json
 import os
-import shutil
 import socket
 import sys
-import tempfile
 import threading
 import urllib.error
 import urllib.request
