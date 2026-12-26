@@ -31,7 +31,14 @@ The statusline also passes Claude Code's 5h and 7d numbers back to ccswap's usag
 
 <img src="../assets/mod-pane-claude.png" width="760" alt="The ccswap pane in Claude Code: each account's 5h and 7d usage bars, emails masked, with a key to switch to #2">
 
-After turning the mod on or off, run `/reload-plugins` in any open Claude Code session. To install it by hand instead, run this at the Claude Code prompt:
+`ccswap upgrade` and the menu bar's **Update** update the mod too when it's on. On Windows, or if you upgrade ccswap another way (such as `uv tool upgrade`), update it yourself:
+
+```bash
+claude plugin marketplace update ccswap
+claude plugin update ccswap@ccswap
+```
+
+After turning the mod on or off or updating it, run `/reload-plugins` in any open Claude Code session. To install it by hand instead, run this at the Claude Code prompt:
 
 ```
 /plugin install ccswap --marketplace errhythm/ccswap

@@ -32,4 +32,4 @@ ccswap menubar --service-status      # installed? loaded? pid?
 ccswap menubar --uninstall-service   # stop it and remove the plist
 ```
 
-The agent lives at `~/Library/LaunchAgents/com.ccswap.menubar.plist` and logs to `~/Library/Logs/com.ccswap.menubar.{log,err}`. Click **Update** in the menu to install the new version and restart the menu bar once any in-progress account switch finishes. With a plain uv installation, Update records the `menubar` extra so future upgrades keep the GUI libraries. A terminal `ccswap upgrade` does the same, and leaves the menu bar on its old version if the new one can't load the GUI.
+The agent lives at `~/Library/LaunchAgents/com.ccswap.menubar.plist` and logs to `~/Library/Logs/com.ccswap.menubar.{log,err}`. Click **Update** in the menu to install the new version and restart the menu bar once any in-progress account switch finishes. It also updates the [Claude Code mod](statusline-and-mod.md) if it's on. With a plain uv installation, Update records the `menubar` extra so future upgrades keep the GUI libraries. A terminal `ccswap upgrade` does the same, and leaves the menu bar on its old version if the new one can't load the GUI.

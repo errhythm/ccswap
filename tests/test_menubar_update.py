@@ -10,11 +10,18 @@ import threading
 import pytest
 
 from ccswap import menubar_classic, menubar_controller as mc, menubar_popover, update_check
+from ccswap.exceptions import ConfigError
 from ccswap.settings import set_setting
 from tests.test_menubar_controller import env  # noqa: F401 - fixture
 
 # conftest stubs this for every controller test; these exercise the real one.
 _REAL_CHECK = mc.MenuBarController.__dict__["_check_update"]
+
+
+@pytest.fixture(autouse=True)
+def _mod_off(monkeypatch):
+    """The developer's own Claude Code mod is never read or updated."""
+    monkeypatch.setattr("ccswap.claude_integration.mod_version", lambda: None)
 
 
 @pytest.fixture
@@ -116,6 +123,40 @@ def test_upgrade_quietly_reports_what_landed(monkeypatch, on_disk, version):
     got, message = update_check.upgrade_quietly("1.0.0")
     assert got == version
     assert ("still at" in message) is (version is None)
+
+
+@pytest.mark.parametrize("mod, on_disk, updated", [
+    ("0.1.0", "9.0.0", True),
+    ("9.0.0", "9.0.0", False),  # already matches ccswap
+    (None, "9.0.0", False),  # off
+    ("0.1.0", "1.0.0", False),  # ccswap's own upgrade didn't happen
+])
+def test_upgrade_quietly_updates_the_mod(monkeypatch, mod, on_disk, updated):
+    calls = []
+    monkeypatch.setattr(update_check, "_detect_install_method", lambda: "pipx")
+    monkeypatch.setattr(sys, "platform", "darwin")
+    monkeypatch.setattr(subprocess, "run", lambda *a, **k: subprocess.CompletedProcess(a, 0, "", ""))
+    monkeypatch.setattr(update_check, "_installed_version_on_disk", lambda: on_disk)
+    monkeypatch.setattr("ccswap.claude_integration.mod_version", lambda: mod)
+    monkeypatch.setattr("ccswap.claude_integration.update_mod", lambda: calls.append(1) or "Mod updated.")
+    _, message = update_check.upgrade_quietly("1.0.0")
+    assert bool(calls) is updated
+    assert ("Mod updated." in message) is updated
+
+
+def test_mod_failure_still_restarts_into_the_new_version(monkeypatch):
+    def fail():
+        raise ConfigError("no network")
+
+    monkeypatch.setattr(update_check, "_detect_install_method", lambda: "pipx")
+    monkeypatch.setattr(sys, "platform", "darwin")
+    monkeypatch.setattr(subprocess, "run", lambda *a, **k: subprocess.CompletedProcess(a, 0, "", ""))
+    monkeypatch.setattr(update_check, "_installed_version_on_disk", lambda: "9.0.0")
+    monkeypatch.setattr("ccswap.claude_integration.mod_version", lambda: "0.1.0")
+    monkeypatch.setattr("ccswap.claude_integration.update_mod", fail)
+    version, message = update_check.upgrade_quietly("1.0.0")
+    assert version == "9.0.0"
+    assert "Couldn't update the Claude Code mod" in message
 
 
 @pytest.mark.parametrize("receipt, command", [

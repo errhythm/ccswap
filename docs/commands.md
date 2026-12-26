@@ -122,7 +122,7 @@ ccswap unclaimed                 # List stashed credential entries (slot + why t
 ccswap unclaimed --purge ID      # Drop one (deletes its bytes; recover with /login + `ccswap add`)
 ccswap tui                       # Interactive dashboard (also: bare `ccswap`)
 ccswap watch                     # Dashboard, opened on the live watch page
-ccswap upgrade                   # Upgrade ccswap to the latest version
+ccswap upgrade                   # Upgrade ccswap to the latest version, and the Claude Code mod if it's on
 ccswap purge                     # Remove all ccswap data
 ```
 

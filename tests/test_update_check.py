@@ -9,6 +9,7 @@ from unittest.mock import MagicMock, patch
 
 import pytest
 
+from ccswap.exceptions import ConfigError
 from ccswap.update_check import (
     CACHE_TTL,
     FAILURE_TTL,
@@ -18,6 +19,12 @@ from ccswap.update_check import (
     held_back_release_notice,
     run_self_upgrade,
 )
+
+
+@pytest.fixture(autouse=True)
+def _mod_off(monkeypatch):
+    """The developer's own Claude Code mod is never read or updated."""
+    monkeypatch.setattr("ccswap.claude_integration.mod_version", lambda: None)
 
 
 def _make_pypi_response(version: str) -> MagicMock:
@@ -838,6 +845,49 @@ class TestRunSelfUpgradeRestartsServices:
         ), patch("ccswap.launch_agent.restart_running") as restart:
             assert run_self_upgrade("0.27.2") == 0
         restart.assert_not_called()
+
+
+@patch("ccswap.update_check.sys.platform", "linux")
+@patch("ccswap.update_check._detect_install_method", lambda: "pipx")
+class TestRunSelfUpgradeUpdatesTheMod:
+    """The mod is a Claude Code plugin that no package manager touches, so
+    `ccswap upgrade` updates it too when it is on."""
+
+    @staticmethod
+    def _upgrade(mod, on_disk="0.28.0", returncode=0, **update):
+        with patch("ccswap.update_check.subprocess.run",
+                   return_value=MagicMock(returncode=returncode)), \
+             patch("ccswap.update_check._installed_version_on_disk", return_value=on_disk), \
+             patch("ccswap.claude_integration.mod_version", return_value=mod), \
+             patch("ccswap.claude_integration.update_mod", **update) as update_mod:
+            return run_self_upgrade("0.27.2"), update_mod
+
+    # An unchanged ccswap still updates an old mod: ccswap may have been
+    # upgraded by uv directly, or by a build from before this existed.
+    @pytest.mark.parametrize("on_disk", ["0.28.0", "0.27.2", None])
+    def test_updates_an_old_mod(self, on_disk, capsys):
+        code, update_mod = self._upgrade("0.1.0", on_disk, return_value="mod updated")
+        assert code == 0
+        update_mod.assert_called_once_with()
+        assert "mod updated" in capsys.readouterr().out
+
+    @pytest.mark.parametrize("mod, returncode", [
+        (None, 0),  # off, or no Claude Code
+        ("0.28.0", 0),  # already matches ccswap
+        ("0.1.0", 2),  # ccswap's own upgrade failed
+    ])
+    def test_leaves_the_mod_alone(self, mod, returncode):
+        code, update_mod = self._upgrade(mod, returncode=returncode)
+        assert code == returncode
+        update_mod.assert_not_called()
+
+    def test_mod_failure_only_warns(self, capsys):
+        code, _ = self._upgrade("0.1.0", side_effect=ConfigError("no network"))
+        assert code == 0
+        captured = capsys.readouterr()
+        text = captured.out + captured.err
+        assert "ccswap upgraded: 0.27.2 -> 0.28.0" in text and "no network" in text
+        assert "claude plugin update ccswap@ccswap" in text
 
 
 @patch("ccswap.update_check.sys.platform", "darwin")

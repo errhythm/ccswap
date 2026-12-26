@@ -139,7 +139,7 @@ npm install && npm run dev   # loads it into Raycast; stop with Ctrl+C, the comm
 ## Updating and uninstalling
 
 ```bash
-ccswap upgrade        # detects uv or pipx and upgrades
+ccswap upgrade        # detects uv or pipx and upgrades; updates the Claude Code mod if it's on
 
 ccswap purge          # remove all ccswap data, then:
 uv tool uninstall ccswap    # or: pipx uninstall ccswap

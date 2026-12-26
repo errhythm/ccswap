@@ -43,6 +43,7 @@ _logger = logging.getLogger("ccswap")
 
 STATUSLINE_COMMAND = "ccswap statusline"
 PLUGIN_ID = "ccswap@ccswap"
+MARKETPLACE_NAME = "ccswap"
 MARKETPLACE_SOURCE = "errhythm/ccswap"
 RELOAD_HINT = "Run /reload-plugins in open Claude Code sessions to apply it."
 
@@ -278,14 +279,19 @@ def _user_install(claude: str) -> dict | None:
     )
 
 
+def mod_version() -> str | None:
+    """The version of the mod that is on, or None when it is off."""
+    claude = shutil.which("claude")
+    entry = _user_install(claude) if claude else None
+    if entry is None or entry.get("enabled") is not True:
+        return None
+    return str(entry.get("version") or "unknown")
+
+
 def mod_installed() -> bool:
     """True when ccswap@ccswap is installed at user scope and enabled; a
     disabled install reads as off (turning it on enables it)."""
-    claude = shutil.which("claude")
-    if not claude:
-        return False
-    entry = _user_install(claude)
-    return entry is not None and entry.get("enabled") is True
+    return mod_version() is not None
 
 
 def install_mod() -> str:
@@ -310,6 +316,28 @@ def install_mod() -> str:
     if installed.returncode != 0:
         raise _failure(installed, "claude plugin install")
     return f"Claude Code mod on. {RELOAD_HINT}"
+
+
+def update_mod() -> str:
+    """Update the installed mod to the marketplace's current version."""
+    claude = _claude_bin()
+    before = mod_version()
+    # `plugin update` compares against the local marketplace clone, which
+    # Claude Code doesn't refresh by default for third-party marketplaces.
+    refreshed = _run(
+        [claude, "plugin", "marketplace", "update", MARKETPLACE_NAME], _INSTALL_TIMEOUT_S
+    )
+    if refreshed.returncode != 0:
+        raise _failure(refreshed, "claude plugin marketplace update")
+    updated = _run(
+        [claude, "plugin", "update", PLUGIN_ID, "--scope", "user"], _INSTALL_TIMEOUT_S
+    )
+    if updated.returncode != 0:
+        raise _failure(updated, "claude plugin update")
+    after = mod_version()
+    if after == before:
+        return f"Claude Code mod is still at {after}."
+    return f"Claude Code mod updated: {before} -> {after}. {RELOAD_HINT}"
 
 
 def uninstall_mod() -> str:

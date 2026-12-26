@@ -245,6 +245,41 @@ class TestMod:
              patch("subprocess.run", return_value=_done(stdout=json.dumps([entry]))):
             assert ci.mod_installed() is False
 
+    @staticmethod
+    def _listing(version):
+        entry = {"id": "ccswap@ccswap", "scope": "user", "enabled": True, "version": version}
+        return _done(stdout=json.dumps([entry]))
+
+    def test_update_refreshes_the_marketplace_first(self):
+        # The plugin installs from the marketplace's local clone, so without
+        # the refresh `plugin update` finds nothing newer.
+        results = [self._listing("0.1.0"), _done(), _done(), self._listing("1.14.0")]
+        with patch("shutil.which", return_value="/bin/claude"), \
+             patch("subprocess.run", side_effect=results) as run:
+            msg = ci.update_mod()
+        assert [c.args[0] for c in run.call_args_list[1:3]] == [
+            ["/bin/claude", "plugin", "marketplace", "update", "ccswap"],
+            ["/bin/claude", "plugin", "update", "ccswap@ccswap", "--scope", "user"],
+        ]
+        assert "0.1.0 -> 1.14.0" in msg and "/reload-plugins" in msg
+
+    def test_update_says_when_nothing_changed(self):
+        results = [self._listing("1.14.0"), _done(), _done(), self._listing("1.14.0")]
+        with patch("shutil.which", return_value="/bin/claude"), \
+             patch("subprocess.run", side_effect=results):
+            assert ci.update_mod() == "Claude Code mod is still at 1.14.0."
+
+    @pytest.mark.parametrize("steps, calls", [
+        ([_done(1, stderr="boom")], 2),
+        ([_done(), _done(1, stderr="boom")], 3),
+    ])
+    def test_update_failure_raises(self, steps, calls):
+        with patch("shutil.which", return_value="/bin/claude"), \
+             patch("subprocess.run", side_effect=[self._listing("0.1.0"), *steps]) as run:
+            with pytest.raises(ConfigError, match="boom"):
+                ci.update_mod()
+        assert run.call_count == calls
+
 
 class TestConfigSurface:
     def _config(self, argv, capsys):

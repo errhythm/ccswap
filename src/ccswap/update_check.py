@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import importlib.util
 import json
+import logging
 import os
 import re
 import subprocess
@@ -14,7 +15,13 @@ from pathlib import Path
 from typing import Any, NamedTuple
 
 import ccswap
+# Imported up front: after an upgrade, a late import would load the new
+# version's file into this old process.
+from ccswap import claude_integration
 from ccswap.cache import CACHE_DIR, MISSING, read_cache, write_cache
+from ccswap.exceptions import ConfigError
+
+_logger = logging.getLogger("ccswap")
 
 CACHE_PATH = CACHE_DIR / "update_check.json"
 CACHE_TTL = 24 * 3600  # A successful lookup is kept for a day.
@@ -451,7 +458,16 @@ def upgrade_quietly(current_version: str, *, classic: bool = False) -> tuple[str
             f"Reinstall 'ccswap[menubar]' with {method} and your original install options, then reopen it."
         )
     if after != current_version:
-        return after, f"Updated ccswap to {after}."
+        message = f"Updated ccswap to {after}."
+        if _mod_outdated(after):
+            try:
+                message += f" {claude_integration.update_mod()}"
+            except ConfigError as e:
+                _logger.warning("Claude Code mod update failed: %s", e)
+                message += (
+                    " Couldn't update the Claude Code mod. Run `ccswap upgrade` in a terminal to retry."
+                )
+        return after, message
     return None, (
         f"ccswap is still at {current_version}. Run `ccswap upgrade` in a terminal "
         "to see why (a version pin or a release cooldown can hold it back)."
@@ -521,6 +537,33 @@ def _restart_services(menubar: bool = True) -> None:
             print(f"Couldn't restart {label}; it still runs the old version.")
 
 
+def _mod_outdated(installed: str | None) -> bool:
+    """Whether the Claude Code mod is on at another version than ``installed``.
+
+    The mod is released with ccswap under the same version, so a match needs
+    no network.
+    """
+    return claude_integration.mod_version() not in (None, installed)
+
+
+def _update_mod(installed: str | None) -> None:
+    """Bring the Claude Code mod along when it is on. A failure only warns."""
+    from ccswap.printer import warning
+
+    if not _mod_outdated(installed):
+        return
+    print("Updating the Claude Code mod...", flush=True)
+    try:
+        print(claude_integration.update_mod())
+    except ConfigError as e:
+        warning(
+            f"Couldn't update the Claude Code mod: {e}\n"
+            "To update it yourself, run:\n"
+            f"  claude plugin marketplace update {claude_integration.MARKETPLACE_NAME}\n"
+            f"  claude plugin update {claude_integration.PLUGIN_ID}"
+        )
+
+
 def run_self_upgrade(current_version: str | None = None) -> int:
     """Run the appropriate upgrade command for the current install method.
 
@@ -530,6 +573,7 @@ def run_self_upgrade(current_version: str | None = None) -> int:
     manager can exit 0 without changing anything (uv's "Nothing to upgrade",
     #491). A uv install with a release cooldown also gets told about a release
     the cooldown hides, since uv itself only reports "Nothing to upgrade".
+    The Claude Code mod is updated too when it is on.
     """
     from ccswap.printer import accent, error, warning
 
@@ -605,6 +649,7 @@ def run_self_upgrade(current_version: str | None = None) -> int:
         _restart_services(menubar=menubar_ok)
     elif before and after:
         print(f"ccswap is still at {after}.")
+    _update_mod(after)
 
     if method == "uv":
         notice = held_back_release_notice(current_version)
