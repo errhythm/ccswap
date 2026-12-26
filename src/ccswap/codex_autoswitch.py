@@ -222,17 +222,22 @@ class CodexAutoSwitchEngine:
         """The active Codex account's outdated reading, if it still says to leave.
 
         Usage only rises until a window resets, so an old reading at a switch
-        line stays true until then. Below the line it proves nothing.
+        line stays true until then. Below the line it proves nothing. Each
+        window is judged by its own reset and dropped once that has passed or
+        if it is unknown: a 5h reset doesn't free up a spent weekly window.
         """
         usage = account.usage.last_good
         if (self.PROVIDER != "codex" or account.usage.sentinel is not None
                 or not isinstance(usage, dict)):
             return None
-        pct = self._binding_pct(usage, now, gates)
-        if pct is None or pct < self.settings.threshold:
-            return None
-        resets = [parse_reset_ts(resets_at) for _, _, resets_at in self._gate_windows(usage, now)]
-        return usage if all(ts is not None and ts > now for ts in resets) else None
+        live = {}
+        for key in ("five_hour", "weekly"):
+            window = usage.get(key)
+            reset = parse_reset_ts(window.get("resets_at")) if isinstance(window, dict) else None
+            if reset is not None and reset > now:
+                live[key] = window
+        pct = self._binding_pct(live, now, gates)
+        return live if pct is not None and pct >= self.settings.threshold else None
 
     def _binding_pct(
         self, usage: dict | None, now: float, gates: dict[str, float] | None = None

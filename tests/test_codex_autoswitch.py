@@ -797,3 +797,29 @@ def test_stale_active_reading_over_the_line_counts_until_its_window_resets(
     )
 
     assert switched_to == expected
+
+
+@pytest.mark.parametrize("five_hour,weekly,trigger", [
+    ((10, 999), (100, 9_000), "at-limit"),   # only the 5h window has reset
+    ((0, None), (100, 9_000), "at-limit"),   # an idle 5h window can lack a reset time
+    ((100, 999), (95, 9_000), "proactive"),  # the full 5h window has reset, weekly is at 95%
+    ((100, 999), (20, 9_000), None),         # the only window at its line has reset
+    ((100, None), (20, 9_000), None),        # no telling whether it has
+])
+def test_stale_active_windows_each_count_until_their_own_reset(
+    tmp_path, monkeypatch, five_hour, weekly, trigger
+):
+    monkeypatch.setattr("ccswap.codex.is_codex_running", lambda: False)
+    active = replace(_account("1", 0, active=True), usage=UsageEntry(last_good={
+        key: {"pct": pct, "resets_at": resets_at and datetime.fromtimestamp(
+            resets_at, tz=timezone.utc).isoformat()}
+        for key, (pct, resets_at) in {"five_hour": five_hour, "weekly": weekly}.items()
+    }))
+    _, switched_to, events = _run_tick(
+        tmp_path, _aged(active, STALE_OK_S + 1), _account("2", 10),
+    )
+
+    assert switched_to == (["2"] if trigger else [])
+    assert [event.trigger for event in events if event.kind == "switch"] == (
+        [trigger] if trigger else []
+    )
