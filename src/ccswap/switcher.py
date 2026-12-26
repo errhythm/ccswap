@@ -635,6 +635,11 @@ def _is_windows_console(fd: int) -> bool:
         return False
 
 
+# Two reads of one sign-in's ``refreshTokenExpiresAt`` can differ by the time a
+# refresh took, because it is computed from a lifetime in seconds.
+_SIGN_IN_DATE_JITTER_MS = 5_000
+
+
 class ClaudeAccountSwitcher:
     """Multi-account switcher for Claude Code."""
 
@@ -8967,38 +8972,59 @@ class ClaudeAccountSwitcher:
         return result
 
     @staticmethod
-    def _slot_supersedes_live(backup: str | None, live: str) -> bool:
-        """Whether the slot's stored credential is a NEWER LOGIN than live.
+    def _is_later_copy(stored: str, live: str) -> bool:
+        """Whether ``stored`` is a later copy of an account's login than
+        ``live``: its access token expires later, both expiries known.
 
-        ``refreshTokenExpiresAt`` is stamped when a login is issued and stays
-        constant across the refresh-token rotations inside that family, so a
-        strictly greater value on the slot means the slot holds a login issued
-        later than the live copy — an out-of-band re-login registered with
-        ``cswap add`` while a stale credential was still sitting in the live
-        file.
+        ``refreshTokenExpiresAt`` can only rule ``stored`` out, when ``live``'s
+        is later by more than the jitter. A later one on ``stored`` proves
+        nothing: a refresh can lower that date within one sign-in, and the
+        refresh token on ``stored`` is then the spent one.
 
-        Re-syncing live over that (the own-rotated path, which is right when
-        live is the newer side) reverts the slot to the older family. Nothing
-        recovers it: the older family is still alive, so no poll ever 401s, and
-        the slot quietly expires on the old deadline while the user believes
-        they re-logged in. See #302.
-
-        False whenever the comparison cannot be made — an absent or
-        non-numeric stamp on either side leaves the pre-existing behaviour
-        exactly as it was, since this guard may only ever *skip* a write.
+        A date that is not a number orders nothing, so ``live`` may replace
+        ``stored``.
         """
-        if not backup:
+        old = oauth.extract_oauth_data(stored) or {}
+        new = oauth.extract_oauth_data(live) or {}
+        try:
+            # Not float(), which reads a number out of text.
+            signed_in, live_signed_in, ends, live_ends = (
+                (data.get(key) or 0) + 0.0
+                for key in ("refreshTokenExpiresAt", "expiresAt")
+                for data in (old, new)
+            )
+        except (TypeError, OverflowError):
             return False
-        slot_oauth = oauth.extract_oauth_data(backup)
-        live_oauth = oauth.extract_oauth_data(live)
-        if not isinstance(slot_oauth, dict) or not isinstance(live_oauth, dict):
+        if signed_in and live_signed_in and (
+            live_signed_in - signed_in > _SIGN_IN_DATE_JITTER_MS
+        ):
             return False
-        slot_exp = slot_oauth.get("refreshTokenExpiresAt")
-        live_exp = live_oauth.get("refreshTokenExpiresAt")
-        for value in (slot_exp, live_exp):
-            if isinstance(value, bool) or not isinstance(value, (int, float)):
-                return False
-        return slot_exp > live_exp
+        return ends > live_ends > 0
+
+    def _slot_supersedes_live(
+        self, account_num: str, email: str, backup: str | None, live: str
+    ) -> bool:
+        """Whether the slot's stored login is a later copy than ``live``
+        (:meth:`_is_later_copy`), so ``live`` must not be stored over it.
+
+        Never for a stored login that its ids or a probe give to another
+        account, since a date does not order two accounts' logins, nor for
+        one the server refused: a new sign-in must still be saved over it.
+        """
+        if not backup or not self._is_later_copy(backup, live):
+            return False
+        account = self.account_identity(account_num)
+        ids = oauth.login_account_ids(backup)
+        if ids and self._login_ids_fit_slot(account, *ids) is False:
+            return False
+        fingerprint = oauth.credential_fingerprint(backup)
+        if self._probe_verdicts.get(
+            self._lineage_key(account_num, email, fingerprint or "")
+        ) is False:
+            return False
+        identity = (email, account["organizationUuid"])
+        row = self._usage_store.entries({account_num: identity})[account_num]
+        return not row.token_dead(stored_fp=fingerprint)
 
     def _classify_outgoing_credential(
         self,
@@ -9023,11 +9049,9 @@ class ClaudeAccountSwitcher:
           (the live→backup re-sync that keeps slots alive across Claude
           Code's routine refresh-token rotations).
         - ``"own-superseded"`` — resolved to this slot's identity, but the
-          slot's stored backup is a NEWER login than the live credential
-          (``refreshTokenExpiresAt`` strictly greater). Backing live up would
-          revert an out-of-band re-login to the older family, which never
-          401s and so is never recovered (#302). Config backed up; the
-          credential write is skipped.
+          slot's stored backup is a later copy than the live credential
+          (:meth:`_slot_supersedes_live`). Config backed up; the live login
+          is set aside instead of stored.
         - ``"foreign"``        — uuid-positively *another* managed slot's
           (``foreign_slot``, resolved by the profile endpoint or named by the
           login's own account ids when it gave no answer) holding a
@@ -9167,7 +9191,9 @@ class ClaudeAccountSwitcher:
         if r_uuid and own_uuid and r_uuid == own_uuid and (
             not r_org or not own_org or r_org == own_org
         ):
-            if self._slot_supersedes_live(backup, original_creds):
+            if self._slot_supersedes_live(
+                current_account, current_email, backup, original_creds
+            ):
                 return ("own-superseded", None)
             return ("own-rotated", None)
         slot = self._find_account_slot(data, r_email, r_org) if r_email else None
@@ -9193,7 +9219,9 @@ class ClaudeAccountSwitcher:
                     slot = num
                     break
         if slot == current_account:
-            if self._slot_supersedes_live(backup, original_creds):
+            if self._slot_supersedes_live(
+                current_account, current_email, backup, original_creds
+            ):
                 return ("own-superseded", None)
             return ("own-rotated", None)
         if slot is None:
@@ -9270,7 +9298,9 @@ class ClaudeAccountSwitcher:
         ) is False:
             return ("known-foreign", None)
         if owner is not None:
-            if self._slot_supersedes_live(backup, original_creds):
+            if self._slot_supersedes_live(
+                current_account, current_email, backup, original_creds
+            ):
                 return ("own-superseded", None)
             return ("own-rotated", None)
         kind, slot = self._verdict_without_identity(
@@ -9323,7 +9353,7 @@ class ClaudeAccountSwitcher:
         current_account: str,
         resolved: dict | None,
     ) -> str:
-        """Preserve an unowned live credential before it is overwritten.
+        """Preserve a live credential no slot takes before it is overwritten.
 
         Raises on failure — a successful stash is the license to overwrite the
         live store (the bytes may be the only live copy of some account's
@@ -9358,10 +9388,17 @@ class ClaudeAccountSwitcher:
                 "credentialsMtime": creds_mtime,
             },
         )
-        self._logger.warning(
+        # A login set aside as displaced can be the slot's own, older one.
+        message = (
+            "Live credential set aside before it was replaced, under "
+            "Account-%s (%s): stashed as %s (credentials mtime %s)."
+            if reason == "displaced-live-login" else
             "Live credential does not belong to Account-%s (%s): stashed as %s "
             "(credentials mtime %s). Something outside ccswap rewrote the live "
-            "login after the last switch.",
+            "login after the last switch."
+        )
+        self._logger.warning(
+            message,
             current_account,
             reason,
             entry_id,
@@ -10072,22 +10109,21 @@ class ClaudeAccountSwitcher:
                         "not be verified — pre-fix backup)"
                     )
                 elif kind == "own-superseded":
-                    # The slot holds a NEWER login than the live copy: an
-                    # out-of-band re-login was registered while a stale
-                    # credential still sat in the live file. Writing live over
-                    # it would revert that login to the older family, and
-                    # because the older family is still alive nothing ever
-                    # 401s to trigger recovery — the slot would just expire on
-                    # the old deadline (#302). Config backup only; the live
-                    # bytes are this account's own superseded family, so there
-                    # is nothing worth preserving.
+                    # The slot holds a later copy than the live store, as after
+                    # a refresh that reached only the backup. Writing live over
+                    # it would lose that copy. The live login is set aside, so
+                    # a wrong call here stays recoverable, and a failure to do
+                    # that aborts the switch.
+                    self._stash_live_credential(
+                        original_creds, "displaced-live-login",
+                        current_account, provenance.get("resolved"),
+                    )
                     self._write_account_config(
                         current_account, current_email, original_config
                     )
                     self._logger.info(
                         f"Backed up account {current_account} (config only; "
-                        "the stored credential is a newer login than the live "
-                        "one and was kept)"
+                        "the stored login is newer)"
                     )
                 elif kind == "own-bytes":
                     # Untouched since cswap wrote it — the slot already holds
