@@ -212,7 +212,27 @@ class CodexAutoSwitchEngine:
             self._emit(event)
 
     def _decision_usage(self, account) -> dict | None:
-        return account.usage.last_good if account.usage.sentinel is None else None
+        # A failed fetch keeps the last good numbers for display, however old.
+        value = account.usage.decision_value()
+        return value if isinstance(value, dict) else None
+
+    def _stale_over_line(
+        self, account, now: float, gates: dict[str, float]
+    ) -> dict | None:
+        """The active Codex account's outdated reading, if it still says to leave.
+
+        Usage only rises until a window resets, so an old reading at a switch
+        line stays true until then. Below the line it proves nothing.
+        """
+        usage = account.usage.last_good
+        if (self.PROVIDER != "codex" or account.usage.sentinel is not None
+                or not isinstance(usage, dict)):
+            return None
+        pct = self._binding_pct(usage, now, gates)
+        if pct is None or pct < self.settings.threshold:
+            return None
+        resets = [parse_reset_ts(resets_at) for _, _, resets_at in self._gate_windows(usage, now)]
+        return usage if all(ts is not None and ts > now for ts in resets) else None
 
     def _binding_pct(
         self, usage: dict | None, now: float, gates: dict[str, float] | None = None
@@ -309,6 +329,9 @@ class CodexAutoSwitchEngine:
             number: self._decision_usage(account)
             for number, account in accounts.items()
         }
+        overrides = _codex_gates(self.settings, self.PROVIDER)
+        if usage[current] is None:
+            usage[current] = self._stale_over_line(accounts[current], now, overrides)
         headroom = {
             number: (100.0 - pct)
             if (pct := self._binding_pct(value, now)) is not None
@@ -352,7 +375,6 @@ class CodexAutoSwitchEngine:
                 )
             )
             return TickOutcome.NO_ACTION
-        overrides = _codex_gates(self.settings, self.PROVIDER)
         policy = {
             number: self._binding_pct(value, now, overrides)
             for number, value in usage.items()
