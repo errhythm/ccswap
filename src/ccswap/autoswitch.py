@@ -52,7 +52,12 @@ from typing import ClassVar
 
 from ccswap import oauth, poll_policy
 from ccswap.exceptions import ClaudeSwitchError, LockError
-from ccswap.json_output import SCHEMA_VERSION, USAGE_TOKEN_EXPIRED
+from ccswap.json_output import (
+    SCHEMA_VERSION,
+    USAGE_NO_CREDENTIALS,
+    USAGE_RELOGIN_REQUIRED,
+    USAGE_TOKEN_EXPIRED,
+)
 from ccswap.locking import FileLock
 from ccswap.notify import EventNotifier
 from ccswap.quota_display import QuotaDirection, QuotaDisplay
@@ -606,6 +611,37 @@ class UnquarantineEvent(AutoSwitchEvent):
 
     def human(self, mode: QuotaDisplay = QuotaDisplay()) -> str:
         return f"Account-{self.number} ({self.email}) back in rotation ({self.reason})"
+
+
+@dataclass(frozen=True)
+class ReloginRequiredEvent(AutoSwitchEvent):
+    """A managed Claude account has no usable login and needs sign-in.
+
+    Sent on every tick while the account reports ``re-login needed`` or
+    ``no credentials``; notify repeats it at most hourly per account.
+    """
+
+    kind: ClassVar[str] = "relogin-required"
+    account: dict  # account_ref shape
+    reason: str
+    instruction: str
+
+    @property
+    def dedup_key(self) -> str | None:
+        return f"{self.account.get('number')}|{self.account.get('email')}"
+
+    def _fields(self) -> dict:
+        return {
+            "account": self.account,
+            "reason": self.reason,
+            "instruction": self.instruction,
+        }
+
+    def human(self, mode: QuotaDisplay = QuotaDisplay()) -> str:
+        who = f"Account-{self.account.get('number')}"
+        if self.account.get("email"):
+            who += f" ({self.account['email']})"
+        return f"{who}: {self.reason} — {self.instruction}"
 
 
 @dataclass(frozen=True)
@@ -1574,6 +1610,31 @@ class AutoSwitchEngine:
         except Exception:
             _logger.debug("spend alert check failed", exc_info=True)
 
+    def _check_relogin_required(
+        self, current: str | None, entries: Mapping[str, UsageEntry]
+    ) -> None:
+        """Emit ``relogin-required`` for each enabled OAuth account whose login is gone."""
+        disabled = set(self.switcher.disabled_account_numbers())
+        for num, entry in entries.items():
+            if num in disabled or self.switcher.account_kind_for(num) == "api_key":
+                continue
+            sentinel = entry.sentinel
+            if sentinel not in (USAGE_RELOGIN_REQUIRED, USAGE_NO_CREDENTIALS):
+                continue
+            email = self.switcher.account_email(num) or ""
+            instruction = (
+                "run '/login' in Claude Code, then 'ccswap add'"
+                if num == current
+                else f"run 'ccswap relogin {num}'"
+            )
+            self._emit(
+                ReloginRequiredEvent(
+                    account=_ref(num, email),
+                    reason=sentinel,
+                    instruction=instruction,
+                )
+            )
+
     def _check_waste(self, usage: dict) -> None:
         """Warn once per account per weekly reset when much of it is unused.
 
@@ -1820,6 +1881,7 @@ class AutoSwitchEngine:
 
         self._check_waste(usage)
         self._check_spend_alerts(usage, entries=entries, state=state)
+        self._check_relogin_required(current, entries)
 
         if not self._model_check_done:
             self._check_model_names(quarantined, usage)

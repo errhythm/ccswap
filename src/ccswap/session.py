@@ -83,7 +83,11 @@ from ccswap.fsutil import (
 )
 from ccswap.locking import FileLock
 from ccswap.models import Platform
-from ccswap.json_output import USAGE_TOKEN_EXPIRED
+from ccswap.json_output import (
+    USAGE_NO_CREDENTIALS,
+    USAGE_RELOGIN_REQUIRED,
+    USAGE_TOKEN_EXPIRED,
+)
 from ccswap.paths import get_default_claude_config_home, get_default_global_config_path
 from ccswap.printer import accent, dimmed, muted, warning
 from ccswap.process_detection import ClaudeSession, list_sessions, scan_sessions
@@ -975,6 +979,81 @@ def auto_pick_slot(
             session_starts, base_sessions = _scan_sessions()
             return _select(write_lease=False)
     return _select(write_lease=False)
+
+
+def describe_fail_closed_block(
+    switcher: ClaudeAccountSwitcher,
+    *,
+    require_session: bool = False,
+) -> str:
+    """Summarize why ``auto_pick_slot(..., fail_closed=True)`` found no account.
+
+    Reads only the cached usage store (no network requests) so a fail-closed
+    exit-3 message names which accounts are over their quota cap (with reset
+    time) and which need re-login.
+    """
+    seq = switcher._get_sequence_data_migrated() or {}
+    order = [str(num) for num in seq.get("sequence", [])]
+    if not order:
+        return ""
+    accounts = seq.get("accounts") if isinstance(seq.get("accounts"), dict) else {}
+    settings = load_settings(switcher.backup_dir)
+    current = SessionManager._default_login_identity()
+    active = switcher._find_account_slot(seq, *current) if current else None
+    entries = switcher.usage_entries_by_account(fetch=set())
+    gates = gate_thresholds(settings)
+    hard_ceiling = load_guard_settings(switcher.backup_dir).block_threshold
+    ceiling_gates = GateThresholds(
+        hard_ceiling,
+        {k: min(v, hard_ceiling) for k, v in gates.overrides.items() if v < gates.default},
+    )
+    models = effective_model_names(settings)
+    account_windows = parse_window_selection(settings.windows)
+
+    parts: list[str] = []
+    for n in order:
+        if switcher._disabled_from_data(seq, n) or switcher.account_kind_for(n) == "api_key":
+            continue
+        record = accounts.get(n) if isinstance(accounts.get(n), dict) else {}
+        email = record.get("email") or ""
+        who = f"Account-{n} ({email})" if email else f"Account-{n}"
+        if require_session and n == active:
+            parts.append(f"{who}: active login skipped (--require-session)")
+            continue
+        entry = entries.get(n)
+        sentinel = getattr(entry, "sentinel", None) if entry is not None else None
+        dv = entry.decision_value() if entry is not None else None
+        if sentinel in (USAGE_RELOGIN_REQUIRED, USAGE_NO_CREDENTIALS):
+            fix = (
+                "run '/login', then 'ccswap add'"
+                if n == active
+                else f"run 'ccswap relogin {n}'"
+            )
+            parts.append(f"{who}: {sentinel} ({fix})")
+            continue
+        if isinstance(dv, str) and dv != USAGE_TOKEN_EXPIRED:
+            parts.append(f"{who}: {dv}")
+            continue
+        usage_dict = dv if isinstance(dv, dict) else None
+        if usage_dict is None and entry is not None and isinstance(getattr(entry, "last_good", None), dict):
+            usage_dict = _unexpired_usage_floor(entry.last_good) or None
+        windows = (
+            oauth.relevant_windows(usage_dict, models, account_windows)
+            if usage_dict
+            else []
+        )
+        if windows:
+            label, pct, resets_at = max(
+                windows,
+                key=lambda w: (w[1] - ceiling_gates.for_label(w[0]), w[1]),
+            )
+            reset_note = f", resets {resets_at}" if resets_at else ""
+            parts.append(f"{who}: {label} {pct:.10g}%{reset_note}")
+        elif dv == USAGE_TOKEN_EXPIRED:
+            parts.append(f"{who}: {USAGE_TOKEN_EXPIRED}")
+        else:
+            parts.append(f"{who}: usage unavailable")
+    return "; ".join(parts)
 
 
 def pick_mapped_slot(

@@ -62,6 +62,7 @@ _EVENT_ROLES = {
     "switch": "accent",
     "error": "sev_warn",
     "account-quarantined": "sev_warn",
+    "relogin-required": "sev_warn",
     "waste-warning": "sev_warn",
     "all-exhausted": "sev_crit",
 }

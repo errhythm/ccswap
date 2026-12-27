@@ -24,12 +24,13 @@ just triggered must still go out, so exit waits at most the timeout.
 Failures are logged, never raised: a broken notifier must not stop
 switching. The kinds that recur while a condition lasts (``all-exhausted``
 on every blocked tick, ``account-exhausted``, a repeated ``error``, ``switch-blocked``,
-``agy-recovery-required``, ``codex-credits-spent``) are sent once per distinct message per
+``agy-recovery-required``, ``relogin-required``, ``codex-credits-spent``) are sent once per distinct message per
 ``REPEAT_S``, with digits ignored so a moving reset time or count still
 counts as the same message. An event whose ``dedup_key`` is set is keyed on
 that instead, so ``switch-blocked`` repeats once per active account,
 ``account-exhausted`` once per exhausted slot,
-``agy-recovery-required`` once per Antigravity account and
+``agy-recovery-required`` once per Antigravity account,
+``relogin-required`` once per Claude account and
 ``codex-credits-spent`` once per Codex account. The engine already
 reports every other kind once per change, account or reset, so those are
 always sent.
@@ -61,7 +62,7 @@ REPEAT_S = 3600.0
 # Kinds the engine emits on every tick while the condition lasts.
 _REPEATING = frozenset({
     "all-exhausted", "account-exhausted", "error", "switch-blocked",
-    "agy-recovery-required", "codex-credits-spent",
+    "agy-recovery-required", "relogin-required", "codex-credits-spent",
 })
 
 _TITLES = {
@@ -73,6 +74,7 @@ _TITLES = {
     "error": "Auto-switch error",
     "switch-blocked": "Auto-switch blocked",
     "agy-recovery-required": "Login needs recovery",
+    "relogin-required": "Login expired",
     "config-warning": "Configuration warning",
     "waste-warning": "Quota about to go unused",
     "spend-active": "Extra usage spend started",
