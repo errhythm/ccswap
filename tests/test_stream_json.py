@@ -8,7 +8,7 @@ from unittest.mock import MagicMock, patch
 
 import pytest
 
-from ccswap import cli, stream_json
+from ccswap import cli, session, stream_json
 from ccswap.json_output import USAGE_NO_CREDENTIALS, USAGE_RELOGIN_REQUIRED
 from ccswap.settings import set_setting
 from ccswap.switcher import ClaudeAccountSwitcher
@@ -69,7 +69,7 @@ def test_fail_closed_quota_summary_picks_earliest_reset_and_mentions_relogin(
         ),
     }
     monkeypatch.setattr(
-        stream_json.SessionManager,
+        session.SessionManager,
         "_default_login_identity",
         staticmethod(lambda: ("later@example.com", "")),
     )
@@ -115,11 +115,92 @@ def test_fail_closed_quota_summary_returns_none_for_pure_auth_outage(
         ),
     }
     monkeypatch.setattr(
-        stream_json.SessionManager,
+        session.SessionManager,
         "_default_login_identity",
         staticmethod(lambda: ("a@example.com", "")),
     )
 
+    assert stream_json.fail_closed_quota_summary(sw) is None
+
+
+def _switcher_with_usage(monkeypatch, tmp_path, *usage):
+    """A switcher whose accounts 1..n have the given cached usage windows."""
+    backup = tmp_path / "backup"
+    backup.mkdir()
+    sw = MagicMock()
+    sw.backup_dir = backup
+    sw._get_sequence_data_migrated.return_value = {
+        "sequence": list(range(1, len(usage) + 1)),
+        "accounts": {str(n): {"email": f"{n}@example.com"} for n in range(1, len(usage) + 1)},
+    }
+    sw._disabled_from_data.side_effect = ClaudeAccountSwitcher._disabled_from_data
+    sw._find_account_slot.return_value = "1"
+    sw.account_kind_for.return_value = "oauth"
+    sw.usage_entries_by_account.return_value = {
+        str(n): MagicMock(sentinel=None, decision_value=lambda u=u: u, last_good=u)
+        for n, u in enumerate(usage, 1)
+    }
+    monkeypatch.setattr(
+        session.SessionManager,
+        "_default_login_identity",
+        staticmethod(lambda: ("1@example.com", "")),
+    )
+    return sw
+
+
+BOTH_OVER = {
+    "five_hour": {"pct": 100.0, "resets_at": "2026-12-28T12:00:00Z"},
+    "seven_day": {"pct": 99.0, "resets_at": "2026-12-31T00:00:00Z"},
+}
+
+
+def test_fail_closed_quota_summary_waits_for_every_window_over_its_gate(monkeypatch, tmp_path):
+    """The 5-hour window is further over, but the weekly one still blocks after it resets."""
+    summary = stream_json.fail_closed_quota_summary(
+        _switcher_with_usage(monkeypatch, tmp_path, BOTH_OVER)
+    )
+    assert summary is not None
+    assert summary.rate_limit_type == "seven_day"
+    assert summary.resets_at_iso == "2026-12-31T00:00:00Z"
+    assert summary.resets_at_epoch == 1798675200
+    assert "7d 99%, resets 2026-12-31T00:00:00Z" in summary.message
+
+
+def test_fail_closed_quota_summary_reports_the_account_that_frees_up_first(monkeypatch, tmp_path):
+    """Account 1 has the earliest single reset; account 2 is usable first."""
+    weekly = {
+        "five_hour": {"pct": 10.0, "resets_at": "2026-12-28T11:00:00Z"},
+        "seven_day": {"pct": 98.0, "resets_at": "2026-12-29T00:00:00Z"},
+    }
+    summary = stream_json.fail_closed_quota_summary(
+        _switcher_with_usage(monkeypatch, tmp_path, BOTH_OVER, weekly)
+    )
+    assert summary is not None
+    assert summary.rate_limit_type == "seven_day"
+    assert summary.resets_at_iso == "2026-12-29T00:00:00Z"
+
+
+def test_fail_closed_quota_summary_reset_is_unknown_when_a_blocking_window_has_none(
+    monkeypatch, tmp_path
+):
+    unknown = {
+        "five_hour": {"pct": 100.0, "resets_at": "2026-12-28T12:00:00Z"},
+        "seven_day": {"pct": 99.0, "resets_at": None},
+    }
+    summary = stream_json.fail_closed_quota_summary(
+        _switcher_with_usage(monkeypatch, tmp_path, unknown)
+    )
+    assert summary is not None
+    assert summary.rate_limit_type == "seven_day"
+    assert summary.resets_at_iso is None
+    assert summary.resets_at_epoch is None
+
+
+def test_fail_closed_quota_summary_returns_none_when_no_account_is_over_its_gate(
+    monkeypatch, tmp_path
+):
+    roomy = {"five_hour": {"pct": 20.0, "resets_at": "2026-12-28T12:00:00Z"}}
+    sw = _switcher_with_usage(monkeypatch, tmp_path, roomy)
     assert stream_json.fail_closed_quota_summary(sw) is None
 
 

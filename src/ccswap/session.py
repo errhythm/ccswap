@@ -58,6 +58,7 @@ import subprocess
 import sys
 import time
 import unicodedata
+from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import TYPE_CHECKING, NoReturn
@@ -90,6 +91,7 @@ from ccswap.json_output import (
 )
 from ccswap.paths import get_default_claude_config_home, get_default_global_config_path
 from ccswap.printer import accent, dimmed, muted, warning
+from ccswap.poll_policy import parse_reset_ts
 from ccswap.process_detection import ClaudeSession, list_sessions, scan_sessions
 from ccswap.settings import (
     GateThresholds,
@@ -973,21 +975,43 @@ def auto_pick_slot(
     return _select(write_lease=False)
 
 
-def describe_fail_closed_block(
+@dataclass(frozen=True)
+class FailClosedAccount:
+    """Why one enabled OAuth account cannot take a fail-closed launch."""
+
+    detail: str
+    # The window that keeps the account blocked longest, or None when no window
+    # is at or over its gate.
+    blocking_label: str | None = None
+    # When that window resets; None when any blocking window has no known reset.
+    resets_at: str | None = None
+
+
+def _last_window_to_reset(
+    windows: list[tuple[str, float, str | None]],
+) -> tuple[str, float, str | None]:
+    """The window that frees an account last. One with no known reset outlasts the rest."""
+
+    def freed_at(window: tuple[str, float, str | None]) -> float:
+        ts = parse_reset_ts(window[2]) if window[2] else None
+        return float("inf") if ts is None else ts
+
+    return max(windows, key=lambda w: (freed_at(w), w[1]))
+
+
+def fail_closed_accounts(
     switcher: ClaudeAccountSwitcher,
     *,
     require_session: bool = False,
-) -> str:
-    """Summarize why ``auto_pick_slot(..., fail_closed=True)`` found no account.
+) -> list[FailClosedAccount]:
+    """Explain, per account, why ``auto_pick_slot(..., fail_closed=True)`` found none.
 
-    Reads only the cached usage store (no network requests) so a fail-closed
-    exit-3 message names which accounts are over their quota cap (with reset
-    time) and which need re-login.
+    Reads only the cached usage store (no network requests).
     """
     seq = switcher._get_sequence_data_migrated() or {}
     order = [str(num) for num in seq.get("sequence", [])]
     if not order:
-        return ""
+        return []
     accounts = seq.get("accounts") if isinstance(seq.get("accounts"), dict) else {}
     settings = load_settings(switcher.backup_dir)
     current = SessionManager._default_login_identity()
@@ -1002,7 +1026,7 @@ def describe_fail_closed_block(
     models = effective_model_names(settings)
     account_windows = parse_window_selection(settings.windows)
 
-    parts: list[str] = []
+    blocked: list[FailClosedAccount] = []
     for n in order:
         if switcher._disabled_from_data(seq, n) or switcher.account_kind_for(n) == "api_key":
             continue
@@ -1010,7 +1034,7 @@ def describe_fail_closed_block(
         email = record.get("email") or ""
         who = f"Account-{n} ({email})" if email else f"Account-{n}"
         if require_session and n == active:
-            parts.append(f"{who}: active login skipped (--require-session)")
+            blocked.append(FailClosedAccount(f"{who}: active login skipped (--require-session)"))
             continue
         entry = entries.get(n)
         sentinel = getattr(entry, "sentinel", None) if entry is not None else None
@@ -1021,10 +1045,10 @@ def describe_fail_closed_block(
                 if n == active
                 else f"run 'ccswap relogin {n}'"
             )
-            parts.append(f"{who}: {sentinel} ({fix})")
+            blocked.append(FailClosedAccount(f"{who}: {sentinel} ({fix})"))
             continue
         if isinstance(dv, str) and dv != USAGE_TOKEN_EXPIRED:
-            parts.append(f"{who}: {dv}")
+            blocked.append(FailClosedAccount(f"{who}: {dv}"))
             continue
         usage_dict = dv if isinstance(dv, dict) else None
         if usage_dict is None and entry is not None and isinstance(getattr(entry, "last_good", None), dict):
@@ -1035,17 +1059,40 @@ def describe_fail_closed_block(
             else []
         )
         if windows:
-            label, pct, resets_at = max(
-                windows,
-                key=lambda w: (w[1] - ceiling_gates.for_label(w[0]), w[1]),
+            over = [w for w in windows if w[1] >= ceiling_gates.for_label(w[0])]
+            label, pct, resets_at = (
+                _last_window_to_reset(over)
+                if over
+                else max(windows, key=lambda w: (w[1] - ceiling_gates.for_label(w[0]), w[1]))
             )
             reset_note = f", resets {resets_at}" if resets_at else ""
-            parts.append(f"{who}: {label} {pct:.10g}%{reset_note}")
+            known = bool(resets_at) and parse_reset_ts(resets_at) is not None
+            blocked.append(
+                FailClosedAccount(
+                    f"{who}: {label} {pct:.10g}%{reset_note}",
+                    blocking_label=label if over else None,
+                    resets_at=resets_at if over and known else None,
+                )
+            )
         elif dv == USAGE_TOKEN_EXPIRED:
-            parts.append(f"{who}: {USAGE_TOKEN_EXPIRED}")
+            blocked.append(FailClosedAccount(f"{who}: {USAGE_TOKEN_EXPIRED}"))
         else:
-            parts.append(f"{who}: usage unavailable")
-    return "; ".join(parts)
+            blocked.append(FailClosedAccount(f"{who}: usage unavailable"))
+    return blocked
+
+
+def describe_fail_closed_block(
+    switcher: ClaudeAccountSwitcher,
+    *,
+    require_session: bool = False,
+) -> str:
+    """Summarize :func:`fail_closed_accounts` for the exit-3 message.
+
+    Names which accounts are over their quota cap (with reset time) and which
+    need re-login.
+    """
+    accounts = fail_closed_accounts(switcher, require_session=require_session)
+    return "; ".join(account.detail for account in accounts)
 
 
 def pick_mapped_slot(
