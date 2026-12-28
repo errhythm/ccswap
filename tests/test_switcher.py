@@ -4285,6 +4285,27 @@ class TestRefreshActiveAhead:
         write_live.assert_not_called()
         write_backup.assert_not_called()
 
+    def test_a_successor_saved_nowhere_is_set_aside_and_adopted_later(
+        self, temp_home: Path, mock_claude_config: Path, sample_sequence_data: dict
+    ):
+        """It is the slot's only working login: the next reader of the slot
+        writes it into the backup that still holds the spent one."""
+        live = self._creds(20)
+        self._run(
+            sample_sequence_data, live, write_live_effect=TimeoutError("keychain"),
+            write_backup_effect=OSError("disk"),
+        )
+        (entry,) = self.switcher.list_unclaimed_credentials().values()
+        assert entry["reason"] == "recovery-persist-failed"
+
+        self.switcher._write_account_credentials("1", "test@example.com", live)
+        assert self.switcher._adopt_stashed_successor(
+            "1", "test@example.com", live
+        ) == self._REFRESHED
+        assert self.switcher._read_account_credentials(
+            "1", "test@example.com") == self._REFRESHED
+        assert self.switcher.list_unclaimed_credentials() == {}
+
     def test_a_stranded_successor_is_restored_without_a_post(
         self, temp_home: Path, mock_claude_config: Path, sample_sequence_data: dict
     ):

@@ -6549,6 +6549,29 @@ class ClaudeAccountSwitcher:
                             break
                         except Exception:
                             live_ok = False
+                    stashed = False
+                    if posted and not backup_ok and not live_ok:
+                        # The successor is the slot's only working login. Keyed
+                        # to the stored one, so the next refresh or switch
+                        # that reads the slot adopts it.
+                        try:
+                            self._store._write_unclaimed_credential(
+                                working,
+                                {
+                                    "reason": "recovery-persist-failed",
+                                    "configSlot": account_num,
+                                    "consumedFp": backup_fp,
+                                    "fingerprint": oauth.credential_fingerprint(
+                                        working
+                                    ),
+                                },
+                            )
+                            stashed = True
+                        except Exception:
+                            self._logger.warning(
+                                "Could not set aside account %s's renewed "
+                                "login.", account_num, exc_info=True,
+                            )
                     if live_ok:
                         self._ahead_unwritten.pop((account_num, email), None)
                     else:
@@ -6559,6 +6582,9 @@ class ClaudeAccountSwitcher:
                             else "consumed refresh",
                             account_num,
                             "" if backup_ok
+                            else "; its backup could not be written either, "
+                                 "so the renewed login was set aside"
+                            if stashed
                             else "; the rotated credential was NOT persisted "
                                  "anywhere — re-login may be required",
                         )
