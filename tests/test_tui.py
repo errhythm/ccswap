@@ -28,6 +28,7 @@ from ccswap.codex import CodexAccountSwitcher
 from ccswap.switcher import ClaudeAccountSwitcher
 from ccswap.tui import data as tui_data
 from ccswap.usage_store import UsageEntry
+from tests.test_switcher import _TWO_ORGS, _managing
 
 
 @pytest.fixture(autouse=True)
@@ -211,7 +212,9 @@ class FakeSwitcher:
         self.switch_kwargs = {"models": models, "model_source": model_source}
         return {"switched": False, "from": None, "to": None, "reason": "no-better-target"}
 
-    def remove_account(self, identifier: str, assume_yes: bool = False) -> None:
+    def remove_account(
+        self, identifier: str, assume_yes: bool = False, shown: dict | None = None
+    ) -> None:
         self.calls.append(("remove", str(identifier), assume_yes))
         self._accounts = [a for a in self._accounts if a.number != str(identifier)]
         print(f"Removed account {identifier}")
@@ -327,6 +330,31 @@ class BlockingActionSwitcher(FakeSwitcher):
         self.switch_started.set()
         self.switch_release.wait(timeout=2)
         return super().switch_to(identifier, json_output=json_output, force=force)
+
+
+class RealRosterSwitcher(FakeSwitcher):
+    """The dashboard's snapshot and remove over a real account list."""
+
+    def __init__(self, real: ClaudeAccountSwitcher, backup_dir: Path):
+        super().__init__([], backup_dir)
+        self.real = real
+
+    def rows(self) -> dict:
+        return self.real._get_sequence_data()["accounts"]
+
+    def accounts_snapshot(self, fetch: set[str] | None = None) -> AccountsSnapshot:
+        self._accounts = [
+            dataclasses.replace(
+                make_account(int(num), email=row["email"]),
+                org_name=row["organizationName"],
+                org_uuid=row["organizationUuid"],
+            )
+            for num, row in sorted(self.rows().items())
+        ]
+        return super().accounts_snapshot(fetch)
+
+    def remove_account(self, identifier: str, assume_yes: bool = False, **shown) -> None:
+        self.real.remove_account(identifier, assume_yes, **shown)
 
 
 def make_app(
@@ -1826,6 +1854,59 @@ class TestDashboard:
             await pilot.press("y")
             await settle(pilot)
             assert ("remove", "2", True) in fake.calls
+
+    async def test_remove_acts_on_the_row_the_user_picked(self, temp_home):
+        """The list is drawn once and the snapshot is polled under it: the slot
+        holds another account by the pick, and a third by the answer."""
+        switcher = _managing(_TWO_ORGS)
+        fake = RealRosterSwitcher(switcher, temp_home)
+        app = make_app(fake)
+        async with app.run_test(size=(100, 32)) as pilot:
+            await settle(pilot)
+            await menu_select(pilot, "remove-menu")
+            ClaudeAccountSwitcher().swap_accounts("1", "2")
+            app.snapshots["claude"] = fake.accounts_snapshot()
+            await menu_select(pilot, "remove:claude:2")
+            dialog = app.screen.query_one(".modal-body").render().plain
+            ClaudeAccountSwitcher().add_account_from_token(
+                "tok-c", "c@x.com", slot=2, assume_yes=True
+            )
+            app.snapshots["claude"] = fake.accounts_snapshot()
+            await pilot.press("y")
+            await settle(pilot)
+            from ccswap.tui.modals import OutputModal
+
+            assert isinstance(app.screen, OutputModal)
+            screen = app.screen.query_one(".modal-output Static").render().plain
+        assert "Remove account 2 (me@x.com [org-two])?" in dialog
+        assert "Slot 2 now holds c@x.com [personal]; it held me@x.com [org-two]" in (
+            " ".join(screen.split())
+        )
+        assert sorted(row["email"] for row in fake.rows().values()) == [
+            "c@x.com", "me@x.com",
+        ]
+
+    async def test_remove_line_keeps_its_row_when_the_menu_is_built_twice(
+        self, tmp_path
+    ):
+        fake = FakeSwitcher([make_account(1, active=True), make_account(2)], tmp_path)
+        app = make_app(fake)
+        async with app.run_test(size=(100, 32)) as pilot:
+            await settle(pilot)
+            await menu_select(pilot, "remove-menu")
+            fake._accounts[1] = make_account(2, email="later@example.com")
+            app.snapshots["claude"] = fake.accounts_snapshot()
+            await app.screen._dispatch("remove-menu")  # a second Enter, before a redraw
+            await pilot.pause()
+            await menu_select(pilot, "back")
+            from textual.widgets import ListView, Static
+
+            line = app.screen.query_one("#menu", ListView).children[1]
+            label = line.query_one(Static).render().plain
+            await menu_select(pilot, "remove:claude:2")
+            dialog = app.screen.query_one(".modal-body").render().plain
+        assert "user2@example.com" in label
+        assert "user2@example.com" in dialog
 
     async def test_remove_via_menu_cancel_is_safe(self, tmp_path):
         fake = FakeSwitcher(
@@ -3544,7 +3625,7 @@ async def test_confirmation_translates_once_and_keeps_yes_no_keys(tmp_path, key,
     app.gettext = lambda text: {'Remove': 'Entfernen', 'Entfernen': 'wrong second translation'}.get(text, text)
     async with app.run_test() as pilot:
         await settle(pilot)
-        app.confirm_remove('claude', '1', 'fake@example.com')
+        app.confirm_remove('claude', make_account(1, email='fake@example.com'))
         await pilot.pause()
         assert str(app.screen.query_one('#yes', Button).label) == 'Entfernen'
         await pilot.press(key)

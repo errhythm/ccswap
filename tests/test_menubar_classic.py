@@ -120,6 +120,17 @@ def test_remove_asks_first_and_cancel_does_nothing(monkeypatch):
     assert asked[0]["ok"] == "Remove" and asked[0]["cancel"] == "Cancel"
 
 
+def test_remove_row_carries_the_account_it_names(monkeypatch):
+    """The menu is drawn once; a later snapshot must not change what its rows act on."""
+    fake = Fake()
+    row = {"email": "a@x.com", "organizationUuid": "org-1"}
+    fake.states["claude"].snapshot = SimpleNamespace(accounts=[
+        SimpleNamespace(number="1", display_tag="Acme", row=row, use_plan=None)])
+    (item,) = [r for r in _walk(mc.menu_spec(fake)) if r.action == "remove" and r.args[0] == "claude"]
+    assert item.confirm == "Remove Claude Code account 1 (a@x.com [Acme])?"
+    assert item.args == ("claude", 1, row)
+
+
 def test_health_row_restarts_failed_engine():
     f = Fake()
     assert mc.menu_spec(f)[0].action is None
@@ -174,8 +185,8 @@ def test_classic_threshold_uses_the_quota_display_chosen_in_settings():
 def test_account_label_carries_use_plan():
     state = _state(_acc(1, "a@x.com", True), _acc(2, "b@x.com"))
     state.snapshot = SimpleNamespace(accounts=[
-        SimpleNamespace(number=1, use_plan={"state": "use-now", "until": None}),
-        SimpleNamespace(number=2, use_plan={"state": "later"}),
+        SimpleNamespace(number=1, display_tag="personal", row={}, use_plan={"state": "use-now", "until": None}),
+        SimpleNamespace(number=2, display_tag="personal", row={}, use_plan={"state": "later"}),
     ])
     fake = Fake()
     fake.states["claude"] = state

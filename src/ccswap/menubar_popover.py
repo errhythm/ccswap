@@ -59,13 +59,14 @@ def _num(value):
     return float(value) if math.isfinite(value) else None
 
 
-def dispatch(controller, body, confirm=None) -> dict | None:
+def dispatch(controller, body, confirm=None, account=None) -> dict | None:
     """Validate one page message and run it on the controller.
 
     Whitelist, provider in the registry, integer account number, then the
     capability gate. Returns a reply for the page (``{"ok": bool, ...}``), or
     None for a message that is not from the whitelist. ``confirm(title,
-    message) -> bool`` is the native confirmation shown before ``remove``.
+    message) -> bool`` is the native confirmation shown before ``remove``, and
+    ``account`` the one it already named, when it was asked earlier.
     Never logs message bodies (``addToken`` carries a token).
     """
     from ccswap.providers import PROVIDERS
@@ -138,9 +139,13 @@ def dispatch(controller, body, confirm=None) -> dict | None:
             n = number()
             if n is None:  # every provider's CLI has `remove`, unlike disable/enable
                 return bad()
-            if confirm and not confirm("Remove account?", f"Remove {spec.label} account {n}?"):
+            account = account or controller.account(pid, n)
+            if account is None:
+                return bad(f"{spec.label} has no account {n}")
+            named = f"{account.email} [{account.display_tag}]"
+            if confirm and not confirm("Remove account?", f"Remove {spec.label} account {n} ({named})?"):
                 return {**reply, "ok": False, "cancelled": True}
-            reply["ok"] = bool(controller.remove(pid, n))
+            reply["ok"] = bool(controller.remove(pid, n, account.row))
         elif action == "addLogin":
             reply["ok"] = bool(controller.add_login(pid))
             note = getattr(controller, "last_note", None)
@@ -273,11 +278,15 @@ class ActionRunner:
             if reply is not None:
                 self.deliver(reply)
             return
+        account = None
         if action == "remove" and self.confirm:
             # Validate and ask here (NSAlert is main-thread only), stopping before the
             # controller call; the action thread then removes without asking again.
+            # The slot can change hands while the dialog is open: keep the account it names.
             said = []
-            reply = dispatch(self.controller, body,
+            if isinstance(get("provider"), str):
+                account = self.controller.account(get("provider"), _int(get("number")))
+            reply = dispatch(self.controller, body, account=account,
                              confirm=lambda *a: said.append(self.confirm(*a)) and False)
             if said != [True]:
                 self.deliver(reply)  # invalid request, or the user cancelled
@@ -285,14 +294,14 @@ class ActionRunner:
         self.running = action
         try:
             # Tracked, so a restart's quiesce() waits for a switch to finish writing.
-            self.controller._track(self.controller._spawn(self._work, body))
+            self.controller._track(self.controller._spawn(self._work, body, account))
         except Exception as exc:
             self._finish({"ok": False, "action": action, "error": type(exc).__name__})
 
-    def _work(self, body) -> None:  # action thread
+    def _work(self, body, account=None) -> None:  # action thread
         reply = {"ok": False, "action": self.running, "error": "internal error"}
         try:
-            reply = dispatch(self.controller, body)  # catches the controller's exceptions itself
+            reply = dispatch(self.controller, body, account=account)  # catches the controller's exceptions itself
         finally:
             self.controller._on_main(self._finish, reply)
             self.wake()

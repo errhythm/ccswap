@@ -879,11 +879,19 @@ class MenuBarController:
             return False
         return self._done(provider_id)
 
-    def remove(self, provider_id: str, number: int) -> bool:
+    def account(self, provider_id: str, number: int):
+        """The account last drawn at ``number``, or None."""
+        snap = getattr(self.states.get(provider_id), "snapshot", None)
+        return next((a for a in snap.accounts if a.number == str(number)), None) if snap else None
+
+    def remove(self, provider_id: str, number: int, shown: dict | None = None) -> bool:
+        """``shown`` is the ``AccountSnapshot.row`` the confirmation named."""
         sw = self._usable(provider_id)
-        if sw is None or not self._guard(lambda: sw.remove_account(str(number), assume_yes=True)):
+        if sw is None:
             return False
-        return self._done(provider_id)
+        removed = self._guard(lambda: sw.remove_account(str(number), assume_yes=True, shown=shown))
+        self._done(provider_id)  # after a refusal too: what was drawn is out of date
+        return removed
 
     def add_login(self, provider_id: str) -> bool:
         """``ccswap add`` (or ``ccswap <provider> add``) for the provider's current login.

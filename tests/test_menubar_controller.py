@@ -80,8 +80,8 @@ class FakeSwitcher:
     def set_account_disabled(self, identifier, disabled):
         self._record("set_account_disabled", identifier, disabled)
 
-    def remove_account(self, identifier, assume_yes=False):
-        self._record("remove_account", identifier, assume_yes=assume_yes)
+    def remove_account(self, identifier, assume_yes=False, shown=None):
+        self._record("remove_account", identifier, assume_yes=assume_yes, shown=shown)
 
     def add_account(self, slot=None):
         self._record("add_account")
@@ -431,7 +431,7 @@ def test_capability_gates(env):
 def test_remove_add_token_and_refresh_creds(env):
     ctl = env.ctl
     assert ctl.remove("codex", 1)
-    assert env.sw["codex"].calls == [("remove_account", ("1",), {"assume_yes": True})]
+    assert env.sw["codex"].calls == [("remove_account", ("1",), {"assume_yes": True, "shown": None})]
     assert ctl.add_token("a@x.com", " tok ") and env.sw["claude"].calls[-1][0] == "add_account_from_token"
     assert ctl.refresh_creds() is False  # no active login
     assert "No active Claude Code login" in env.alerts[-1][1]
@@ -854,3 +854,14 @@ def test_add_login_refuses_a_provider_whose_add_needs_a_terminal(env):
     assert ctl.add_login("codex") is False
     assert called == []
     assert "ccswap codex login" in env.alerts[-1][1]
+
+
+def test_remove_hands_over_the_named_account_and_refreshes_after_a_refusal(env):
+    ctl, sw = env.ctl, env.sw["codex"]
+    refreshed = []
+    ctl.refresh = lambda pid=None, full=False: refreshed.append(pid)
+    ctl._on_main = lambda fn, *a: fn(*a)
+    sw.raise_on = ClaudeSwitchError("Slot 1 now holds another account")
+    assert ctl.remove("codex", 1, {"email": "c@x.com"}) is False
+    assert sw.calls == [("remove_account", ("1",), {"assume_yes": True, "shown": {"email": "c@x.com"}})]
+    assert "another account" in env.alerts[-1][1] and refreshed == ["codex"]

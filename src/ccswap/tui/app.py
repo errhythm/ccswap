@@ -58,6 +58,7 @@ from ccswap.tui.data import (
     format_duration,
     mask_email,
     mask_emails_in_text,
+    present_tag,
     run_action,
 )
 from ccswap.tui.overview import BREAKPOINTS, HeaderBar, tabs
@@ -690,29 +691,32 @@ class CswapApp(App):
             partial(self.switcher_for(provider).set_account_disabled, number, target),
         )
 
-    def confirm_remove(self, provider: str, number: str, email: str) -> None:
-        shown = mask_email(email) if self.mask_accounts and email else email
+    def confirm_remove(self, provider: str, acc: AccountSnapshot) -> None:
+        shown = mask_email(acc.email) if self.mask_accounts and acc.email else acc.email
+        if tag := present_tag(acc.display_tag, mask=self.mask_accounts):
+            shown = f"{shown} [{tag}]"
         self.push_screen(
             ConfirmModal(
                 self.gettext(
                     "Remove account {number} ({shown})?\n\nIts stored credentials and config backup are deleted."
-                ).format(number=number, shown=shown),
+                ).format(number=acc.number, shown=shown),
                 title=self.gettext("Remove account"),
                 yes_label=self.gettext("Remove"),
             ),
-            partial(self._on_remove_confirm, provider, number),
+            partial(self._on_remove_confirm, provider, acc),
         )
 
     def _on_remove_confirm(
-        self, provider: str, number: str, confirmed: bool | None
+        self, provider: str, acc: AccountSnapshot, confirmed: bool | None
     ) -> None:
         if confirmed:
             self._start_action(
-                self.gettext("Remove account {number}").format(number=number),
+                self.gettext("Remove account {number}").format(number=acc.number),
                 partial(
                     self.switcher_for(provider).remove_account,
-                    number,
+                    acc.number,
                     assume_yes=True,
+                    shown=acc.row,
                 ),
             )
 
