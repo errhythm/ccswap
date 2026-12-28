@@ -59,6 +59,15 @@ def _num(value):
     return float(value) if math.isfinite(value) else None
 
 
+def _switch_outcome(controller, caps, reply: dict) -> None:
+    """Add the restart hint after a switch, or why nothing was switched."""
+    stayed = getattr(controller, "last_switch_changed", True) is False
+    reply["restart"] = bool(caps.restart_after_switch) and not stayed
+    note = getattr(controller, "last_note" if stayed else "last_switch_note", None)
+    if isinstance(note, str):
+        reply["note"] = note
+
+
 def dispatch(controller, body, confirm=None, account=None) -> dict | None:
     """Validate one page message and run it on the controller.
 
@@ -103,23 +112,13 @@ def dispatch(controller, body, confirm=None, account=None) -> dict | None:
             if n is None or not caps.switch:
                 return bad()
             reply["ok"] = bool(controller.switch_to(pid, n))
-            reply["restart"] = bool(caps.restart_after_switch)
-            switch_note = getattr(controller, "last_switch_note", None)
-            if isinstance(switch_note, str):
-                reply["note"] = switch_note
+            _switch_outcome(controller, caps, reply)
         elif action == "rotate":
             strategy = get("strategy")
             if not caps.strategies or (strategy is not None and strategy not in caps.strategies):
                 return bad()
             reply["ok"] = bool(controller.rotate(pid, strategy))
-            changed = getattr(controller, "last_switch_changed", True)
-            reply["restart"] = bool(caps.restart_after_switch) and changed is not False
-            note = getattr(controller, "last_note", None)
-            switch_note = getattr(controller, "last_switch_note", None)
-            if changed is False and isinstance(note, str):
-                reply["note"] = note
-            elif changed is not False and isinstance(switch_note, str):
-                reply["note"] = switch_note
+            _switch_outcome(controller, caps, reply)
         elif action in ("toggleAuto", "restartEngine"):
             if not caps.auto_switch:
                 return bad()

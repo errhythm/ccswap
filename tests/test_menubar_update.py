@@ -79,7 +79,7 @@ def execs(env, monkeypatch):  # noqa: F811
 
 def test_a_restart_request_waits_for_a_popover_switch(env, execs):  # noqa: F811
     gate = threading.Event()
-    env.sw["claude"].switch_to = lambda number: (gate.wait(5), execs.append("switched"))
+    env.sw["claude"].switch_to = lambda number, **_: (gate.wait(5), execs.append("switched"))
     runner = menubar_popover.ActionRunner(env.ctl, lambda reply: None)
     runner.handle({"action": "switch", "provider": "claude", "number": 2})
     env.ctl.request_restart()

@@ -768,16 +768,32 @@ class MenuBarController:
     def switch_to(self, provider_id: str, number: int) -> bool:
         spec = self.providers.get(provider_id)
         sw = self._usable(provider_id, spec and spec.capabilities.switch)
-        self.last_switch_note = None
+        self.last_switch_note = self.last_note = None
+        self.last_switch_changed = True
         if sw is None:
             return False
         # Codex's background-server reload can take a minute: not on this thread.
         kwargs = {"reload_daemon": False} if spec.id == "codex" else {}
+        if spec.id == "claude":
+            kwargs["json_output"] = True  # how its outcome is returned
         result: dict = {}
         if not self._guard(lambda: _keep(result, sw.switch_to(str(number), **kwargs))):
             return False
-        self._notified_switch(spec, sw, result)
+        if not self._stayed(spec, result):
+            self._notified_switch(spec, sw, result)
         return self._done(provider_id)
+
+    def _stayed(self, spec, result: dict) -> bool:
+        """Whether a Claude Code switch returned without switching; says why."""
+        if spec.id != "claude" or result.get("switched") is not False:
+            return False
+        said = [result.get("message") or "Already active.", *(result.get("warnings") or ())]
+        if result.get("reason") == "unmanaged-account":
+            said[0] = "The current login is not saved yet. Use Add account, then Current login, and switch again."
+        self.last_switch_changed = False
+        self.last_note = "\n".join(said)
+        self.notify(APP, spec.label, self.last_note)
+        return True
 
     def rotate(self, provider_id: str, strategy: str | None) -> bool:
         spec = self.providers.get(provider_id)
@@ -789,6 +805,8 @@ class MenuBarController:
         if sw is None:
             return False
         kwargs = {"strategy": strategy}
+        if provider_id == "claude":
+            kwargs["json_output"] = True  # how its outcome is returned
         if provider_id == "claude" and strategy is not None:
             # like `ccswap switch --strategy`: autoswitch.model steers the usage-aware pick
             models = parse_model_names(load_settings(self.backup_root).model)
@@ -802,6 +820,8 @@ class MenuBarController:
         result: dict = {}
         if not self._guard(lambda: _keep(result, sw.switch(**kwargs))):
             return False
+        if self._stayed(spec, result):
+            return self._done(provider_id)
         after = self._active_number(sw)
         self.last_switch_changed = before is None or after != before
         if self.last_switch_changed:
