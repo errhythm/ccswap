@@ -3902,9 +3902,10 @@ class ClaudeAccountSwitcher:
         keeps a fresh re-login in the backup from reading as drift -- there
         the backup is the later one.
 
-        Three shapes answer None outright: a profile that an in-session
-        /login re-pointed at another account (a different family, not a
-        newer generation of this one); a profile flagged stale (the backup
+        Four shapes answer None outright: an API-key slot, which has no
+        login family to follow; a profile that an in-session /login
+        re-pointed at another account (a different family, not a newer
+        generation of this one); a profile flagged stale (the backup
         moved under it while it was live, and cswap has already decided it
         re-bootstraps); and anything unreadable, because a read error is not
         evidence of drift. An unreadable identity file is the one exception:
@@ -3918,6 +3919,8 @@ class ClaudeAccountSwitcher:
             session_identity_drifted,
         )
 
+        if self._account_kind(account_num) == "api_key":
+            return None
         session_dir = self._session_dir(account_num, email)
         if is_session_stale(session_dir):
             return None
@@ -9569,7 +9572,9 @@ class ClaudeAccountSwitcher:
         pre_data = self._get_sequence_data() or {}
         pre_account = pre_data.get("accounts", {}).get(target_account, {})
         pre_email = pre_account.get("email", "")
-        if pre_email:
+        # A key has no refresh token to go stale, and its slot adopts no
+        # session login (_session_profile_ahead).
+        if pre_email and self._account_kind(target_account) != "api_key":
             pre_org = pre_account.get("organizationUuid", "") or ""
             sessions, unreadable = scan_live_sessions(
                 self._session_dir(target_account, pre_email)
