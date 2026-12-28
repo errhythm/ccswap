@@ -20,7 +20,7 @@ evaluated against the clock it was actually measured at.
 from __future__ import annotations
 
 from dataclasses import dataclass
-from datetime import datetime
+from datetime import datetime, timezone
 
 # Weekly windows reset on a fixed 7-day cadence (matches menubar._WEEKLY_PERIOD_S).
 WEEKLY_PERIOD_S = 7 * 86400.0
@@ -50,6 +50,11 @@ class PaceResult:
     elapsed_s: float  # time since this window's current cycle started
     period_s: float  # the window's full cycle length (e.g. 7 days)
     ahead: bool  # actual_pct - expected_pct >= the "meaningfully ahead" threshold
+
+
+def iso_utc(epoch_s: float, timespec: str = "seconds") -> str:
+    """Epoch seconds as an ISO-8601 UTC string ending in ``Z``."""
+    return datetime.fromtimestamp(epoch_s, timezone.utc).isoformat(timespec=timespec).replace("+00:00", "Z")
 
 
 def _resets_at_ts(resets_at: object) -> float | None:

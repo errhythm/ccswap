@@ -144,20 +144,18 @@ class CswapApp(App):
         }
         self._start = start  # "dashboard" | "watch" (`cswap watch`)
         self._detected = detected  # terminal background sensed pre-driver, or None
-        self.snapshots = {provider: None for provider in PROVIDERS}
-        self._store_only = {provider: False for provider in PROVIDERS}
-        self._full_next = {provider: False for provider in PROVIDERS}
+        self.snapshots = dict.fromkeys(PROVIDERS)
+        self._store_only = dict.fromkeys(PROVIDERS, False)
+        self._full_next = dict.fromkeys(PROVIDERS, False)
         # Refresh lanes and generations are provider-scoped: a slow Codex
         # request must neither suppress Claude fetching nor make one provider's
         # result eligible for the other's stale-result merge.
-        self._normal_refreshing = {provider: False for provider in PROVIDERS}
-        self._store_refreshing = {provider: False for provider in PROVIDERS}
-        self._normal_started_at: dict[str, float | None] = {
-            provider: None for provider in PROVIDERS
-        }
-        self._refresh_generation = {provider: 0 for provider in PROVIDERS}
-        self._applied_generation = {provider: 0 for provider in PROVIDERS}
-        self._last_refresh_error = {provider: "" for provider in PROVIDERS}
+        self._normal_refreshing = dict.fromkeys(PROVIDERS, False)
+        self._store_refreshing = dict.fromkeys(PROVIDERS, False)
+        self._normal_started_at: dict[str, float | None] = dict.fromkeys(PROVIDERS)
+        self._refresh_generation = dict.fromkeys(PROVIDERS, 0)
+        self._applied_generation = dict.fromkeys(PROVIDERS, 0)
+        self._last_refresh_error = dict.fromkeys(PROVIDERS, "")
         # Refresh passes run on daemon threads, so quitting does not wait out
         # a slow usage fetch; this tracks the ones renewing a login, which it
         # must (see finish_exit).

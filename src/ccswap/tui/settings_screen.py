@@ -847,7 +847,7 @@ class SettingsScreen(Screen):
         try:
             state = {k: is_enabled(k) for k in self._claude_state}
         except Exception as exc:  # show "unavailable", never hang on the busy marker
-            state = {k: None for k in self._claude_state}
+            state = dict.fromkeys(self._claude_state)
             message, severity = (
                 self.app.gettext("Could not read Claude Code state: {exc}").format(exc=exc),
                 "error",

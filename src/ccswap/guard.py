@@ -346,14 +346,6 @@ def extract_request_token(headers: Any) -> str | None:
     return raw or None
 
 
-def token_fingerprint(headers: Any) -> str | None:
-    """Return a non-reversible 16-hex-char hash of the caller's auth token."""
-    raw = extract_request_token(headers)
-    if not raw:
-        return None
-    return hashlib.sha256(raw.encode("utf-8")).hexdigest()[:16]
-
-
 def account_key(email: str, org_uuid: str = "") -> str:
     """Non-reversible 16-hex-char key for a managed ccswap account."""
     identity = f"{email.strip().lower()}\0{org_uuid or ''}"

@@ -911,17 +911,22 @@ class TestBackoff:
             )
             park_end = store.entries(IDENT_1)["1"].backoff_until
             assert park_end is not None
-            blind_start = None
-            t = clock.now
-            while t < park_end:
+            failed_at = clock.now
+
+            def blind(t: float) -> bool:
                 clock.now = t
                 entry = store.entries(IDENT_1)["1"]
-                if entry.in_backoff(clock.now) and entry.decision_value() is None:
-                    blind_start = t
-                    break
-                t += 1.0
-            clock.now = park_end
-            return 0.0 if blind_start is None else park_end - blind_start
+                return entry.in_backoff(t) and entry.decision_value() is None
+
+            def first_blind(t: float, step: float) -> float:
+                while t < park_end and not blind(t):
+                    t += step
+                return t
+
+            # Find the minute, then the second inside it.
+            coarse = first_blind(failed_at, 60.0)
+            start = first_blind(max(failed_at, coarse - 60.0), 1.0)
+            return max(0.0, park_end - start)
 
         # (age_at_fail, ask, expected blind window) -- non-429 arm, also the
         # CONTROL for the 429-arm cases below.

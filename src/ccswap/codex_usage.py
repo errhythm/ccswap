@@ -13,6 +13,7 @@ from typing import Any
 
 import ccswap
 from ccswap import exit_guard
+from ccswap.pace import iso_utc
 
 DEFAULT_CHATGPT_BASE_URL = "https://chatgpt.com/backend-api"
 DEFAULT_REFRESH_TOKEN_URL = "https://auth.openai.com/oauth/token"
@@ -189,11 +190,7 @@ def _iso_timestamp(value: object) -> str | None:
         # epoch where seconds were expected, or plain garbage) — degrade to
         # None instead of crashing the caller.
         try:
-            return (
-                datetime.fromtimestamp(value, timezone.utc)
-                .isoformat(timespec="seconds")
-                .replace("+00:00", "Z")
-            )
+            return iso_utc(value)
         except (ValueError, OverflowError, OSError):
             return None
     if isinstance(value, str) and value:

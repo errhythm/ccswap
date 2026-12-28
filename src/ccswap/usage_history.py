@@ -40,12 +40,6 @@ def hashed_id(value: str) -> str:
     return hashlib.sha256(value.encode("utf-8")).hexdigest()[:16]
 
 
-def stable_id(value: object) -> str:
-    """``value`` when it is a usable non-email id, else its hash."""
-    text = value if isinstance(value, str) else ""
-    return hashed_id(text) if not text or "@" in text else text
-
-
 def _minute(resets_at: object) -> object:
     """``resets_at`` rounded to the minute: the endpoint jitters it by fractions of a second."""
     ts = _resets_at_ts(resets_at) if isinstance(resets_at, str) else None
@@ -127,7 +121,7 @@ def record(
 ) -> bool:
     """Append a row if the windows changed or the heartbeat is due.
 
-    ``ident`` is the stable account id (see ``stable_id``). Returns whether a
+    ``ident`` is the stable account id. Returns whether a
     row was written. Any failure is logged at debug and swallowed.
     """
     try:

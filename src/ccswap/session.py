@@ -633,14 +633,6 @@ def _active_launch_lease_times(backup_dir: Path, now: float) -> dict[str, list[f
     return times
 
 
-def _active_launch_leases(backup_dir: Path, now: float) -> dict[str, int]:
-    """Count unexpired short-lived launch leases per slot (read-only helper)."""
-    return {
-        slot: len(times)
-        for slot, times in _active_launch_lease_times(backup_dir, now).items()
-    }
-
-
 def _unmatched_leases(lease_times: list[float], session_starts: list[float]) -> int:
     """Leases whose launch has no live session yet.
 
@@ -1813,11 +1805,11 @@ class SessionManager:
                 if not self._profile_matches_backup(
                     session_dir, account_num, email
                 ) and profile_is_quiescent(session_dir):
-                    self._bootstrap(session_dir, account_num, email, org_uuid)
+                    self._bootstrap(session_dir, account_num, email)
                 self._sync_sharing(session_dir, share, share_history)
                 return session_dir, account_num, email
 
-            self._bootstrap(session_dir, account_num, email, org_uuid)
+            self._bootstrap(session_dir, account_num, email)
             self._sync_sharing(session_dir, share, share_history)
 
             verdict = self._session_validity(session_dir, email, org_uuid)
@@ -1878,9 +1870,7 @@ class SessionManager:
             profile
         ) == _oauth.credential_fingerprint(backup)
 
-    def _bootstrap(
-        self, session_dir: Path, account_num: str, email: str, org_uuid: str
-    ) -> None:
+    def _bootstrap(self, session_dir: Path, account_num: str, email: str) -> None:
         """Seed the session profile from backup storage. Caller holds the lock."""
         # Checked here, on the login about to be copied, and before anything
         # of the profile is touched. The consume gate's own check does not

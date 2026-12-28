@@ -24,7 +24,6 @@ import time
 import tomllib
 import uuid
 from dataclasses import replace
-from datetime import datetime, timezone
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
@@ -43,7 +42,7 @@ from ccswap.exceptions import (
 )
 from ccswap.json_output import SCHEMA_VERSION, USAGE_API_KEY, usage_row_fields
 from ccswap.locking import FileLock
-from ccswap.models import AccountSnapshot, AccountsSnapshot
+from ccswap.models import AccountSnapshot, AccountsSnapshot, get_timestamp
 from ccswap.oauth import account_headroom, format_reset, relevant_windows
 from ccswap.paths import get_backup_root
 from ccswap.poll_policy import parse_reset_ts, reset_sort_key
@@ -119,8 +118,16 @@ def get_codex_home() -> Path:
     return Path.home() / ".codex"
 
 
-def _timestamp() -> str:
-    return datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+def _print_window(label: str, window: object, mode) -> None:
+    """Print one quota window with its reset countdown; nothing when it is absent."""
+    if not isinstance(window, dict):
+        return
+    line = f"  {label}: {mode.label(window.get('pct'))}"
+    resets_at = window.get("resets_at")
+    if isinstance(resets_at, str) and resets_at:
+        countdown, clock = format_reset(resets_at)
+        line += f" · resets in {countdown} ({clock})"
+    print(line)
 
 
 def _decode_jwt_payload(token: object) -> dict[str, Any]:
@@ -231,14 +238,14 @@ class CodexAccountSwitcher:
     def _read_sequence(self) -> dict[str, Any]:
         data = self._read_json(self.sequence_file)
         if data is None:
-            return {"activeAccountNumber": None, "lastUpdated": _timestamp(), "accounts": {}}
+            return {"activeAccountNumber": None, "lastUpdated": get_timestamp(), "accounts": {}}
         accounts = data.get("accounts")
         if not isinstance(accounts, dict):
             raise ConfigError(f"Invalid Codex account metadata in {self.sequence_file}")
         return data
 
     def _write_sequence(self, data: dict[str, Any]) -> None:
-        data["lastUpdated"] = _timestamp()
+        data["lastUpdated"] = get_timestamp()
         self._write_json(self.sequence_file, data)
 
     def managed_accounts(self) -> dict[str, dict[str, Any]]:
@@ -333,7 +340,7 @@ class CodexAccountSwitcher:
                 return "", "", mode
         return email, account_id, mode
 
-    def _account_plan(self, number: str, account: dict[str, Any], active: str | None) -> str:
+    def _account_plan(self, number: str, account: dict[str, Any]) -> str:
         """Read the effective token's plan without refreshing or capturing."""
         from ccswap.codex_session import sessions_absent
 
@@ -636,7 +643,7 @@ class CodexAccountSwitcher:
                 "accountId": account_id,
                 "authMode": mode,
                 "planType": plan_type,
-                "added": _timestamp(),
+                "added": get_timestamp(),
                 "usageGeneration": uuid.uuid4().hex,
                 **standby,
             }
@@ -1288,7 +1295,7 @@ class CodexAccountSwitcher:
         data = self._read_sequence()
         number = self.current_account_number()
         account = data["accounts"].get(number) if number else None
-        plan_type = self._account_plan(number, account, number) if account else ""
+        plan_type = self._account_plan(number, account) if account else ""
         payload = {
             "provider": "codex",
             "activeAccountNumber": int(number) if number else None,
@@ -1326,7 +1333,7 @@ class CodexAccountSwitcher:
         accounts = []
         keys: dict[int, float] = {}
         for number, account in sorted(data["accounts"].items(), key=lambda item: int(item[0])):
-            plan = self._account_plan(number, account, active)
+            plan = self._account_plan(number, account)
             entry = (UsageEntry(sentinel=USAGE_API_KEY) if account.get("authMode") == "api_key"
                      else read_usage(self.provider_dir, number, account, now))
             accounts.append(
@@ -1417,14 +1424,7 @@ class CodexAccountSwitcher:
                     ("seven_day", "7d"),
                     ("weekly", "Weekly"),
                 ):
-                    window = account["usage"].get(key)
-                    if isinstance(window, dict):
-                        line = f"  {label}: {mode.label(window.get('pct'))}"
-                        resets_at = window.get("resets_at")
-                        if isinstance(resets_at, str) and resets_at:
-                            countdown, clock = format_reset(resets_at)
-                            line += f" · resets in {countdown} ({clock})"
-                        print(line)
+                    _print_window(label, account["usage"].get(key), mode)
                 if reset_display and not reset_display.urgent:
                     print(f"  Resets: {reset_display.text}")
                 credits = account["usage"].get("credits")
@@ -1568,14 +1568,7 @@ class CodexAccountSwitcher:
         """Print available quota windows and banked resets with countdowns."""
         mode = load_ui_settings(self.backup_dir).effective_quota_display
         for key, label in (("five_hour", "5h"), ("weekly", "Weekly")):
-            window = usage.get(key)
-            if isinstance(window, dict):
-                line = f"  {label}: {mode.label(window.get('pct'))}"
-                resets_at = window.get("resets_at")
-                if isinstance(resets_at, str) and resets_at:
-                    countdown, clock = format_reset(resets_at)
-                    line += f" · resets in {countdown} ({clock})"
-                print(line)
+            _print_window(label, usage.get(key), mode)
         credits = usage.get("reset_credits")
         if isinstance(credits, dict) and isinstance(credits.get("available"), int):
             line = f"  Banked resets: {credits['available']}"
@@ -1690,7 +1683,7 @@ class CodexAccountSwitcher:
                                      "reason": "Codex account store is busy"}
             auth = effective[number]["auth"]
             entry = self._usage_entry(
-                number, auth, number in eligible, now, is_active=number == active,
+                number, auth, number in eligible, now,
                 effective=effective[number], account=account,
             )
             entries[number] = entry
@@ -1725,7 +1718,6 @@ class CodexAccountSwitcher:
         eligible: bool,
         now: float,
         *,
-        is_active: bool,
         effective: dict[str, Any] | None = None,
         account: dict[str, Any] | None = None,
     ) -> UsageEntry:

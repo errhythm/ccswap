@@ -12,9 +12,7 @@ import re
 from pathlib import Path
 
 BRAND_DIR = Path(__file__).parent
-MARK_SVG = BRAND_DIR / "mark.svg"
 MARK_MONO_SVG = BRAND_DIR / "mark-mono.svg"
-ICON_SVG = BRAND_DIR / "icon.svg"
 
 # Geometry of the mark in its 113.4 x 113.4 box (the Figma frame).
 BOX = 113.4

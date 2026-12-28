@@ -68,7 +68,7 @@ def _account_rows(pid, spec, state, mode) -> list[MenuRow]:
     return rows
 
 
-def _manage_menu(pid, spec, state, controller) -> MenuRow:
+def _manage_menu(pid, spec, state) -> MenuRow:
     caps = spec.capabilities
     accounts = ((getattr(state, "adapted", None) or {}).get("accounts")) or []
 
@@ -208,7 +208,7 @@ def menu_spec(controller) -> list[MenuRow]:
                 MenuRow(_STRATEGY_LABELS[st], action="rotate", args=(pid, st))
                 for st in caps.strategies if st in _STRATEGY_LABELS
             ]
-        rows.append(_manage_menu(pid, spec, state, controller))
+        rows.append(_manage_menu(pid, spec, state))
         if pid == "claude":
             rows.append(MenuRow("Refresh current credentials", action="refresh_creds"))
         rows.append(_SEP)
