@@ -17920,5 +17920,33 @@ class TestSwitchSkipsRejectedLogins:
         self._strike(s, "1", "a@example.com")
         self._strike(s, "2", "b@example.com")
 
-        with pytest.raises(ConfigError, match="Re-add a slot"):
+        with pytest.raises(ConfigError, match="Sign in to a slot again"):
             s.switch(json_output=True)
+
+
+@pytest.mark.parametrize(
+    "email, kind, config, command",
+    [
+        ("b@x.com", None, True, "ccswap relogin 2"),
+        ("b@x.com", None, False, "ccswap add --slot 2"),
+        ("setup-token-2@token.local", None, True, "ccswap add-token --slot 2"),
+        ("b@x.com", "api_key", True, "ccswap add-token --slot 2"),
+    ],
+)
+def test_a_switch_to_a_slot_with_no_stored_login_names_what_restores_it(
+    temp_home, email, kind, config, command
+):
+    """`add --slot` works only while Claude Code is signed in as that account."""
+    switcher = _managing({"1": ("a", "a@x.com", ""), "2": ("b", email, "")})
+    if kind:
+        data = switcher._get_sequence_data()
+        data["accounts"]["2"]["kind"] = kind
+        switcher._write_json(switcher.sequence_file, data)
+    switcher._delete_account_credentials("2", email)
+    if not config:
+        (switcher.configs_dir / f".claude-config-2-{email}.json").unlink()
+
+    with pytest.raises(SwitchError, match="has no stored credentials") as refused:
+        switcher._read_target_credentials("2", email)
+
+    assert str(refused.value).endswith(f"Restore it with: {command}")

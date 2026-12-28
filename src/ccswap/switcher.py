@@ -1501,6 +1501,23 @@ class ClaudeAccountSwitcher:
             return config_file.read_text(encoding="utf-8")
         return ""
 
+    def _restore_command(self, account_num: str) -> str:
+        """The command that gives a slot with no stored login one again.
+
+        ``add --slot`` needs Claude Code signed in as that account, so it is
+        named only when the config backup, which ``relogin`` does not write,
+        is gone too.
+        """
+        data = self._get_sequence_data() or {}
+        email = data.get("accounts", {}).get(account_num, {}).get("email", "")
+        if self._account_kind(account_num) == "api_key" or email.endswith(
+            TOKEN_PLACEHOLDER_DOMAIN
+        ):
+            return f"ccswap add-token --slot {account_num}"
+        if self._read_account_config(account_num, email):
+            return f"ccswap relogin {account_num}"
+        return f"ccswap add --slot {account_num}"
+
     def _account_is_switchable(self, account_num: str) -> bool:
         """Whether a slot has both stored credentials and config backups.
 
@@ -8528,8 +8545,8 @@ class ClaudeAccountSwitcher:
                 else:
                     reason = "(no stored credentials/config)"
                     console_reason = (
-                        "(no stored credentials/config, re-add with "
-                        f"ccswap --add-account --slot {target})"
+                        "(no stored credentials/config, restore it with "
+                        f"{self._restore_command(target)})"
                     )
                 if json_output:
                     warnings.append(f"Skipped Account-{target} {reason}")
@@ -8555,7 +8572,7 @@ class ClaudeAccountSwitcher:
                         )
                     raise ConfigError(
                         "No managed accounts have valid stored credentials/config. "
-                        "Re-add a slot with: ccswap --add-account --slot <number>"
+                        "Sign in to a slot again with: ccswap relogin <number>"
                     )
                 target = fallback
             op = self._perform_switch(target, emit_output=not json_output)
@@ -8813,8 +8830,8 @@ class ClaudeAccountSwitcher:
                 else:
                     print(
                         f"{accent('Skipping')} Account-{candidate} "
-                        f"(no stored credentials/config, re-add with "
-                        f"ccswap --add-account --slot {candidate})"
+                        f"(no stored credentials/config, restore it with "
+                        f"{self._restore_command(candidate)})"
                     )
                 continue
             if self._struck_from_data(data, candidate):
@@ -8898,7 +8915,7 @@ class ClaudeAccountSwitcher:
                 )
             print(dimmed(
                 "No other accounts have valid stored credentials/config.\n"
-                "Re-add a skipped slot with: ccswap --add-account --slot <number>"
+                "Sign in to a skipped slot again with: ccswap relogin <number>"
             ))
             return None
 
@@ -9700,7 +9717,7 @@ class ClaudeAccountSwitcher:
             )
         raise SwitchError(
             f"Account-{account_num} has no stored credentials. "
-            f"Re-add with: ccswap --add-account --slot {account_num}"
+            f"Restore it with: {self._restore_command(account_num)}"
         )
 
     def _refuse_lapsed_login(self, account_num: str, email: str, creds: str) -> None:
