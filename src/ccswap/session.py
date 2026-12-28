@@ -1865,6 +1865,31 @@ class SessionManager:
                 self._sync_sharing(session_dir, share, share_history)
                 return session_dir, account_num, email
 
+            # Seeding would overwrite another account's login a session is using.
+            # A record that cannot be read may be that session's.
+            if session_identity_drifted(session_dir, email, org_uuid):
+                live, unreadable = scan_live_sessions(session_dir)
+                if live:
+                    raise SessionError(
+                        f"Account-{account_num} ({email}): a Claude session "
+                        "signed in to another account runs in its session "
+                        f"profile (PID {', '.join(str(s.pid) for s in live)}), "
+                        "so nothing in the profile was changed. Exit it and "
+                        "run this again to sign the profile in as "
+                        f"Account-{account_num}. ccswap does not copy the "
+                        "other account's login out: to store that account, "
+                        "sign in to it with ccswap login."
+                    )
+                if unreadable:
+                    raise SessionError(
+                        f"Account-{account_num} ({email}): its session profile "
+                        f"is signed in to another account, and {unreadable} "
+                        "session record(s) in it could not be read, so whether "
+                        "a Claude session still runs there cannot be "
+                        "determined. Nothing in the profile was changed. "
+                        f"Inspect {session_dir / 'sessions'} and remove or "
+                        "repair them, then run this again."
+                    )
             self._bootstrap(session_dir, account_num, email)
             self._sync_sharing(session_dir, share, share_history)
 

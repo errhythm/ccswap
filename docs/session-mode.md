@@ -25,6 +25,9 @@ When the stored login of an account is refused (`invalid_grant`), `ccswap run`
 starts nothing, leaves the session profile as it is and says to sign in again
 with `ccswap relogin N`. Auto-switch passes over that account until then.
 
+`ccswap run` joins a running session's profile, but refuses when a `/login`
+inside that session signed it in to another account.
+
 ## Profile safety when session records cannot be read
 
 If session records or profile folders can't be read, ccswap can't tell whether
