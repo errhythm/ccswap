@@ -21,6 +21,10 @@ ccswap writes its own launch notices to stderr, so stdout carries only what clau
   
 A session refreshes its own copy of the account's token, so once it exits, the credential it rotated is captured back into the account's stored backup before a switch or usage check uses that backup. While a session is still running, `ccswap switch` refuses to move the default login onto its account if the stored backup has already fallen behind (activating it could only fail); exit the session first, or pick another account. While a session runs, its account's usage is read with the session's own credential and never refreshed by ccswap; a read the server refuses shows as token expired, and is not requested again, until the session renews the credential on its next call.
 
+When the stored login of an account is refused (`invalid_grant`), `ccswap run`
+starts nothing, leaves the session profile as it is and says to sign in again
+with `ccswap relogin N`. Auto-switch passes over that account until then.
+
 ## Profile safety when session records cannot be read
 
 If session records or profile folders can't be read, ccswap can't tell whether

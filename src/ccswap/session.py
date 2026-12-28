@@ -1806,6 +1806,15 @@ class SessionManager:
                     f"earns a strike. If the slot strikes, log in again and "
                     f"re-add it: ccswap --add-account --slot {account_num}"
                 )
+            if outcome.error == "invalid_grant":
+                # Seeding would replace whatever the profile holds with a
+                # login claude cannot use either.
+                raise SessionError(
+                    f"Account-{account_num} ({email}): the stored login was "
+                    "refused (invalid_grant), so no session can start from "
+                    "it. The session profile was left as it is. Sign in "
+                    f"again with: ccswap relogin {account_num}"
+                )
             if outcome.error == "live-login":
                 # The gate declined because the live login holds this same
                 # grant. ``_bootstrap`` refuses that copy too; raising here
