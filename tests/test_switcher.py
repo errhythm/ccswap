@@ -15960,11 +15960,11 @@ class TestSalvageCopyMode:
 
 
 class TestBackupPreservesNewerSlotLogin:
-    """#302: the backup step must not revert an out-of-band re-login.
+    """The backup step must keep whichever copy of the login is newer.
 
-    ``refreshTokenExpiresAt`` is stamped at login and constant across the
-    rotations inside one family, so it is the only field that orders two
-    live-vs-slot credentials by generation rather than by recency of use.
+    The access token's ``expiresAt`` orders two copies. The sign-in deadline
+    (``refreshTokenExpiresAt``) does not: a refresh can lower it within one
+    sign-in, so a later one on the stored copy proves nothing.
     """
 
     _setup_two_accounts = TestProvenanceGuard._setup_two_accounts
@@ -15978,12 +15978,16 @@ class TestBackupPreservesNewerSlotLogin:
         "email": "test@example.com",
         "organizationUuid": None,
     }
+    _HOUR = 3_600_000
+    _DEADLINE = 2_000_000_000_000
 
     @staticmethod
-    def _creds(refresh: str, expires: object) -> str:
+    def _creds(refresh: str, expires: object, access_ends: object = None) -> str:
         blob: dict = {"accessToken": f"sk-{refresh}", "refreshToken": refresh}
         if expires is not None:
             blob["refreshTokenExpiresAt"] = expires
+        if access_ends is not None:
+            blob["expiresAt"] = access_ends
         return json.dumps({"claudeAiOauth": blob})
 
     def _switch_with(self, temp_home, sample_sequence_data, slot, live):
@@ -16004,15 +16008,28 @@ class TestBackupPreservesNewerSlotLogin:
     def test_newer_slot_login_survives_the_switch(
         self, temp_home, mock_claude_config, sample_sequence_data,
     ):
-        """The reported case: re-login registered ahead of the old family's
-        deadline. The old family is still alive, so nothing ever 401s and the
-        .prev cushion is never reached — the slot must simply be kept."""
+        """A re-login was registered while the older one was still live. The
+        older one may still work, so nothing ever 401s to trigger recovery —
+        the slot must simply be kept."""
         after = self._switch_with(
             temp_home, sample_sequence_data,
-            slot=self._creds("rt-new-login", 2_000_000_000_000),
-            live=self._creds("rt-old-family", 1_000_000_000_000),
+            slot=self._creds("rt-new-login", 2_000_000_000_000, 9 * self._HOUR),
+            live=self._creds("rt-old-family", 1_000_000_000_000, self._HOUR),
         )
         assert json.loads(after)["claudeAiOauth"]["refreshToken"] == "rt-new-login"
+
+    def test_a_rotation_that_lowers_the_deadline_still_resyncs(
+        self, temp_home, mock_claude_config, sample_sequence_data,
+    ):
+        """Claude Code refreshed the active login and the server answered with
+        a slightly earlier sign-in deadline. The stored copy's refresh token
+        is spent, so keeping it would leave the account signed out."""
+        after = self._switch_with(
+            temp_home, sample_sequence_data,
+            slot=self._creds("rt-spent", self._DEADLINE, self._HOUR),
+            live=self._creds("rt-rotated", self._DEADLINE - 60_000, 9 * self._HOUR),
+        )
+        assert json.loads(after)["claudeAiOauth"]["refreshToken"] == "rt-rotated"
 
     def test_ordinary_rotation_still_resyncs(
         self, temp_home, mock_claude_config, sample_sequence_data,
@@ -16097,16 +16114,82 @@ class TestBackupPreservesNewerSlotLogin:
         )
         assert json.loads(after)["claudeAiOauth"]["refreshToken"] == "rt-old-family"
 
+    def test_the_older_live_login_is_set_aside(
+        self, temp_home, mock_claude_config, sample_sequence_data, caplog,
+    ):
+        live = self._creds("rt-older", self._DEADLINE, self._HOUR)
+        self._switch_with(
+            temp_home, sample_sequence_data,
+            slot=self._creds("rt-newer", self._DEADLINE, 9 * self._HOUR),
+            live=live,
+        )
+        store = ClaudeAccountSwitcher()._store
+        assert [
+            (row["reason"], row["configSlot"], store._read_unclaimed_credential(i)[0])
+            for i, row in store._list_unclaimed_credentials().items()
+        ] == [("displaced-live-login", "1", live)]
+        assert "does not belong to" not in caplog.text
+
+    @pytest.mark.parametrize("stored, live, later", [
+        ((_DEADLINE, 9 * _HOUR), (_DEADLINE, _HOUR), True),
+        ((_DEADLINE, 9 * _HOUR), (_DEADLINE + 600, _HOUR), True),
+        ((None, 9 * _HOUR), (_DEADLINE, _HOUR), True),
+        ((_DEADLINE, 9 * _HOUR), (_DEADLINE + 24 * _HOUR, _HOUR), False),
+        ((_DEADLINE + 24 * _HOUR, _HOUR), (_DEADLINE, 9 * _HOUR), False),
+        ((_DEADLINE + 600, _HOUR), (_DEADLINE, _HOUR), False),
+        ((_DEADLINE, 9 * _HOUR), (_DEADLINE, None), False),
+        ((_DEADLINE, str(9 * _HOUR)), (_DEADLINE, _HOUR), False),
+        ((_DEADLINE, float("nan")), (_DEADLINE, _HOUR), False),
+    ], ids=[
+        "ends-later", "live-date-later-within-the-jitter", "no-date-on-stored",
+        "live-is-a-later-sign-in", "stored-ends-sooner", "both-end-together",
+        "live-without-an-expiry", "text-expiry", "nan-expiry",
+    ])
+    def test_which_copy_is_later(self, stored, live, later):
+        assert ClaudeAccountSwitcher._is_later_copy(
+            self._creds("rt-stored", *stored), self._creds("rt-live", *live),
+        ) is later
+
+    @pytest.mark.parametrize("why", ["refused", "probed-foreign", "foreign-ids"])
+    def test_a_later_date_does_not_protect_a_login_that_is_no_use(
+        self, temp_home, mock_claude_config, sample_sequence_data, why,
+    ):
+        """The server refused the stored login, or it is another account's."""
+        switcher, _creds_store, _configs = self._setup_two_accounts(
+            temp_home, sample_sequence_data,
+        )
+        stored = self._creds("rt-stored", self._DEADLINE, 9 * self._HOUR)
+        live = self._creds("rt-live", self._DEADLINE, self._HOUR)
+        slot = ("1", "test@example.com")
+        assert switcher._slot_supersedes_live(*slot, stored, live)
+
+        fingerprint = oauth.credential_fingerprint(stored)
+        if why == "refused":
+            org = switcher.account_identity("1")["organizationUuid"]
+            switcher._usage_store.record(
+                {"1": FetchRecord(error="invalid_grant", struck_fp=fingerprint)},
+                {"1": (slot[1], org)},
+            )
+        elif why == "probed-foreign":
+            switcher._probe_verdicts[
+                switcher._lineage_key(*slot, fingerprint)
+            ] = False
+        else:
+            blob = json.loads(stored)
+            blob["claudeAiOauth"]["accountUuid"] = "uuid-other"
+            stored = json.dumps(blob)
+        assert not switcher._slot_supersedes_live(*slot, stored, live)
+
     def test_classifier_reports_the_new_kind(
         self, temp_home, mock_claude_config, sample_sequence_data,
     ):
         switcher, _creds_store, _configs = self._setup_two_accounts(
             temp_home, sample_sequence_data,
         )
-        live = self._creds("rt-old-family", 1_000_000_000_000)
+        live = self._creds("rt-old-family", 1_000_000_000_000, self._HOUR)
         with patch.object(
             switcher, "_read_account_credentials",
-            return_value=self._creds("rt-new-login", 2_000_000_000_000),
+            return_value=self._creds("rt-new-login", 2_000_000_000_000, 9 * self._HOUR),
         ):
             kind, foreign = switcher._classify_outgoing_credential(
                 "1", "test@example.com", live,
