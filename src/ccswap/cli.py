@@ -1707,6 +1707,7 @@ def _codex_command(argv: list[str]) -> None:
             code = engine.run_loop()
             if signal.SIGINT in stopped_by:
                 _say_auto_stopped(args.json)
+                code = 130
             _exit_auto(code)
         else:
             if args.account:
@@ -1721,11 +1722,11 @@ def _codex_command(argv: list[str]) -> None:
         else:
             error(f"Error: {exc}")
         sys.exit(1)
-    except KeyboardInterrupt as exc:
+    except KeyboardInterrupt:
         if args.action != "auto":
             raise
         _say_auto_stopped(args.json)
-        _exit_auto(_interrupt_code(exc))
+        _exit_auto(130)
     except OSError:
         if args.action != "run":
             raise
@@ -2168,7 +2169,7 @@ _SIDE_STOP_GRACE_S = 0.5
 
 
 def _arm_stop_signals(stop) -> list[int]:
-    """Make the first Ctrl-C or SIGTERM call ``stop`` and a second one abort.
+    """Make the first Ctrl-C or SIGTERM call ``stop``; a second Ctrl-C aborts.
 
     Without a handler KeyboardInterrupt lands anywhere in the check, such as
     between the switch and the record of it, and the next engine then sees no
@@ -2185,28 +2186,10 @@ def _arm_stop_signals(stop) -> list[int]:
         signal.signal(signal.SIGINT, signal.default_int_handler)
         first(signal.SIGINT)
 
-    sigterm_at = None
-
-    def terminate(*_) -> None:
-        # `timeout` sends its SIGTERM twice at once, so only one 1 s or more
-        # after the last is a second request, which aborts the check.
-        nonlocal sigterm_at
-        now = time.monotonic()
-        if sigterm_at is None:
-            sigterm_at = now
-            first(signal.SIGTERM)
-        elif now - sigterm_at >= 1:
-            sigterm_at = now
-            raise KeyboardInterrupt(signal.SIGTERM)
-
-    signal.signal(signal.SIGTERM, terminate)
+    # A repeated SIGTERM only asks again: aborting could cut a switch in half.
+    signal.signal(signal.SIGTERM, lambda *_: first(signal.SIGTERM))
     signal.signal(signal.SIGINT, interrupt)
     return stopped_by
-
-
-def _interrupt_code(exc: KeyboardInterrupt) -> int:
-    # A SIGTERM abort carries its number; Python's Ctrl-C carries none.
-    return 128 + (exc.args[0] if exc.args else signal.SIGINT)
 
 
 def _say_auto_stopped(json_output: bool) -> None:
@@ -2651,6 +2634,7 @@ Defaults live in settings.json in the backup root; flags override them.
         if signal.SIGINT in stopped_by:
             # Said here, not in the handler, which may run inside a print.
             _say_auto_stopped(args.json)
+            code = 130
         _exit_auto(code)
     except ClaudeSwitchError as e:
         with contextlib.suppress(OSError):
@@ -2659,9 +2643,9 @@ Defaults live in settings.json in the backup root; flags override them.
             else:
                 error(f"Error: {e}")
         _exit_auto(1)
-    except KeyboardInterrupt as e:
+    except KeyboardInterrupt:
         _say_auto_stopped(args.json)
-        _exit_auto(_interrupt_code(e))
+        _exit_auto(130)
 
 
 def _burn_command(argv: list[str]) -> None:

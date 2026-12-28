@@ -2282,7 +2282,7 @@ class TestAutoSignals:
             with pytest.raises(SystemExit) as excinfo:
                 cli.main()
 
-        assert excinfo.value.code == 0
+        assert excinfo.value.code == (130 if said else 0)  # launchd restarts on a non-zero exit
         assert ("Auto-switch stopped" in capsys.readouterr().out) == said
 
     def test_one_ctrl_c_under_json_keeps_stdout_json_lines(
@@ -2317,13 +2317,13 @@ class TestAutoSignals:
             with pytest.raises(SystemExit) as excinfo:
                 cli.main()
 
-        assert excinfo.value.code == 0
+        assert excinfo.value.code == 130
         out, err = capsys.readouterr()
         kinds = [json.loads(line)["event"] for line in out.splitlines()]
         assert kinds == ["config-warning"]
         assert "Auto-switch stopped" in err
 
-    def test_one_ctrl_c_with_a_closed_stdout_pipe_exits_0(
+    def test_one_ctrl_c_with_a_closed_stdout_pipe_exits_130(
         self, temp_home, monkeypatch
     ):
         import signal as signal_mod
@@ -2345,7 +2345,7 @@ class TestAutoSignals:
                     cli.main()
             stdout.flush()  # Python does this again at exit
 
-        assert excinfo.value.code == 0
+        assert excinfo.value.code == 130
 
     def test_once_is_interruptible_too(self, temp_home):
         """The handlers are installed before `--once` ticks.
@@ -2420,7 +2420,7 @@ class TestAutoSignals:
         assert excinfo.value.code == code
 
     @pytest.mark.parametrize(
-        "flags, code", [(["--once"], 130), ([], 0)], ids=["once", "loop"]
+        "flags, code", [(["--once"], 130), ([], 130)], ids=["once", "loop"]
     )
     def test_codex_auto_finishes_the_check_too(self, temp_home, monkeypatch, flags, code):
         import signal as signal_mod
@@ -2465,7 +2465,7 @@ class TestAutoSignals:
     @pytest.mark.parametrize(
         "names",
         [["SIGINT"], ["SIGTERM", "SIGTERM"]],
-        ids=["sigint", "sigterm-twice-within-a-second"],
+        ids=["sigint", "sigterm-twice"],
     )
     def test_once_signalled_during_the_switch_records_it_and_exits_0(
         self, temp_home, monkeypatch, names
@@ -2478,7 +2478,7 @@ class TestAutoSignals:
         def signalled_switch(*args, **kwargs):
             for name in names:
                 signal_mod.raise_signal(getattr(signal_mod, name))
-                later.append(0.8)
+                later.append(5)
             return switch_to(*args, **kwargs)
 
         monkeypatch.setattr(harness.switcher, "switch_to", signalled_switch)
@@ -2491,37 +2491,22 @@ class TestAutoSignals:
         assert "lastSwitchAt" in harness.state()
 
     @pytest.mark.parametrize("flags", [["--once"], []], ids=["once", "loop"])
-    @pytest.mark.parametrize(
-        "name, code", [("SIGINT", 130), ("SIGTERM", 143)], ids=["sigint", "sigterm"]
-    )
-    def test_a_second_signal_aborts_the_check(
-        self, temp_home, monkeypatch, capsys, name, code, flags
-    ):
+    def test_a_second_ctrl_c_aborts_the_check(self, temp_home, monkeypatch, capsys, flags):
         import signal as signal_mod
 
-        signum = getattr(signal_mod, name)
-        harness, later = self._about_to_switch(temp_home, monkeypatch)
-        unwound = []
+        harness, _later = self._about_to_switch(temp_home, monkeypatch)
 
         def stuck_switch(*args, **kwargs):
-            signal_mod.raise_signal(signum)
-            later.append(1.1)
-            try:
-                signal_mod.raise_signal(signum)
-            finally:
-                if name == "SIGTERM":
-                    # The abort's own duplicate must not cut the unwinding short.
-                    signal_mod.raise_signal(signum)
-                    unwound.append(True)
+            signal_mod.raise_signal(signal_mod.SIGINT)
+            signal_mod.raise_signal(signal_mod.SIGINT)
 
         monkeypatch.setattr(harness.switcher, "switch_to", stuck_switch)
         with patch.object(sys, "argv", ["claude-swap", "auto", "--json", *flags]):
             with pytest.raises(SystemExit) as excinfo:
                 cli.main()
 
-        assert excinfo.value.code == code
+        assert excinfo.value.code == 130
         assert "Auto-switch stopped" in capsys.readouterr().err
-        assert bool(unwound) == (name == "SIGTERM")
 
 
 class TestMapCommand:
