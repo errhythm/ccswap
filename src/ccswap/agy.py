@@ -24,7 +24,7 @@ from ccswap.exceptions import ClaudeSwitchError, LockError
 from ccswap.fsutil import atomic_write_text
 from ccswap.json_output import SCHEMA_VERSION, usage_row_fields
 from ccswap.locking import FileLock
-from ccswap.models import AccountSnapshot, AccountsSnapshot
+from ccswap.models import AccountSnapshot, AccountsSnapshot, check_shown
 from ccswap.usage_store import UsageEntry, UsageRecovery
 
 _SERVICE = "gemini"
@@ -526,10 +526,13 @@ class AgyAccountSwitcher:
             print(payload["note"])
         return payload
 
-    def remove_account(self, identifier: str, assume_yes: bool = False) -> None:
+    def remove_account(
+        self, identifier: str, assume_yes: bool = False, shown: dict | None = None
+    ) -> None:
         with self._lock():
             data = self._roster()
             number = self._resolve(identifier, data)
+            check_shown(shown, number, data["accounts"][number]["email"])
             if not assume_yes and input(f"Remove saved Antigravity account {number}? [y/N] ").lower() != "y":
                 return
             email = data["accounts"].pop(number)["email"]

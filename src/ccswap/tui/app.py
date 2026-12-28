@@ -58,6 +58,7 @@ from ccswap.tui.data import (
     format_duration,
     mask_email,
     mask_emails_in_text,
+    present_tag,
     run_action,
 )
 from ccswap.tui.overview import BREAKPOINTS, HeaderBar, tabs
@@ -142,7 +143,8 @@ class CswapApp(App):
             provider: SnapshotSource(provider_switcher)
             for provider, provider_switcher in self.switchers.items()
         }
-        self._start = start  # "dashboard" | "watch" (`cswap watch`)
+        # "dashboard" | "watch" (`ccswap watch`) | "auto" (`ccswap tui --auto`)
+        self._start = start
         self._detected = detected  # terminal background sensed pre-driver, or None
         self.snapshots = dict.fromkeys(PROVIDERS)
         self._store_only = dict.fromkeys(PROVIDERS, False)
@@ -238,6 +240,9 @@ class CswapApp(App):
         if self._start == "watch":
             # Stacked over the dashboard so Esc lands there, not on exit.
             self.push_screen(WatchScreen())
+        elif self._start == "auto":
+            # Only `ccswap tui --auto` goes LIVE; the menu route stays dry-run.
+            self.push_screen(AutoScreen("claude", start_live=True))
         self.set_interval(self.POLL_INTERVAL_S, self._tick)
         self.set_interval(1.0, self._update_refresh_status)
         self.set_interval(self.CODEX_RELOAD_RETRY_S, self._retry_codex_reload)
@@ -690,29 +695,32 @@ class CswapApp(App):
             partial(self.switcher_for(provider).set_account_disabled, number, target),
         )
 
-    def confirm_remove(self, provider: str, number: str, email: str) -> None:
-        shown = mask_email(email) if self.mask_accounts and email else email
+    def confirm_remove(self, provider: str, acc: AccountSnapshot) -> None:
+        shown = mask_email(acc.email) if self.mask_accounts and acc.email else acc.email
+        if tag := present_tag(acc.display_tag, mask=self.mask_accounts):
+            shown = f"{shown} [{tag}]"
         self.push_screen(
             ConfirmModal(
                 self.gettext(
                     "Remove account {number} ({shown})?\n\nIts stored credentials and config backup are deleted."
-                ).format(number=number, shown=shown),
+                ).format(number=acc.number, shown=shown),
                 title=self.gettext("Remove account"),
                 yes_label=self.gettext("Remove"),
             ),
-            partial(self._on_remove_confirm, provider, number),
+            partial(self._on_remove_confirm, provider, acc),
         )
 
     def _on_remove_confirm(
-        self, provider: str, number: str, confirmed: bool | None
+        self, provider: str, acc: AccountSnapshot, confirmed: bool | None
     ) -> None:
         if confirmed:
             self._start_action(
-                self.gettext("Remove account {number}").format(number=number),
+                self.gettext("Remove account {number}").format(number=acc.number),
                 partial(
                     self.switcher_for(provider).remove_account,
-                    number,
+                    acc.number,
                     assume_yes=True,
+                    shown=acc.row,
                 ),
             )
 
@@ -760,6 +768,14 @@ class CswapApp(App):
     def _on_token_form(self, form: TokenForm | None) -> None:
         if form is None:
             return
+        if form.slot is not None and self.snapshots["claude"] is None:
+            # Nothing has shown yet what the slot holds.
+            self.notify(
+                self.gettext("The account list is still loading. Try again in a moment."),
+                severity="warning",
+            )
+            return
+        occupant = self._slot_occupant(form.slot)
         run = partial(
             self._start_action,
             self.gettext("Add account from token"),
@@ -769,16 +785,20 @@ class CswapApp(App):
                 email=form.email,
                 slot=form.slot,
                 assume_yes=True,
+                # A slot with no occupant was taken as free: checked as free.
+                shown=None if form.slot is None else occupant.row if occupant else {},
             ),
             show_output=True,
         )
-        occupant = self._slot_occupant(form.slot)
         if occupant is not None:
             self.push_screen(
                 ConfirmModal(
                     self.gettext(
                         "Slot {slot} is occupied by {occupant}. Overwrite?"
-                    ).format(slot=form.slot, occupant=occupant),
+                    ).format(
+                        slot=form.slot,
+                        occupant=mask_email(occupant.email) if self.mask_accounts else occupant.email,
+                    ),
                     title=self.gettext("Overwrite slot"),
                     yes_label=self.gettext("Overwrite"),
                 ),
@@ -787,7 +807,7 @@ class CswapApp(App):
         else:
             run()
 
-    def _slot_occupant(self, slot: int | None) -> str | None:
+    def _slot_occupant(self, slot: int | None) -> AccountSnapshot | None:
         snapshot = self.snapshots["claude"]
         if slot is None or snapshot is None:
             return None
@@ -795,7 +815,7 @@ class CswapApp(App):
         # never trigger an overwrite warning here.
         for acc in snapshot.accounts:
             if acc.number == str(slot):
-                return mask_email(acc.email) if self.mask_accounts else acc.email
+                return acc
         return None
 
     # -- navigation -------------------------------------------------------------

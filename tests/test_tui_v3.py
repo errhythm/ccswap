@@ -1132,7 +1132,7 @@ async def test_masking_from_any_path_relabels_an_open_account_menu(tmp_path, pat
         else:
             app.apply_mask(True)  # what the palette's command calls
         await settle(pilot)
-        labels = [label for label, _id in dashboard._menu_stack[-1][1]]
+        labels = [label for label, *_ in dashboard._menu_stack[-1][1]]
         assert any("a•••e@a•••.com" in label for label in labels)
         assert not any("alice@acme.com" in label for label in labels)
 

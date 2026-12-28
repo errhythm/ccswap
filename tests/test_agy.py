@@ -22,6 +22,7 @@ from types import SimpleNamespace
 
 import pytest
 
+from ccswap.exceptions import ClaudeSwitchError
 from ccswap import agy, cli, macos_keychain, providers
 
 # Looked up before the provider fixture replaces shutil.which with a fake.
@@ -162,6 +163,17 @@ def test_remove_deletes_only_backup_and_leaves_native_login(provider):
     assert not provider._credential_path("1").exists()
     assert read_native() == auth()
     assert provider.list_payload()["accounts"] == []
+
+
+def test_remove_refuses_an_account_the_dialog_did_not_name(provider):
+    native(auth())
+    provider.add_account()
+    drawn = provider.accounts_snapshot(fetch=set()).accounts[0].row
+    with pytest.raises(ClaudeSwitchError, match="another account"):
+        provider.remove_account("1", assume_yes=True, shown={**drawn, "email": "old@example.com"})
+    assert provider._credential_path("1").exists()
+    provider.remove_account("1", assume_yes=True, shown=drawn)
+    assert not provider._credential_path("1").exists()
 
 
 @pytest.mark.parametrize("bad", [
@@ -814,7 +826,8 @@ async def test_dashboard_agy_manual_switch_add_remove_and_scoped_quotas(provider
         assert provider._roster()["accounts"]["3"]["email"] == "three@example.com"
         app.save_screenshot("agy-add-encoded.svg", path=str(tmp_path))
         await pilot.press("escape")
-        app.confirm_remove("agy", "3", "three@example.com")
+        app.confirm_remove("agy", next(
+            a for a in provider.accounts_snapshot().accounts if a.number == "3"))
         await pilot.pause()
         await pilot.press("y")
         await settle(pilot)

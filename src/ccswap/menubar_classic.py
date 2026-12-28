@@ -71,6 +71,12 @@ def _account_rows(pid, spec, state, mode) -> list[MenuRow]:
 def _manage_menu(pid, spec, state) -> MenuRow:
     caps = spec.capabilities
     accounts = ((getattr(state, "adapted", None) or {}).get("accounts")) or []
+    snap = getattr(state, "snapshot", None)
+    drawn = {str(a.number): a for a in snap.accounts} if snap else {}
+
+    def named(a):
+        acc = drawn.get(str(a[0]))
+        return f"{a[1]} [{acc.display_tag}]" if acc else a[1]
 
     def pick(action, extra=()):
         if not accounts:
@@ -79,7 +85,7 @@ def _manage_menu(pid, spec, state) -> MenuRow:
             MenuRow(
                 f"{a[0]}  {a[5]}  ({a[1]})" if a[5] else f"{a[0]}  {a[1]}",
                 action=action, args=(pid, a[0], *extra(a)),
-                confirm=f"Remove {spec.label} account {a[0]} ({a[1]})?" if action == "remove" else "",
+                confirm=f"Remove {spec.label} account {a[0]} ({named(a)})?" if action == "remove" else "",
             )
             for a in accounts
         )
@@ -99,7 +105,9 @@ def _manage_menu(pid, spec, state) -> MenuRow:
                 for a in accounts
             ) or (MenuRow("No managed accounts"),),
         ))
-    children.append(MenuRow("Remove account", children=pick("remove", lambda a: ())))
+    children.append(MenuRow("Remove account", children=pick(
+        "remove", lambda a: (acc.row,) if (acc := drawn.get(str(a[0]))) else ()
+    )))
     return MenuRow(f"Manage {spec.label}", children=tuple(children))
 
 

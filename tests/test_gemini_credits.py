@@ -207,6 +207,16 @@ def test_probe_classifies_402_as_depleted_until_reset_and_429_free_tier_as_disti
     assert not a["usable"] and not b["usable"]
 
 
+def test_remove_refuses_a_key_the_dialog_did_not_name(temp_home, tmp_path):
+    sw = _switcher()
+    _enroll(sw, tmp_path, "a", KEY_A)
+    drawn = next(a for a in sw.accounts_snapshot().accounts if a.kind == "api_key")
+    with pytest.raises(gc.ClaudeSwitchError, match="another account"):
+        sw.remove_account(drawn.number, assume_yes=True, shown={**drawn.row, "email": "Gemini API key b"})
+    sw.remove_account(drawn.number, assume_yes=True, shown=drawn.row)
+    assert not [a for a in sw.accounts_snapshot().accounts if a.kind == "api_key"]
+
+
 def test_probe_respects_six_hour_rate_limit_and_depleted_key_waits_for_reset(temp_home, tmp_path, monkeypatch):
     now = [datetime(2026, 12, 11, 12, tzinfo=timezone.utc).timestamp()]
     prober = FakeProber((429, FREE_TIER_429), (429, FREE_TIER_429), (402, DEPLETED_402), (200, OK_200))

@@ -3,7 +3,7 @@
 import pytest
 
 from ccswap import codex_session as cs, process_detection as pd
-from ccswap.exceptions import SwitchError
+from ccswap.exceptions import ClaudeSwitchError, SwitchError
 from ccswap.locking import FileLock
 from tests.test_codex_guards import home_for, slots, snapshot, write
 from tests.test_codex_session import auth
@@ -188,6 +188,16 @@ def test_remove_rechecks_after_prompt(slots, monkeypatch, change):
         switcher.remove_account("1")
     assert switcher._credential_path("1").exists()
     assert home.exists()
+
+
+def test_remove_refuses_an_account_the_dialog_did_not_name(slots):
+    switcher, _ = slots
+    drawn = next(a.row for a in switcher.accounts_snapshot(fetch=set()).accounts if a.number == "1")
+    with pytest.raises(ClaudeSwitchError, match="another account"):  # one email, two workspaces
+        switcher.remove_account("1", assume_yes=True, shown={**drawn, "organizationUuid": "other"})
+    assert "1" in switcher._read_sequence()["accounts"]
+    switcher.remove_account("1", assume_yes=True, shown=drawn)
+    assert "1" not in switcher._read_sequence()["accounts"]
 
 
 def test_remove_keeps_home_and_reuse_refused(slots, capsys):

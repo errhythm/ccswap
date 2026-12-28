@@ -21,7 +21,9 @@ class UsageProvider(Protocol):
 
     def add_account(self) -> None: ...  # capture the current native login
 
-    def remove_account(self, identifier: str, assume_yes: bool = False) -> None: ...
+    def remove_account(
+        self, identifier: str, assume_yes: bool = False, shown: dict | None = None
+    ) -> None: ...
 
 
 class SwitchingProvider(UsageProvider, Protocol):

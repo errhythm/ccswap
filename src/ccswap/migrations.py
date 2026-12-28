@@ -30,6 +30,7 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Callable
 
 from ccswap import macos_keychain
+from ccswap.credentials import SECURITY_SERVICE
 from ccswap.exceptions import MigrationIncomplete
 from ccswap.fsutil import atomic_write_text
 from ccswap.models import Platform, get_timestamp
@@ -263,9 +264,22 @@ def migrate_macos_keyring_to_security(switcher: "ClaudeAccountSwitcher") -> bool
         # --- write + verify before deleting the source ------------------------
         # Keychain-only helpers: this migration targets the security service, so
         # it must not be diverted to .enc files by the transparent backup methods.
+        # The exception is a value the Keychain write could only pass in argv: it
+        # goes to the .enc, unless one is there already, which is newer.
         try:
-            switcher._kc_write_backup(account_num, email, creds)
-            readback = switcher._kc_read_backup(account_num, email)
+            if macos_keychain.fits_stdin(SECURITY_SERVICE, canonical, creds):
+                switcher._kc_write_backup(account_num, email, creds)
+                readback = switcher._kc_read_backup(account_num, email)
+            else:
+                kept, unreadable = switcher._read_account_credentials_ex(
+                    account_num, email
+                )
+                if unreadable:
+                    raise MigrationIncomplete("the backup file could not be read")
+                readback = creds
+                if not kept:
+                    switcher._write_backup_enc(account_num, email, creds)
+                    readback = switcher._read_account_credentials(account_num, email)
         except Exception as e:  # noqa: BLE001
             switcher._logger.warning(
                 f"macos_keyring_to_security: write/read-back for {canonical} failed: {e}"

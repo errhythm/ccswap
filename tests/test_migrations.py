@@ -253,6 +253,25 @@ class TestMacosKeyringToSecurity:
         # to slot 1 as a stale duplicate: it stays for purge.
         assert block_real_keychain.get_password(KEYRING_SERVICE, LEGACY_NONE_USER) == "whose?"
 
+    @pytest.mark.parametrize("newer_file", [None, "newer"])
+    def test_a_long_login_goes_to_its_file_not_the_command_line(
+        self, temp_home, block_real_keychain, monkeypatch, newer_file
+    ):
+        switcher = _make_switcher(temp_home, Platform.MACOS)
+        _seed_sequence(switcher, {"1": {"email": EMAIL}})
+        long = "x" * 3000
+        block_real_keychain.set_password(KEYRING_SERVICE, LEGACY_USER, long)
+        if newer_file:
+            switcher._write_backup_enc("1", EMAIL, newer_file)
+        monkeypatch.setattr(
+            migrations.macos_keychain, "set_password",
+            lambda *a: pytest.fail("a long value reached security"),
+        )
+
+        assert migrations.migrate_macos_keyring_to_security(switcher) is True
+        assert switcher._read_account_credentials("1", EMAIL) == (newer_file or long)
+        assert block_real_keychain.get_password(KEYRING_SERVICE, LEGACY_USER) is None
+
     def test_precheck_skips_legacy_reads_when_already_migrated(
         self, temp_home, keychain_reads
     ):

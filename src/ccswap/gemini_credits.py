@@ -721,6 +721,8 @@ def default_prober(key: str) -> tuple[int, str]:
     import urllib.error
     import urllib.request
 
+    from ccswap import oauth
+
     body = json.dumps(
         {
             "contents": [{"parts": [{"text": "Reply with OK"}]}],
@@ -740,7 +742,7 @@ def default_prober(key: str) -> tuple[int, str]:
     except Exception:  # noqa: BLE001 - fall back to the system store
         ctx = ssl.create_default_context()
     try:
-        with urllib.request.urlopen(req, timeout=PROBE_TIMEOUT_S, context=ctx) as resp:
+        with oauth.open_no_redirect(req, timeout=PROBE_TIMEOUT_S, context=ctx) as resp:
             return int(resp.status), resp.read(8192).decode("utf-8", "replace")
     except urllib.error.HTTPError as exc:
         try:
