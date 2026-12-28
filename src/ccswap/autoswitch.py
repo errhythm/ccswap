@@ -50,7 +50,7 @@ from pathlib import Path
 from typing import ClassVar
 
 from ccswap import oauth, poll_policy
-from ccswap.exceptions import ClaudeSwitchError, LockError
+from ccswap.exceptions import ClaudeSwitchError, TargetSlotError, LockError
 from ccswap.json_output import (
     SCHEMA_VERSION,
     USAGE_NO_CREDENTIALS,
@@ -2713,7 +2713,16 @@ class AutoSwitchEngine:
             if status in ("skip-live-session", "skip-live-login"):
                 skipped.append(f"#{num} {status}")
                 continue
-            outcome = self._perform(num, email, trigger, left_snapshot)
+            try:
+                outcome = self._perform(num, email, trigger, left_snapshot)
+            except TargetSlotError as exc:
+                self._emit(
+                    ErrorEvent(
+                        message=f"Account-{num} ({email}) cannot be switched to: {exc}"
+                    )
+                )
+                skipped.append(f"#{num} unusable")
+                continue
             if outcome is TickOutcome.SWITCHED:
                 # Keep the spent count until this account returns unknown.
                 self._unknown_departure = (
@@ -2856,8 +2865,14 @@ class AutoSwitchEngine:
             if status != "ok":
                 self._home_blocked(status)
                 return None
+        try:
+            outcome = self._perform(home, email, "home", left)
+        except TargetSlotError as exc:
+            # The normal flow still has to guard the active account.
+            self._home_blocked(f"cannot be switched to: {exc}")
+            return None
         self._home_blocked(None)
-        return self._perform(home, email, "home", left)
+        return outcome
 
     def _no_return_account(
         self,

@@ -11,6 +11,7 @@ from __future__ import annotations
 import math
 
 from ccswap import oauth, pace, subscription
+from ccswap.exceptions import SwitchError, TargetSlotError
 from ccswap.poll_policy import parse_reset_ts
 
 # Bump only on a breaking change to any payload shape. Scripts key off this.
@@ -692,7 +693,9 @@ def provider_entry(spec, section: dict | None, error: str | None = None) -> dict
 
 def error_envelope(exc: Exception) -> dict:
     """The structured error payload emitted on a handled ClaudeSwitchError."""
+    # ``error.type`` is a contract: a TargetSlotError stays the SwitchError it is.
+    kind = SwitchError if isinstance(exc, TargetSlotError) else type(exc)
     return {
         "schemaVersion": SCHEMA_VERSION,
-        "error": {"type": type(exc).__name__, "message": str(exc)},
+        "error": {"type": kind.__name__, "message": str(exc)},
     }

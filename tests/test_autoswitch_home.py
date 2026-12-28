@@ -245,3 +245,20 @@ def test_a_stopped_engine_does_not_return_home(temp_home):
     assert calls == ["1"]
     assert h.active_number() == 2
     assert h.events[-1].reason == "engine-stopped"
+
+
+def test_a_home_that_cannot_be_switched_to_does_not_stop_the_engine(temp_home):
+    h = _harness(temp_home)
+    h.seed(3, "c@example.com")
+    h.switcher._write_account_config("1", HOME, "{torn")
+    for _ in range(2):
+        assert h.tick_with_usage(
+            {"1": _usage(10), "2": _usage(30), "3": _usage(20)}
+        ) is TickOutcome.NO_ACTION
+    blocked = [e for e in h.events if getattr(e, "reason", "") == "home-blocked"]
+    assert len(blocked) == 1 and "Invalid backup config" in blocked[0].detail
+    # The active account is still guarded.
+    assert h.tick_with_usage(
+        {"1": _usage(10), "2": _usage(96), "3": _usage(20)}
+    ) is TickOutcome.SWITCHED
+    assert h.active_number() == 3

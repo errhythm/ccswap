@@ -31,6 +31,12 @@ class SwitchError(ClaudeSwitchError):
 
 
 
+class TargetSlotError(SwitchError):
+    """A fault of the target slot alone, found before anything reaches the live
+    login: auto-switch passes over the slot and tries the next."""
+
+
+
 class SessionError(ClaudeSwitchError):
     """Error setting up or launching a session-mode profile."""
 
