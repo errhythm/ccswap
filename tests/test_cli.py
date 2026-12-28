@@ -3325,3 +3325,12 @@ class TestTuiAutoFlag:
                 cli.main()
         assert excinfo.value.code == 2
         assert "--auto can only be used with 'tui'" in capsys.readouterr().err
+
+
+class TestNativeTlsFallback:
+    def test_a_failed_injection_says_so(self, monkeypatch, caplog):
+        monkeypatch.setitem(sys.modules, "truststore", None)  # import raises
+
+        cli._use_native_tls()
+
+        assert "certificate store cannot be used" in caplog.text

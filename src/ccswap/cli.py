@@ -3081,14 +3081,21 @@ def _use_native_tls() -> None:
     with its own bundled roots) is unaffected. ``truststore`` delegates to them.
 
     Best-effort: on any failure fall back to stdlib ``ssl`` rather than block
-    the CLI over a TLS-trust nicety.
+    the CLI over a TLS-trust nicety, but say so: a root an administrator added
+    to the OS store (a corporate proxy's CA) may not be trusted by the fallback.
     """
     try:
         import truststore
 
         truststore.inject_into_ssl()
-    except Exception:
-        pass
+    except Exception as e:
+        logging.getLogger("ccswap").warning(
+            "The system's certificate store cannot be used (%s: %s). Using "
+            "Python's own certificate check instead, which may reject a "
+            "certificate authority trusted only by the system.",
+            type(e).__name__,
+            e,
+        )
 
 
 def _menubar_service(args) -> int:
