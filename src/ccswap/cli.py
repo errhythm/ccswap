@@ -319,7 +319,7 @@ def _run_launch(args: argparse.Namespace, tail: list[str]) -> None:
         switcher = ClaudeAccountSwitcher(debug=args.debug)
         _guard_root(switcher)
 
-        from ccswap.session import SessionManager, auto_pick_slot
+        from ccswap.session import SessionManager, auto_pick_slot, describe_fail_closed_block
         from ccswap.settings import load_run_settings
 
         manager = SessionManager(switcher)
@@ -423,10 +423,22 @@ def _run_launch(args: argparse.Namespace, tail: list[str]) -> None:
                 )
                 return  # only reachable in tests
             if fail_closed:
-                error(
+                try:
+                    detail = describe_fail_closed_block(
+                        switcher, require_session=args.require_session
+                    )
+                except Exception:
+                    logging.getLogger(__name__).debug(
+                        "fail-closed detail formatting failed", exc_info=True
+                    )
+                    detail = ""
+                msg = (
                     "ccswap run: no account has room under the autoswitch "
                     "threshold; refusing to launch (--fail-closed)."
                 )
+                if detail:
+                    msg = f"{msg} [{detail}]"
+                error(msg)
                 sys.exit(3)
             if args.require_session:
                 raise ClaudeSwitchError(
@@ -2374,7 +2386,7 @@ Defaults live in settings.json in the backup root; flags override them.
         line = prefix + event.human(load_ui_settings(switcher.backup_dir).effective_quota_display)
         if event.kind in ("switch", "burn-switch"):
             line = accent(line)
-        elif event.kind in ("error", "account-quarantined", "waste-warning"):
+        elif event.kind in ("error", "account-quarantined", "relogin-required", "waste-warning"):
             line = yellowed(line)
         elif event.kind in ("poll", "no-switch", "sleep"):
             line = dimmed(line)
