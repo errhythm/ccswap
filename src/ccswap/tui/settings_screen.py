@@ -2,7 +2,8 @@
 
 Every row writes through the app's ``apply_*`` methods, which call
 ``set_setting`` (the function behind ``ccswap config set``). The two Claude Code
-rows run ``claude_integration`` off the UI thread.
+rows run ``claude_integration`` off the UI thread, and the Auto-switch row turns
+the ``ccswap auto`` login service on or off the same way.
 """
 
 from __future__ import annotations
@@ -23,7 +24,7 @@ from ccswap.i18n import localize_bindings, mark
 from ccswap.settings import parse_model_thresholds
 from ccswap.quota_display import QuotaDirection, QuotaDisplay, QuotaLabels
 from ccswap.tui.data import PROVIDER_LABELS, PROVIDERS, capabilities
-from ccswap.tui.modals import OutputModal
+from ccswap.tui.modals import ConfirmModal, OutputModal
 from ccswap.tui.option_help import option_help
 from ccswap.tui.overview import HeaderBar
 from ccswap.tui.theme import Palette
@@ -85,6 +86,7 @@ SECTIONS: tuple[tuple[str, tuple[str, ...]], ...] = (
     (
         mark("Auto-switch"),
         (
+            "service:auto",
             "setting:threshold",
             "setting:threshold5h",
             "setting:threshold7d",
@@ -101,6 +103,7 @@ _ROW_NAMES = {
     "setting:quota": mark("Quota display"),
     "setting:quotaLabels": mark("Quota labels"),
     "setting:star": mark("Star prompt"),
+    "service:auto": mark("Auto-switch"),
     "setting:threshold": mark("Threshold"),
     "setting:threshold5h": mark("5h gate"),
     "setting:threshold7d": mark("Weekly gate"),
@@ -116,6 +119,7 @@ _HINTS = {
     "setting:quota": "used · left",
     "setting:quotaLabels": "neither · used · left · both",
     "setting:star": "on · off",
+    "service:auto": "on · off · in the background",
     "setting:threshold": " · ".join(f"{v:g}" for v in _THRESHOLD_STOPS),
     "setting:threshold5h": "inherit · 40 … 95",
     "setting:threshold7d": "inherit · 40 … 95",
@@ -124,7 +128,7 @@ _HINTS = {
     "claude:claude.statusline": "on · off",
     "claude:claude.mod": "on · off",
 }
-_TOGGLES = {"setting:mask", "setting:star", "claude:claude.statusline", "claude:claude.mod"}
+_TOGGLES = {"setting:mask", "setting:star", "service:auto", "claude:claude.statusline", "claude:claude.mod"}
 # The settings.json key each edited row writes (Esc restores it).
 _CONFIG_KEYS = {
     "setting:theme": "ui.theme",
@@ -137,6 +141,7 @@ _CONFIG_KEYS = {
     "setting:fable": "autoswitch.modelThresholds",
     "setting:strategy": "autoswitch.strategy",
 }
+_AUTO_SECTION = next(i for i, (_t, rows) in enumerate(SECTIONS) if "service:auto" in rows)
 NAME_W = 20  # widest row name plus a gap
 VALUE_W = 21  # "‹ inherit (90%) ›" plus a gap
 
@@ -234,6 +239,9 @@ class SettingsScreen(Screen):
             "claude.mod": None,
         }
         self._claude_busy = False
+        # launch_agent.auto_state(); None until it is read, or if that failed.
+        self._auto_state: str | None = None
+        self._auto_busy = False
         self._section = 0  # the section whose rows are shown
         self._pane = "rows"  # or "sections": where ↑/↓ and ←/→ act
         self._editing: str | None = None  # the row whose value ←/→ step
@@ -269,6 +277,7 @@ class SettingsScreen(Screen):
         self.watch(self.app, "quota_display", lambda _: self._relabel(), init=False)
         self.watch(self.app, "theme", lambda _theme: self._relabel())
         self._start_claude_work()
+        self._start_auto_work()
         self._show_section()
         self._sync_keys()
 
@@ -299,6 +308,10 @@ class SettingsScreen(Screen):
             "setting:view": (view_labels[app._saved_view], None),
             "setting:mask": (tr("on") if app.mask_accounts else tr("off"), app.mask_accounts),
             "setting:star": (tr("on") if app._star_setting else tr("off"), app._star_setting),
+            "service:auto": (
+                self._auto_label(),
+                None if self._auto_busy else {"on": True, "off": False}.get(self._auto_state),
+            ),
             "setting:threshold": (mode.switch_point(shared), None),
             # "inherit" shows what the engine falls back to (weeklyThreshold too).
             "setting:threshold5h": (_gate_label(app._threshold_5h, app.inherited_gate("5h"), tr, mode), None),
@@ -318,7 +331,8 @@ class SettingsScreen(Screen):
         }
 
     def config_command(self, action_id: str) -> str | None:
-        """The `ccswap config` line that writes this row's current value."""
+        """The `ccswap` line that does what this row does (for a setting, the
+        `ccswap config` one that writes its current value)."""
         app = self.app
         shared = app.threshold_pct if app.threshold_pct is not None else DEFAULT_THRESHOLD_PCT
 
@@ -336,6 +350,11 @@ class SettingsScreen(Screen):
             value = "on|off" if state is None else ("on" if state else "off")
             return f"ccswap config set {key} {value}"
         return {
+            "service:auto": (
+                "ccswap auto   # runs in this terminal until you close it"
+                if self._auto_state == "unsupported"
+                else "ccswap auto --install-service   # --uninstall-service turns it off"
+            ),
             "setting:quota": f"ccswap config set ui.quotaDisplay {app.quota_display.direction}",
             "setting:quotaLabels": f"ccswap config set ui.quotaLabels {app.quota_display.labels}",
             "setting:theme": f"ccswap config set ui.theme {app._theme_name}",
@@ -400,7 +419,7 @@ class SettingsScreen(Screen):
         title, rows = SECTIONS[self._section]
         heading = Text()
         heading.append(self.app.gettext(title), style=f"bold {palette.accent}")
-        if rows[0].startswith("setting:threshold"):  # auto-switch: who it drives
+        if "setting:threshold" in rows:  # auto-switch: who it drives
             heading.append(
                 "   " + " · ".join(
                     PROVIDER_LABELS[p] for p in PROVIDERS if capabilities(p).auto_switch
@@ -535,6 +554,17 @@ class SettingsScreen(Screen):
         if state is None:
             return self.app.gettext("unavailable")
         return self.app.gettext("on") if state else self.app.gettext("off")
+
+    def _auto_label(self) -> str:
+        tr = self.app.gettext
+        if self._auto_busy:
+            return "…"
+        return {
+            "on": tr("on"),
+            "off": tr("off"),
+            "stopped": tr("stopped"),
+            "unsupported": tr("macOS only"),
+        }.get(self._auto_state, tr("unavailable"))
 
     def refresh_masked_labels(self) -> None:
         """`m` toggled masking: the mask row's label follows it."""
@@ -691,16 +721,27 @@ class SettingsScreen(Screen):
             self._changed = True
             self.change(self._editing, delta)
 
-    def _finish_edit(self) -> None:
+    def _finish_edit(self, *, kept: bool = True) -> None:
         if self._editing is None:
             return
+        if (
+            kept
+            and self._auto_state == "on"
+            and self._editing in SECTIONS[_AUTO_SECTION][1]
+            and self._before is not None
+            and self._before[0] != self._saved_value(self._editing)
+        ):
+            self.app.notify(
+                self.app.gettext("Saved. Turn Auto-switch off and on to use it: it reads settings when it starts."),
+                timeout=8,
+            )
         self._set_row_editing(False)
         self._editing = self._before = None
 
     def _cancel_edit(self) -> None:
         """Esc: write back the value the row had before editing."""
         action_id, before, changed = self._editing, self._before, self._changed
-        self._finish_edit()
+        self._finish_edit(kept=False)
         if action_id is None or before is None or not changed:
             return
         value, in_file = before
@@ -766,6 +807,9 @@ class SettingsScreen(Screen):
         if action_id.startswith("claude:"):
             self._toggle_claude(action_id.split(":", 1)[1])
             return
+        if action_id == "service:auto":
+            self._toggle_auto()
+            return
         key = action_id.split(":", 1)[1]
         if app.quota_display.direction == QuotaDirection.REMAINING and key in ("threshold", "threshold5h", "threshold7d", "fable"):
             delta = -delta
@@ -804,6 +848,74 @@ class SettingsScreen(Screen):
             # the file.
             order = ("best", "consume-first")
             app.apply_strategy(order[(order.index(app._strategy_name) + delta) % len(order)])
+        self._relabel()
+
+    # -- background auto-switch (off the UI thread) -----------------------------
+
+    def _toggle_auto(self) -> None:
+        tr = self.app.gettext
+        if self._auto_busy:
+            self.app.notify(tr("Still working on auto-switch, try again in a moment"))
+        elif self._auto_state is None:  # the last read failed: read again
+            self._start_auto_work()
+        elif self._auto_state == "unsupported":
+            self.app.notify(
+                tr("Background auto-switch needs macOS. Run `ccswap auto` in a terminal instead."),
+                severity="warning",
+            )
+        elif self._auto_state == "on":
+            self._start_auto_work(False)
+        else:
+            self.app.push_screen(
+                ConfirmModal(
+                    tr(
+                        "Turn on auto-switch? ccswap will switch your active account by itself, now and at every login, until you turn it off here.\n\nWith consume-first it can switch well before the threshold."
+                        if self.app._strategy_name == "consume-first"
+                        else "Turn on auto-switch? ccswap will switch your active account by itself, now and at every login, until you turn it off here."
+                    ),
+                    title=tr("Auto-switch"),
+                    yes_label=tr("Turn on"),
+                ),
+                lambda yes: self._start_auto_work(True) if yes else None,
+            )
+
+    def _start_auto_work(self, on: bool | None = None) -> None:
+        """Read (and with ``on``, first change) the service: launchctl, and the
+        new process, take a moment."""
+        self._auto_busy = True
+        self._relabel()
+        self.run_worker(
+            partial(self._auto_work, on), thread=True, group="auto-service", exit_on_error=False
+        )
+
+    def _auto_work(self, on: bool | None) -> None:
+        from ccswap import launch_agent
+
+        tr = self.app.gettext
+        message, severity = None, "information"
+        if on is not None:
+            try:
+                launch_agent.set_auto(on, self.app.switcher_for("claude").backup_dir)
+                message = tr("Auto-switch is on") if on else tr("Auto-switch is off")
+            except Exception as exc:  # surface any failure; never crash the UI
+                message, severity = (
+                    tr("Could not change auto-switch: {exc}").format(exc=exc), "error",
+                )
+        try:
+            state = launch_agent.auto_state()
+        except Exception as exc:  # show "unavailable", never hang on the busy marker
+            state = None
+            message, severity = tr("Could not read auto-switch: {exc}").format(exc=exc), "error"
+        try:
+            self.app.call_from_thread(self._auto_done, state, message, severity)
+        except RuntimeError:  # the app closed while we were working
+            pass
+
+    def _auto_done(self, state: str | None, message: str | None, severity: str) -> None:
+        self._auto_busy = False
+        self._auto_state = state
+        if message:
+            self.app.notify(message, severity=severity, timeout=6)
         self._relabel()
 
     # -- Claude Code integrations (off the UI thread) --------------------------

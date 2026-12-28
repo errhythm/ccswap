@@ -9,6 +9,7 @@ import json
 import os
 import shutil
 import socket
+import subprocess
 import sys
 import tempfile
 import threading
@@ -549,6 +550,25 @@ def block_real_keychain(request, monkeypatch):
     monkeypatch.setattr(_macos_keychain, "set_password", store.set_password)
     monkeypatch.setattr(_macos_keychain, "delete_password", store.delete_password)
     yield store
+
+
+@pytest.fixture(autouse=True)
+def block_real_launchctl(request, monkeypatch):
+    """Safety net: no test may reach the developer's launchd services.
+
+    A service label is per user, not per ``HOME``, so an install or uninstall
+    under an isolated home would still replace or stop the real one. Stubbed to
+    "no such service". ``@pytest.mark.real_launchctl`` opts out for tests that
+    mock the subprocess calls themselves.
+    """
+    if request.node.get_closest_marker("real_launchctl"):
+        return
+    from ccswap import launch_agent
+
+    monkeypatch.setattr(
+        launch_agent, "_launchctl",
+        lambda *args: subprocess.CompletedProcess(args, 113, "", "blocked in tests"),
+    )
 
 
 @pytest.fixture(autouse=True)

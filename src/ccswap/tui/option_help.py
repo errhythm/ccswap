@@ -16,6 +16,7 @@ OPTION_HELP = {
     "setting:quotaLabels": "Choose whether to add “used” or “left” after the percentage.",
     "setting:mask": "Hide account emails and organization names in supported displays. This does not remove credentials or change the active login.",
     "setting:star": "Show the ★ in the header that asks for a GitHub star. Pressing * or clicking it stars ccswap with the GitHub CLI, or opens the repo in your browser, then hides it for good.",
+    "service:auto": "Switch accounts automatically in the background, now and at every login, even with this app closed (macOS). Covers Claude Code; Codex and Antigravity join in when autoswitch.codex or autoswitch.antigravity is on. The settings below are read when it starts, so turn it off and on after changing them.",
     "setting:threshold": "Cycle the default utilization threshold for automatic switching. More specific gates override it; weekly gates may inherit weeklyThreshold first. Disabled windows do not trigger switching.",
     "setting:threshold5h": "Cycle the 5-hour gate, then inherit. Automatic switching can trigger when any configured gate reaches its threshold.",
     "setting:threshold7d": "Cycle the weekly gate, then inherit. Applies to Claude's 7-day window and Codex's weekly window.",
