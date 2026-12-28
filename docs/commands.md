@@ -121,6 +121,7 @@ ccswap history --days 14 --provider codex --json  # Longer look-back, one provid
 ccswap unclaimed                 # List stashed credential entries (slot + why they were stashed)
 ccswap unclaimed --purge ID      # Drop one (deletes its bytes; recover with /login + `ccswap add`)
 ccswap tui                       # Interactive dashboard (also: bare `ccswap`)
+ccswap tui --auto                # Dashboard, opened on the Claude Code auto-switch view, LIVE
 ccswap watch                     # Dashboard, opened on the live watch page
 ccswap upgrade                   # Upgrade ccswap to the latest version, and the Claude Code mod if it's on
 ccswap purge                     # Remove all ccswap data

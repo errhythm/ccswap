@@ -1,10 +1,10 @@
 """Live auto-switch screen: the active provider's engine, visualized.
 
 Runs :class:`AutoSwitchEngine` in a thread worker and renders its typed
-events. Opens in **dry-run** — opening a view must never start switching
-accounts on its own; going live is an explicit, confirmed action. The
-engine's own state file semantics make it safe to run alongside an external
-``ccswap auto`` process.
+events. Opens in **dry-run**, since opening a view must never start switching
+accounts on its own: going live is an explicit, confirmed action, or the
+``ccswap tui --auto`` flag. The engine's own state file semantics make it safe
+to run alongside an external ``ccswap auto`` process.
 
 The active account's full card sits on top (same widget as the dashboard's
 panel, with the threshold tick); this screen adds the engine badge, the
@@ -116,9 +116,10 @@ class AutoScreen(Screen):
 
     app: "CswapApp"
 
-    def __init__(self, provider: str) -> None:
+    def __init__(self, provider: str, *, start_live: bool = False) -> None:
         super().__init__()
         self.provider = provider
+        self._start_live = start_live
         self._engine: AutoSwitchEngine | CodexAutoSwitchEngine | None = None
         self._settings = None
         # ``t`` opens ThresholdAdjustModal. The shared threshold stays
@@ -175,7 +176,9 @@ class AutoScreen(Screen):
         self.watch(self.app, "theme", self._on_theme_change)
         self.watch(self.app, "mask_accounts", self._on_display_change)
         self.watch(self.app, "quota_display", self._on_display_change, init=False)
-        self._start_engine(dry_run=True)
+        # LIVE only for `ccswap tui --auto`: the flag is the consent, for that
+        # launch alone. Every later visit from the menu asks again.
+        self._start_engine(dry_run=not self._start_live)
 
     def on_unmount(self) -> None:
         if self._engine is not None:

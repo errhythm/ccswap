@@ -21,7 +21,9 @@ def run(
     """Run the TUI over an existing switcher. Returns the process exit code.
 
     ``start="watch"`` (the ``cswap watch`` command) opens directly on the
-    live watch page, stacked over the dashboard. ``mouse=False`` (``--no-mouse``)
+    live watch page, stacked over the dashboard. ``start="auto"``
+    (``ccswap tui --auto``) opens the Claude Code auto-switch view with the
+    engine live. ``mouse=False`` (``--no-mouse``)
     leaves mouse capture off so the terminal can select text.
     """
     from ccswap.appearance import detect_terminal_background, drain_stdin
