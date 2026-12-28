@@ -764,6 +764,14 @@ class CswapApp(App):
     def _on_token_form(self, form: TokenForm | None) -> None:
         if form is None:
             return
+        if form.slot is not None and self.snapshots["claude"] is None:
+            # Nothing has shown yet what the slot holds.
+            self.notify(
+                self.gettext("The account list is still loading. Try again in a moment."),
+                severity="warning",
+            )
+            return
+        occupant = self._slot_occupant(form.slot)
         run = partial(
             self._start_action,
             self.gettext("Add account from token"),
@@ -773,16 +781,20 @@ class CswapApp(App):
                 email=form.email,
                 slot=form.slot,
                 assume_yes=True,
+                # A slot with no occupant was taken as free: checked as free.
+                shown=None if form.slot is None else occupant.row if occupant else {},
             ),
             show_output=True,
         )
-        occupant = self._slot_occupant(form.slot)
         if occupant is not None:
             self.push_screen(
                 ConfirmModal(
                     self.gettext(
                         "Slot {slot} is occupied by {occupant}. Overwrite?"
-                    ).format(slot=form.slot, occupant=occupant),
+                    ).format(
+                        slot=form.slot,
+                        occupant=mask_email(occupant.email) if self.mask_accounts else occupant.email,
+                    ),
                     title=self.gettext("Overwrite slot"),
                     yes_label=self.gettext("Overwrite"),
                 ),
@@ -791,7 +803,7 @@ class CswapApp(App):
         else:
             run()
 
-    def _slot_occupant(self, slot: int | None) -> str | None:
+    def _slot_occupant(self, slot: int | None) -> AccountSnapshot | None:
         snapshot = self.snapshots["claude"]
         if slot is None or snapshot is None:
             return None
@@ -799,7 +811,7 @@ class CswapApp(App):
         # never trigger an overwrite warning here.
         for acc in snapshot.accounts:
             if acc.number == str(slot):
-                return mask_email(acc.email) if self.mask_accounts else acc.email
+                return acc
         return None
 
     # -- navigation -------------------------------------------------------------
