@@ -71,7 +71,7 @@ Changelog = "https://github.com/errhythm/ccswap/releases"
 Upstream = "https://github.com/realiti4/claude-swap"
 
 [project.scripts]
-ccswap = "ccswap.cli:main"
+ccswap = "ccswap.__main__:main"
 
 [build-system]
 requires = ["hatchling"]

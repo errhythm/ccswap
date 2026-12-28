@@ -46,7 +46,6 @@ from ccswap.settings import (
     parse_model_thresholds,
     parse_window_selection,
     with_model_threshold,
-    save_settings,
     set_setting,
     settings_path,
     settings_write_path,
@@ -159,19 +158,14 @@ class TestLoadSettings:
         assert load_settings(tmp_path).windows == "both"
 
 
-class TestSaveSettings:
-    def test_roundtrip(self, tmp_path: Path):
-        custom = AutoSwitchSettings(threshold=85.0, cooldown_seconds=60.0)
-        save_settings(tmp_path, custom)
-        assert load_settings(tmp_path) == custom
-
+class TestSetSettingFile:
     def test_unknown_keys_survive(self, tmp_path: Path):
         settings_path(tmp_path).write_text(json.dumps({
             "schemaVersion": 1,
             "futureSection": {"x": 1},
             "autoswitch": {"threshold": 80, "futureKnob": True},
         }))
-        save_settings(tmp_path, AutoSwitchSettings(threshold=70.0))
+        set_setting(tmp_path, "autoswitch.threshold", "70")
         raw = json.loads(settings_path(tmp_path).read_text())
         assert raw["futureSection"] == {"x": 1}
         assert raw["autoswitch"]["futureKnob"] is True
@@ -179,7 +173,7 @@ class TestSaveSettings:
 
     @pytest.mark.skipif(sys.platform == "win32", reason="POSIX file modes")
     def test_file_mode_is_0600(self, tmp_path: Path):
-        save_settings(tmp_path, AutoSwitchSettings())
+        set_setting(tmp_path, "autoswitch.threshold", "70")
         mode = stat.S_IMODE(settings_path(tmp_path).stat().st_mode)
         assert mode == 0o600
 
@@ -1022,20 +1016,12 @@ class TestLocalOverlay:
         _local(tmp_path).write_text(json.dumps(local))
         assert _read_raw(settings_path(tmp_path)) == merged
 
-    @pytest.mark.parametrize(
-        "write",
-        [
-            lambda root: set_setting(root, "autoswitch.threshold", "70"),
-            lambda root: save_settings(root, AutoSwitchSettings(threshold=70.0)),
-        ],
-        ids=["set", "save"],
-    )
-    def test_with_an_overlay_writes_go_to_it_alone(self, tmp_path: Path, write):
+    def test_with_an_overlay_writes_go_to_it_alone(self, tmp_path: Path):
         settings_path(tmp_path).write_text(json.dumps({"autoswitch": {"threshold": 80}}))
         before = settings_path(tmp_path).read_bytes()
         _local(tmp_path).write_text("{}")
         assert settings_write_path(tmp_path) == _local(tmp_path)
-        write(tmp_path)
+        set_setting(tmp_path, "autoswitch.threshold", "70")
         assert settings_path(tmp_path).read_bytes() == before
         assert json.loads(_local(tmp_path).read_text())["autoswitch"]["threshold"] == 70.0
         assert load_settings(tmp_path).threshold == 70.0

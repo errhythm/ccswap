@@ -5783,9 +5783,6 @@ class TestBootstrapRefreshRoutesThroughGate:
         monkeypatch.setattr(
             "ccswap.oauth.try_refresh_oauth_credentials", direct_post
         )
-        monkeypatch.setattr(
-            "ccswap.oauth.refresh_oauth_credentials", direct_post
-        )
         from ccswap.session import SessionManager
         mgr = SessionManager(s)
         # setup_session is the seam: it must call the gate BEFORE the
@@ -6788,3 +6785,65 @@ def test_auto_pick_matches_launch_lease_against_default_profile_live_sessions(
     picked = env.pick(record_lease=True)
     assert picked is not None
     assert picked[:3] == ("1", "1@x.com", 1)
+
+
+def test_describe_fail_closed_block_reports_caps_resets_and_relogin(monkeypatch, tmp_path):
+    """Fail-closed diagnostic names each enabled OAuth account's blocking
+    reason (cap + reset time, or re-login step) and omits disabled slots."""
+    from unittest.mock import MagicMock
+
+    from ccswap import session as session_mod
+    from ccswap.json_output import USAGE_NO_CREDENTIALS, USAGE_RELOGIN_REQUIRED
+    from ccswap.settings import set_setting
+    from ccswap.switcher import ClaudeAccountSwitcher
+
+    backup = tmp_path / "backup"
+    backup.mkdir()
+    set_setting(backup, "guard.blockThreshold", "95")
+
+    seq = {
+        "sequence": [1, 2, 3, 4],
+        "accounts": {
+            "1": {"email": "a@example.com"},
+            "2": {"email": "b@example.com"},
+            "3": {"email": "c@example.com"},
+            "4": {"email": "d@example.com", "disabled": True},
+        },
+    }
+    capped = {
+        "five_hour": {"pct": 12.0, "resets_at": "2026-12-27T18:00:00Z"},
+        "seven_day": {"pct": 96.0, "resets_at": "2026-12-29T01:00:00Z"},
+    }
+    sw = MagicMock()
+    sw.backup_dir = backup
+    sw._get_sequence_data_migrated.return_value = seq
+    sw._disabled_from_data.side_effect = ClaudeAccountSwitcher._disabled_from_data
+    sw._find_account_slot.return_value = "2"
+    sw.account_kind_for.return_value = "oauth"
+    sw.usage_entries_by_account.return_value = {
+        "1": MagicMock(sentinel=None, decision_value=lambda: capped, last_good=capped),
+        "2": MagicMock(
+            sentinel=USAGE_NO_CREDENTIALS,
+            decision_value=lambda: USAGE_NO_CREDENTIALS,
+            last_good=None,
+        ),
+        "3": MagicMock(
+            sentinel=USAGE_RELOGIN_REQUIRED,
+            decision_value=lambda: USAGE_RELOGIN_REQUIRED,
+            last_good=None,
+        ),
+        "4": MagicMock(
+            sentinel=USAGE_NO_CREDENTIALS,
+            decision_value=lambda: USAGE_NO_CREDENTIALS,
+            last_good=None,
+        ),
+    }
+    monkeypatch.setattr(
+        session_mod.SessionManager, "_default_login_identity", staticmethod(lambda: ("b@example.com", ""))
+    )
+
+    detail = session_mod.describe_fail_closed_block(sw)
+    assert "Account-1 (a@example.com): 7d 96%, resets 2026-12-29T01:00:00Z" in detail
+    assert "Account-2 (b@example.com): no credentials (run '/login', then 'ccswap add')" in detail
+    assert "Account-3 (c@example.com): re-login needed (run 'ccswap relogin 3')" in detail
+    assert "d@example.com" not in detail

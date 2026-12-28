@@ -1778,6 +1778,14 @@ def test_unreadable_sidecar_blocks_selection_and_merge(temp_home):
     assert sidecar.read_text(encoding="utf-8") == '{"id": "keep"}\n'
 
 
+def test_usage_rows_whose_data_is_not_an_object_are_ignored(temp_home):
+    switcher = OpenCodeUltraAccountSwitcher()
+    _seed_enrolled_account(switcher, "1", "user1@gmail.com", "sub-1")
+    assert switcher.record_usage("1", [{"id": "m-1", "data": "[]"}])["added"] == 1
+    switcher._write_text(switcher.sidecar_usage_path("1"), '{"id": "m-2", "data": "[]"}\n')
+    switcher._scan_account_usage("1", switcher._roster()["accounts"]["1"], persist_updates=False)
+
+
 def test_run_path_persists_a_new_402(temp_home, tmp_path, monkeypatch):
     import ccswap.opencode_ultra as mod
 

@@ -253,7 +253,7 @@ def test_title_names_the_provider():
 
 
 def test_spend_alerts_bypass_hourly_dedup_and_format_unlimited():
-    from ccswap.autoswitch import SpendActiveEvent, SpendAlertEvent, SpendIncreaseEvent
+    from ccswap.autoswitch import SpendActiveEvent, SpendIncreaseEvent
 
     clock = FakeClock()
     n, rec = _notifier(events="spend-active,spend-increase", clock=clock)
@@ -308,7 +308,7 @@ def test_spend_alert_uses_the_account_currency():
 
 
 def test_spend_alerts_are_included_in_default_events():
-    from ccswap.autoswitch import SpendActiveEvent, SpendAlertEvent, SpendIncreaseEvent
+    from ccswap.autoswitch import SpendActiveEvent, SpendIncreaseEvent
 
     defaults = parse_event_kinds(NOTIFY_DEFAULT_EVENTS)
     assert "spend-active" in defaults
@@ -371,3 +371,29 @@ def test_codex_credits_spent_repeats_hourly_per_account():
     n.handle(spent(2, 90.0))
     assert [c[2]["CCSWAP_EVENT"] for c in rec.calls] == ["codex-credits-spent"] * 2
     assert notify.event_title("codex-credits-spent", "codex") == "Codex: Credits spent"
+
+
+def test_relogin_required_is_default_and_repeats_hourly_per_account():
+    from ccswap.autoswitch import ReloginRequiredEvent
+
+    defaults = parse_event_kinds(NOTIFY_DEFAULT_EVENTS)
+    assert "relogin-required" in defaults
+
+    def expired(n: int) -> ReloginRequiredEvent:
+        return ReloginRequiredEvent(
+            account={"number": n, "email": f"{n}@example.com"},
+            reason="re-login needed",
+            instruction=f"run 'ccswap relogin {n}'",
+        )
+
+    clock = {"now": 0.0}
+    n, rec = _notifier(clock=lambda: clock["now"])
+    n.handle(expired(1))
+    n.handle(expired(2))
+    clock["now"] = 59 * 60
+    n.handle(expired(1))  # same account inside the hour: held back
+    assert [c[2]["CCSWAP_EVENT"] for c in rec.calls] == ["relogin-required"] * 2
+    assert rec.calls[0][2]["CCSWAP_TITLE"] == "Claude Code: Login expired"
+    clock["now"] = 61 * 60
+    n.handle(expired(1))
+    assert len(rec.calls) == 3

@@ -9334,7 +9334,7 @@ class TestCreditFallback:
 
 class TestSpendAlerts:
     def test_emits_spend_active_then_step_increases(self, temp_home):
-        from ccswap.autoswitch import SpendActiveEvent, SpendAlertEvent, SpendIncreaseEvent
+        from ccswap.autoswitch import SpendAlertEvent
         from ccswap.settings import set_setting
 
         h = EngineHarness(temp_home)
@@ -9374,7 +9374,7 @@ class TestSpendAlerts:
         assert spend_events[-1].unlimited is True
 
     def test_persists_baseline_across_once_invocations_and_dedupes_engines(self, temp_home):
-        from ccswap.autoswitch import SpendActiveEvent, SpendAlertEvent, SpendIncreaseEvent
+        from ccswap.autoswitch import SpendAlertEvent
         from ccswap.settings import set_setting
         from ccswap.usage_store import UsageEntry
 
@@ -9580,3 +9580,52 @@ class TestSwitchBlockedAlert:
             h.tick_with_usage({"1": _usage(10), "2": _usage(98)})
         assert len(self._blocked(h)) == 1
         assert sent == []
+
+
+class TestReloginRequiredAlerts:
+    def test_emits_for_expired_inactive_and_missing_active_logins(self, temp_home):
+        from ccswap.autoswitch import ReloginRequiredEvent
+
+        h = EngineHarness(temp_home)
+        h.seed(1, "one@example.com")
+        h.seed(2, "two@example.com")
+        h.make_live("one@example.com", 1)
+        h.tick_with_usage({"1": _usage(20), "2": USAGE_RELOGIN_REQUIRED})
+        alerts = [e for e in h.events if isinstance(e, ReloginRequiredEvent)]
+        assert len(alerts) == 1
+        assert alerts[0].account == {"number": 2, "email": "two@example.com"}
+        assert alerts[0].reason == USAGE_RELOGIN_REQUIRED
+        assert "ccswap relogin 2" in alerts[0].instruction
+        assert "two@example.com" in alerts[0].human()
+
+        h.events.clear()
+        h.tick_with_usage({"1": USAGE_NO_CREDENTIALS, "2": _usage(20)})
+        alerts = [e for e in h.events if isinstance(e, ReloginRequiredEvent)]
+        assert len(alerts) == 1
+        assert alerts[0].account == {"number": 1, "email": "one@example.com"}
+        assert "/login" in alerts[0].instruction
+        assert "ccswap add" in alerts[0].instruction
+
+    def test_skips_disabled_and_transient_sentinels(self, temp_home):
+        from ccswap.autoswitch import ReloginRequiredEvent
+
+        h = EngineHarness(temp_home)
+        h.seed(1, "one@example.com")
+        h.seed(2, "two@example.com")
+        h.seed(3, "three@example.com")
+        h.make_live("one@example.com", 1)
+        h.switcher.set_account_disabled("3", True)
+        h.tick_with_usage({
+            "1": _usage(20),
+            "2": USAGE_TOKEN_EXPIRED,
+            "3": USAGE_NO_CREDENTIALS,
+        })
+        assert [e for e in h.events if isinstance(e, ReloginRequiredEvent)] == []
+
+        h.events.clear()
+        h.tick_with_usage({
+            "1": _usage(20),
+            "2": USAGE_KEYCHAIN_UNAVAILABLE,
+            "3": USAGE_RELOGIN_REQUIRED,
+        })
+        assert [e for e in h.events if isinstance(e, ReloginRequiredEvent)] == []

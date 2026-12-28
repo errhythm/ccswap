@@ -37,7 +37,6 @@ read-modify-write under a dedicated file lock.
 from __future__ import annotations
 
 import enum
-import json
 import logging
 import math
 import os
@@ -52,8 +51,15 @@ from typing import ClassVar
 
 from ccswap import oauth, poll_policy
 from ccswap.exceptions import ClaudeSwitchError, LockError
-from ccswap.json_output import SCHEMA_VERSION, USAGE_TOKEN_EXPIRED
+from ccswap.json_output import (
+    SCHEMA_VERSION,
+    USAGE_NO_CREDENTIALS,
+    USAGE_RELOGIN_REQUIRED,
+    USAGE_TOKEN_EXPIRED,
+)
+from ccswap.fsutil import read_json_dict
 from ccswap.locking import FileLock
+from ccswap.models import get_timestamp
 from ccswap.notify import EventNotifier
 from ccswap.quota_display import QuotaDirection, QuotaDisplay
 from ccswap.poll_policy import (
@@ -282,14 +288,6 @@ def _recovery_is_useful(
 # (the two-phase commit in _tick_inner).
 
 
-def _now_iso() -> str:
-    return (
-        datetime.now(timezone.utc)
-        .isoformat(timespec="seconds")
-        .replace("+00:00", "Z")
-    )
-
-
 def pct_label(value: float) -> str:
     """A percentage for display, as configured: 85.555555 stays itself
     (never a rounded "85.5556") and 99.9 never becomes a lying "100" the
@@ -311,7 +309,7 @@ class AutoSwitchEvent:
     unknown ``event`` kinds and unknown fields."""
 
     kind: ClassVar[str] = "event"
-    ts: str = field(default_factory=_now_iso, kw_only=True)
+    ts: str = field(default_factory=get_timestamp, kw_only=True)
 
     def _fields(self) -> dict:
         return {}
@@ -609,6 +607,37 @@ class UnquarantineEvent(AutoSwitchEvent):
 
 
 @dataclass(frozen=True)
+class ReloginRequiredEvent(AutoSwitchEvent):
+    """A managed Claude account has no usable login and needs sign-in.
+
+    Sent on every tick while the account reports ``re-login needed`` or
+    ``no credentials``; notify repeats it at most hourly per account.
+    """
+
+    kind: ClassVar[str] = "relogin-required"
+    account: dict  # account_ref shape
+    reason: str
+    instruction: str
+
+    @property
+    def dedup_key(self) -> str | None:
+        return f"{self.account.get('number')}|{self.account.get('email')}"
+
+    def _fields(self) -> dict:
+        return {
+            "account": self.account,
+            "reason": self.reason,
+            "instruction": self.instruction,
+        }
+
+    def human(self, mode: QuotaDisplay = QuotaDisplay()) -> str:
+        who = f"Account-{self.account.get('number')}"
+        if self.account.get("email"):
+            who += f" ({self.account['email']})"
+        return f"{who}: {self.reason} — {self.instruction}"
+
+
+@dataclass(frozen=True)
 class AllExhaustedEvent(AutoSwitchEvent):
     kind: ClassVar[str] = "all-exhausted"
     earliest_reset_at: str | None
@@ -757,7 +786,6 @@ def _window_pcts(
 # Reset math moved to poll_policy with the cadence numbers; aliased for the
 # engine's sleep scheduling and the test suite.
 _limiting_reset_ts = poll_policy.limiting_reset_ts
-_earliest_future_reset_ts = poll_policy.earliest_future_reset_ts
 _parse_reset_ts = poll_policy.parse_reset_ts
 
 
@@ -1139,11 +1167,7 @@ class AutoSwitchEngine:
         return FileLock(self.state_path.parent / ".autoswitch_state.lock")
 
     def _read_state(self) -> dict:
-        try:
-            raw = json.loads(self.state_path.read_text(encoding="utf-8"))
-        except (OSError, json.JSONDecodeError, UnicodeDecodeError):
-            return {}
-        return raw if isinstance(raw, dict) else {}
+        return read_json_dict(self.state_path)
 
     def _mutate_state(self, mutator: Callable[[dict], None]) -> dict:
         """Read-modify-write the state file under its lock; returns new state.
@@ -1169,7 +1193,7 @@ class AutoSwitchEngine:
             state.setdefault("quarantine", {})[number] = {
                 "email": email,
                 "reason": reason,
-                "at": _now_iso(),
+                "at": get_timestamp(),
                 "refreshTokenFingerprint": fingerprint,
             }
 
@@ -1574,6 +1598,31 @@ class AutoSwitchEngine:
         except Exception:
             _logger.debug("spend alert check failed", exc_info=True)
 
+    def _check_relogin_required(
+        self, current: str | None, entries: Mapping[str, UsageEntry]
+    ) -> None:
+        """Emit ``relogin-required`` for each enabled OAuth account whose login is gone."""
+        disabled = set(self.switcher.disabled_account_numbers())
+        for num, entry in entries.items():
+            if num in disabled or self.switcher.account_kind_for(num) == "api_key":
+                continue
+            sentinel = entry.sentinel
+            if sentinel not in (USAGE_RELOGIN_REQUIRED, USAGE_NO_CREDENTIALS):
+                continue
+            email = self.switcher.account_email(num) or ""
+            instruction = (
+                "run '/login' in Claude Code, then 'ccswap add'"
+                if num == current
+                else f"run 'ccswap relogin {num}'"
+            )
+            self._emit(
+                ReloginRequiredEvent(
+                    account=_ref(num, email),
+                    reason=sentinel,
+                    instruction=instruction,
+                )
+            )
+
     def _check_waste(self, usage: dict) -> None:
         """Warn once per account per weekly reset when much of it is unused.
 
@@ -1820,6 +1869,7 @@ class AutoSwitchEngine:
 
         self._check_waste(usage)
         self._check_spend_alerts(usage, entries=entries, state=state)
+        self._check_relogin_required(current, entries)
 
         if not self._model_check_done:
             self._check_model_names(quarantined, usage)

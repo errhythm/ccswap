@@ -19,7 +19,7 @@ from pathlib import Path
 from unittest.mock import patch
 
 import pytest
-from textual.widgets import ListView, Static
+from textual.widgets import ListView
 
 from ccswap.autoswitch import NoSwitchEvent, SwitchEvent
 from ccswap.json_output import USAGE_API_KEY, USAGE_TOKEN_EXPIRED
@@ -27,7 +27,6 @@ from ccswap.models import AccountSnapshot, AccountsSnapshot
 from ccswap.codex import CodexAccountSwitcher
 from ccswap.switcher import ClaudeAccountSwitcher
 from ccswap.tui import data as tui_data
-from ccswap.tui.widgets import MenuItem
 from ccswap.usage_store import UsageEntry
 
 
@@ -151,6 +150,7 @@ class FakeSwitcher:
     _disabled_from_data = staticmethod(ClaudeAccountSwitcher._disabled_from_data)
     _standby_from_data = staticmethod(ClaudeAccountSwitcher._standby_from_data)
     _room_below_line = staticmethod(ClaudeAccountSwitcher._room_below_line)
+    _other_candidates = ClaudeAccountSwitcher._other_candidates
     _select_with_standby = ClaudeAccountSwitcher._select_with_standby
     _select_regular_first = CodexAccountSwitcher._select_regular_first
     _has_room = CodexAccountSwitcher._has_room
@@ -3319,8 +3319,6 @@ class TestSettingsMenu:
         app = make_app(fake)
         async with app.run_test() as pilot:
             await settle(pilot)
-            from textual.widgets import ListView, Static
-            from ccswap.tui.widgets import MenuItem
 
             await menu_select(pilot, "settings-menu")
             assert setting_values(app.screen)["setting:threshold"] == "87.5%"
@@ -3336,8 +3334,6 @@ class TestSettingsMenu:
         app = make_app(fake)
         async with app.run_test() as pilot:
             await settle(pilot)
-            from textual.widgets import ListView, Static
-            from ccswap.tui.widgets import MenuItem
 
             await menu_select(pilot, "settings-menu")
             values = setting_values(app.screen)
@@ -3446,9 +3442,7 @@ class TestThemeWiring:
             assert app.theme == "cswap-dark"           # → back to dark
 
     async def test_theme_menu_marks_current_and_applies(self, tmp_path):
-        from textual.widgets import ListView, Static
 
-        from ccswap.tui.widgets import MenuItem
 
         fake = FakeSwitcher([make_account("1", active=True)], tmp_path)
         app = make_app(fake)

@@ -265,7 +265,7 @@ class HistorySettings:
 # Event kinds ``notify.events`` selects by default: the ones a person away
 # from the terminal would act on. ``poll``, ``sleep`` and ``no-switch`` fire
 # every tick and are never sent unless named.
-NOTIFY_DEFAULT_EVENTS = "switch,account-quarantined,account-exhausted,all-exhausted,switch-blocked,agy-recovery-required,error,spend-active,spend-increase,codex-credits-spent,codex-credit-override"
+NOTIFY_DEFAULT_EVENTS = "switch,account-quarantined,account-exhausted,all-exhausted,switch-blocked,agy-recovery-required,relogin-required,error,spend-active,spend-increase,codex-credits-spent,codex-credit-override"
 
 
 @dataclass(frozen=True)
@@ -1834,21 +1834,6 @@ def save_burn_peers(backup_root: Path, peers: Sequence[BurnPeer]) -> None:
         atomic_write_json(path, raw)
 
 
-def save_settings(backup_root: Path, settings: AutoSwitchSettings) -> None:
-    """Write the autoswitch section, preserving unknown keys and sections."""
-    path = settings_write_path(backup_root)
-    with settings_lock(backup_root):
-        raw = _read_file(path)
-        raw["schemaVersion"] = raw.get("schemaVersion", SETTINGS_SCHEMA_VERSION)
-        section = raw.get("autoswitch")
-        if not isinstance(section, dict):
-            section = {}
-        for field, json_key in _AUTOSWITCH_KEYS.items():
-            section[json_key] = getattr(settings, field)
-        raw["autoswitch"] = section
-        atomic_write_json(path, raw)
-
-
 def setting_spec(dotted_key: str) -> SettingSpec:
     """Look up a spec by dotted key; unknown keys raise with the valid list."""
     spec = SETTING_SPECS.get(dotted_key)
@@ -1970,10 +1955,9 @@ def _read_raw_for_write(path: Path) -> dict:
 def set_setting(backup_root: Path, dotted_key: str, raw_value: str):
     """Validate and persist one key for `cswap config set`; returns the value.
 
-    Writes only the given key (plus schemaVersion) — deliberately not
-    ``save_settings``, which writes every known key and would freeze the
-    current defaults into the file, pinning users to them if a later version
-    changes a default. Unknown keys and sections in the file survive.
+    Writes only the given key (plus schemaVersion): writing every known key
+    would freeze the current defaults into the file, pinning users to them if
+    a later version changes a default. Unknown keys and sections in the file survive.
     """
     spec = setting_spec(dotted_key)
     value = parse_setting_value(spec, raw_value)

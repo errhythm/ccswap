@@ -9,11 +9,9 @@ thread worker: the Claude selector reads the sequence file.
 
 from __future__ import annotations
 
-import re
 from dataclasses import dataclass
 from datetime import datetime
 from functools import partial
-from pathlib import Path
 from typing import TYPE_CHECKING, Callable
 
 from rich.text import Text

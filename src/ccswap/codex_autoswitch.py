@@ -9,7 +9,6 @@ to pick up the selected account.
 
 from __future__ import annotations
 
-import json
 import threading
 import time
 from collections.abc import Callable
@@ -34,6 +33,7 @@ from ccswap.autoswitch import (
     hold_engine_lock,
 )
 from ccswap.codex import CodexAccountSwitcher, _codex_restart_hint
+from ccswap.fsutil import read_json_dict
 from ccswap.locking import FileLock
 from ccswap.notify import EventNotifier
 from ccswap.poll_policy import parse_reset_ts
@@ -147,11 +147,7 @@ class CodexAutoSwitchEngine:
         )
 
     def _read_state(self) -> dict:
-        try:
-            raw = json.loads(self.state_path.read_text(encoding="utf-8"))
-        except (OSError, json.JSONDecodeError, UnicodeDecodeError):
-            return {}
-        return raw if isinstance(raw, dict) else {}
+        return read_json_dict(self.state_path)
 
     def _in_cooldown(self, state: dict) -> bool:
         last = state.get("lastSwitchAt")

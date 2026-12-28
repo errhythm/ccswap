@@ -199,8 +199,7 @@ def test_usage_survives_session_persistence_failure(inactive, monkeypatch):
         CodexUsageError("expired", status_code=401)))
     effective = {"auth": credentials[0], "refresh": True, "reason": "", "base_url": "x",
                  "source": "backup", "custody": "none"}
-    entry = switcher._usage_entry("1", credentials[0], True, 0.0, is_active=False,
-                                  effective=effective)
+    entry = switcher._usage_entry("1", credentials[0], True, 0.0, effective=effective)
     assert entry.last_error
 
 

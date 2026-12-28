@@ -2653,6 +2653,25 @@ class TestRunAutoResolve:
         assert captured.out == ""
         assert "--fail-closed" in captured.err
 
+    def test_fail_closed_exit_3_includes_account_block_detail(
+        self, tmp_path, monkeypatch, capsys
+    ):
+        with patch(
+            "ccswap.session.describe_fail_closed_block",
+            return_value="Account-1 (a@x.com): 7d 96%, resets 2026-12-29T01:00:00Z; Account-2 (b@x.com): no credentials (run 'ccswap relogin 2')",
+        ):
+            with pytest.raises(SystemExit) as exc:
+                self._auto_pick_run(
+                    tmp_path, monkeypatch, setting=False, mapped=False,
+                    picked=None, extra=["--auto-pick", "--fail-closed", "--quiet"],
+                )
+        assert exc.value.code == 3
+        captured = capsys.readouterr()
+        assert captured.out == ""
+        assert "--fail-closed" in captured.err
+        assert "7d 96%" in captured.err
+        assert "ccswap relogin 2" in captured.err
+
     def test_fail_closed_implies_auto_pick_in_unmapped_dir(
         self, tmp_path, monkeypatch, capsys
     ):
