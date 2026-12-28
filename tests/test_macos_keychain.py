@@ -9,6 +9,7 @@ function bodies run against a fake process.)
 
 from __future__ import annotations
 
+import signal
 import subprocess
 import traceback
 from unittest.mock import patch
@@ -277,3 +278,22 @@ def test_set_password_timeout_keeps_the_command_line_out_of_a_traceback():
     rendered = "".join(traceback.format_exception(raised.value))
     assert "timed out after" in rendered
     assert big.encode().hex() not in rendered
+
+
+@pytest.mark.parametrize(
+    "call",
+    [
+        lambda: macos_keychain.get_password("svc", "acct"),
+        lambda: macos_keychain.item_exists("svc", "acct"),
+        lambda: macos_keychain.set_password("svc", "acct", "value"),
+        lambda: macos_keychain.set_password("svc", "acct", "v" * macos_keychain.SECURITY_STDIN_LINE_LIMIT),
+        lambda: macos_keychain.delete_password("svc", "acct"),
+    ],
+    ids=["get", "exists", "set-stdin", "set-argv", "delete"],
+)
+def test_a_call_killed_by_ctrl_c_is_run_again(call):
+    """Ctrl-C reaches ``security`` too, while ``auto`` finishes its switch."""
+    done = [_completed(-signal.SIGINT), _completed(0)]
+    with patch("ccswap.macos_keychain.subprocess.run", side_effect=done) as run:
+        call()
+    assert run.call_count == 2
