@@ -2774,6 +2774,30 @@ class TestAutoScreen:
                 "Claude Code snapshot 1m ago · auto-switch"
             )
 
+    async def test_candidates_show_the_spend_of_a_budget_only_account(
+        self, tmp_path, fake_engine
+    ):
+        from textual.widgets import Static
+
+        spend = {"used": 95.0, "limit": 100.0, "pct": 95.0, "currency": "USD"}
+        fake = FakeSwitcher(
+            [
+                make_account(1, active=True),
+                make_account(2, entry=make_entry(None, None, spend=spend)),
+                make_account(3, entry=make_entry(42.0, 10.0, spend=spend)),
+            ],
+            tmp_path,
+        )
+        app = make_app(fake)
+        async with app.run_test(size=(100, 40)) as pilot:
+            await self._open(pilot)
+            await settle(pilot)
+            plain = app.screen.query_one("#candidates", Static).render().plain
+            rows = plain.splitlines()[1:]
+            # Ranked last, as an account without a usage window is.
+            assert "user3@example.com" in rows[0] and "$$" not in rows[0]
+            assert rows[1].endswith("user2@example.com  $$ 95%")
+
     async def test_candidates_ranked_by_headroom(self, tmp_path, fake_engine):
         fake = FakeSwitcher(
             [

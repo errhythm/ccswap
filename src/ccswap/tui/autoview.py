@@ -47,7 +47,7 @@ from ccswap.settings import (
 )
 from ccswap.tui import data
 from ccswap.tui.modals import ConfirmModal
-from ccswap.tui.overview import HeaderBar
+from ccswap.tui.overview import HeaderBar, spend_text
 from ccswap.quota_display import QuotaDirection, QuotaDisplay
 from ccswap.tui.theme import Palette
 from ccswap.tui.widgets import AccountsPanel, CswapFooter
@@ -631,7 +631,11 @@ class AutoScreen(Screen):
                 )
                 key = 998.0
             elif pct is None:
-                entry.append(self.app.gettext("  usage unknown"), style=palette.muted)
+                spend = spend_text(acc, palette, self.app.quota_display)
+                if spend:
+                    entry.append("  ").append(spend)
+                else:
+                    entry.append(self.app.gettext("  usage unknown"), style=palette.muted)
                 key = 999.0
             else:
                 mode = self.app.quota_display

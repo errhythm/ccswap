@@ -476,3 +476,12 @@ async def test_opencode_ultra_renders_dynamically_in_tui(tmp_path, monkeypatch, 
         assert _panels(app) == list(PROVIDERS)
         drawn = _drawn(app.screen.query_one("#panel-opencode-ultra"))
         assert "user1@gmail.com" in drawn
+
+
+@pytest.mark.parametrize("windows", [{}, {"five_hour": _win(30, 3600)}], ids=["budget-only", "5h"])
+def test_compact_row_ends_its_usage_with_the_spend(windows):
+    spend = {"used": 95.0, "limit": 100.0, "pct": 95.0, "currency": "USD"}
+    text = _compact(_acc(2, "b@x.com", _entry(spend=spend, **windows)))
+    assert text.rstrip().endswith("$$ 95%")
+    assert "usage unknown" not in text
+    assert "usage unknown" in _compact(_acc(2, "b@x.com", _entry(spend={"used": 5.0, "limit": None})))
