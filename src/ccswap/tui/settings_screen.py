@@ -863,7 +863,7 @@ class SettingsScreen(Screen):
                 tr("Background auto-switch needs macOS. Run `ccswap auto` in a terminal instead."),
                 severity="warning",
             )
-        elif self._auto_state == "on":
+        elif self._auto_state in ("on", "stopped"):  # stopped is still installed: it returns at login
             self._start_auto_work(False)
         else:
             self.app.push_screen(

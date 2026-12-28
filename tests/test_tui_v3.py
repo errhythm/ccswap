@@ -1610,9 +1610,9 @@ async def test_auto_switch_row_reports_a_failure_and_stays_off(tmp_path, auto_se
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
-    "state, shown, asks", [("stopped", "stopped", True), ("unsupported", "macOS only", False)]
+    "state, shown, calls", [("stopped", "stopped", [False]), ("unsupported", "macOS only", [])]
 )
-async def test_auto_switch_row_without_a_running_service(tmp_path, auto_service, state, shown, asks):
+async def test_auto_switch_row_without_a_running_service(tmp_path, auto_service, state, shown, calls):
     auto_service.state = state
     app = make_app(FakeSwitcher([make_account(1, active=True)], tmp_path))
     async with app.run_test(size=(132, 40)) as pilot:
@@ -1620,8 +1620,8 @@ async def test_auto_switch_row_without_a_running_service(tmp_path, auto_service,
         assert shown in _auto_row(screen) and "●" not in _auto_row(screen)
         await pilot.press("enter")
         await settle(pilot)
-        assert (type(app.screen).__name__ == "ConfirmModal") is asks
-        assert auto_service.calls == []
+        assert type(app.screen).__name__ == "SettingsScreen"
+        assert [on for on, _ in auto_service.calls] == calls  # stopped: removed, no longer back at login
 
 
 @pytest.mark.asyncio
