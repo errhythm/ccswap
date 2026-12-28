@@ -247,7 +247,7 @@ def interpreter_error(python: Path) -> str | None:
     """
     try:
         proc = subprocess.run(
-            [str(python), "-c", "import ccswap"],
+            [str(python), "-P", "-c", "import ccswap"],
             capture_output=True,
             text=True,
             timeout=30,
@@ -307,7 +307,7 @@ def maybe_reexec(backup_dir: Path, argv: list[str] | None = None) -> str | None:
 
     os.environ[INSTALL_PREFIX_ENV] = sys.prefix  # the menu bar's Update finds the real install
     try:
-        os.execv(str(python), [str(python), "-m", "ccswap", *args])
+        os.execv(str(python), [str(python), "-P", "-m", "ccswap", *args])
     except OSError as exc:
         return _stay_put(f"could not exec {python}: {exc}")
     return None  # pragma: no cover - execv does not return

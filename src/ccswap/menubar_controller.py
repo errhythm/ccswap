@@ -156,7 +156,7 @@ def relaunch(python: str, args: list[str]) -> None:
     if os.environ.get("XPC_SERVICE_NAME") == LABEL:
         os._exit(RELAUNCH_EXIT)  # launchd starts the job again, still tracking it
     subprocess.Popen(
-        [python, "-m", "ccswap", *args],
+        [python, "-P", "-m", "ccswap", *args],
         env={**os.environ, RELAUNCH_ENV: "1"},
         stdin=subprocess.DEVNULL,
         start_new_session=True,

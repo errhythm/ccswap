@@ -252,7 +252,7 @@ def test_resolve_program_makes_a_relative_argv0_absolute(tmp_path, monkeypatch):
 def test_resolve_program_falls_back_to_the_interpreter_without_a_script(tmp_path):
     with patch.object(launch_agent.sys, "argv", [str(tmp_path / "gone")]):
         with patch.object(launch_agent.shutil, "which", return_value=None):
-            assert launch_agent.resolve_program() == [sys.executable, "-m", "ccswap"]
+            assert launch_agent.resolve_program() == [sys.executable, "-P", "-m", "ccswap"]
 
 
 def test_menu_bar_without_a_console_script_uses_the_original_install(tmp_path, monkeypatch):
@@ -265,7 +265,7 @@ def test_menu_bar_without_a_console_script_uses_the_original_install(tmp_path, m
     monkeypatch.setattr("ccswap.app_bundle.in_bundle", lambda: True)
     monkeypatch.setattr(launch_agent.sys, "argv", ["__main__.py"])
     monkeypatch.setattr(launch_agent.shutil, "which", lambda name: None)
-    assert launch_agent.resolve_program() == [str(python), "-m", "ccswap"]
+    assert launch_agent.resolve_program() == [str(python), "-P", "-m", "ccswap"]
 
 
 def test_resolve_program_ignores_an_argv0_that_is_not_cswap(tmp_path):

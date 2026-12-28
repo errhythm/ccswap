@@ -289,6 +289,6 @@ def test_relaunch_from_a_terminal_spawns_a_new_process_then_exits(exits, monkeyp
     with pytest.raises(_Exited):
         mc.relaunch("python", ["menubar", "--classic"])
     (kind, argv, kw), done = exits
-    assert (kind, argv) == ("spawn", ["python", "-m", "ccswap", "menubar", "--classic"])
+    assert (kind, argv) == ("spawn", ["python", "-P", "-m", "ccswap", "menubar", "--classic"])
     assert kw["start_new_session"] and kw["env"][mc.RELAUNCH_ENV] == "1"
     assert done == ("exit", 0)

@@ -148,7 +148,7 @@ def resolve_program() -> list[str]:
     # From the menu bar, sys.executable is the copy inside the wrapper .app.
     from ccswap.update_check import install_python
 
-    return [install_python(), "-m", "ccswap"]
+    return [install_python(), "-P", "-m", "ccswap"]
 
 
 def _path_env(program: list[str]) -> str:

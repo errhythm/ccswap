@@ -491,7 +491,7 @@ def _installed_version_on_disk() -> str | None:
     )
     try:
         result = subprocess.run(
-            [install_python(), "-c", code],
+            [install_python(), "-P", "-c", code],
             capture_output=True,
             text=True,
             timeout=10,
