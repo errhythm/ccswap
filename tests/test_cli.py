@@ -2255,6 +2255,20 @@ class TestAutoSignals:
     @pytest.mark.parametrize(
         "name, said", [("SIGINT", True), ("SIGTERM", False)], ids=["sigint", "sigterm"]
     )
+    def test_only_ctrl_c_says_it_waits_for_the_check(self, capfd, name, said):
+        import signal as signal_mod
+
+        installed = {}
+        with patch.object(signal_mod, "signal", installed.__setitem__):
+            cli._arm_stop_signals(lambda: None)
+            installed[getattr(signal_mod, name)]()
+        out, err = capfd.readouterr()
+        assert out == ""  # --json owns stdout
+        assert ("Ctrl-C again quits now" in err) is said
+
+    @pytest.mark.parametrize(
+        "name, said", [("SIGINT", True), ("SIGTERM", False)], ids=["sigint", "sigterm"]
+    )
     def test_one_signal_ends_the_loop_and_only_ctrl_c_says_so(
         self, temp_home, capsys, name, said
     ):

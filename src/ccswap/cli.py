@@ -2185,6 +2185,9 @@ def _arm_stop_signals(stop) -> list[int]:
     def interrupt(*_) -> None:
         signal.signal(signal.SIGINT, signal.default_int_handler)
         first(signal.SIGINT)
+        # os.write, not print: this can interrupt a print to the same stream.
+        with contextlib.suppress(OSError):
+            os.write(2, b"\nStopping after this check. Ctrl-C again quits now.\n")
 
     # A repeated SIGTERM only asks again: aborting could cut a switch in half.
     signal.signal(signal.SIGTERM, lambda *_: first(signal.SIGTERM))
