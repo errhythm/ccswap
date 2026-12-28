@@ -2614,6 +2614,7 @@ class ClaudeAccountSwitcher:
                     disabled=self._disabled_from_data(seq_data, n),
                     standby=self._standby_from_data(seq_data, n),
                     login_expires_at=oauth.login_expires_at_epoch(creds),
+                    access_token_fp=oauth.access_token_fingerprint(creds),
                     subscription_plan=plans.get(n),
                     use_plan=use_plans.get(n),
                     account_uuid=(

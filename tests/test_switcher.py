@@ -7296,6 +7296,11 @@ class TestQuestionGoneStale:
         assert "account id uuid-b@x.com" in str(refused.value)
         assert sorted(_rows(switcher)) == ["1", "2"]
 
+    def test_the_snapshot_carries_the_access_token_fingerprint(self, temp_home):
+        switcher = _managing(_TWO)
+        acc = switcher.accounts_snapshot(fetch=set()).accounts[1]
+        assert acc.access_token_fp == oauth.access_token_fingerprint(_login_blob("b"))
+
     def test_the_row_a_dialog_shows_carries_the_account_id(self, temp_home):
         """The TUI and the menu bar hand over the snapshot's row."""
         switcher = _managing(_TWO)

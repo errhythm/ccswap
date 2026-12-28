@@ -120,6 +120,9 @@ class AccountSnapshot:
     use_plan: dict | None = None
     #: The account id the account list records for the slot, "" for none.
     account_uuid: str = ""
+    #: Fingerprint of the access token in the credential this snapshot read
+    #: (``oauth.access_token_fingerprint``). None where it is not tracked.
+    access_token_fp: str | None = None
 
     @property
     def row(self) -> dict:
