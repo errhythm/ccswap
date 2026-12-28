@@ -93,9 +93,14 @@ from ccswap.json_output import (
     USAGE_TOKEN_EXPIRED,
 )
 from ccswap.paths import get_default_claude_config_home, get_default_global_config_path
-from ccswap.printer import accent, dimmed, muted, warning
+from ccswap.printer import accent, describe_session, dimmed, muted, warning
 from ccswap.poll_policy import parse_reset_ts
-from ccswap.process_detection import ClaudeSession, list_sessions, scan_sessions
+from ccswap.process_detection import (
+    ClaudeSession,
+    list_sessions,
+    scan_sessions,
+    session_hosts,
+)
 from ccswap.settings import (
     GateThresholds,
     RunSettings,
@@ -611,6 +616,19 @@ def scan_live_sessions(session_dir: Path) -> tuple[list[ClaudeSession], int]:
     tuple as unconditionally truthy.
     """
     return scan_sessions(claude_dir=session_dir)
+
+
+def session_details(sessions: list[ClaudeSession]) -> str:
+    """A line per session that says which one it is (``describe_session``),
+    each indented on a line of its own, to append to a message that says why
+    the sessions are in the way. Empty for no sessions.
+
+    Holds titles and directories, so it belongs in what the user reads and
+    never in a log line or an event."""
+    return "".join(
+        f"\n  {describe_session(session, host)}"
+        for session, host in zip(sessions, session_hosts(sessions))
+    )
 
 
 _LAUNCH_LEASE_TTL_S = 15.0
@@ -2019,7 +2037,7 @@ class SessionManager:
                         "run this again to sign the profile in as "
                         f"Account-{account_num}. ccswap does not copy the "
                         "other account's login out: to store that account, "
-                        "sign in to it with ccswap login."
+                        f"sign in to it with ccswap login.{session_details(live)}"
                     )
                 if unreadable:
                     raise SessionError(

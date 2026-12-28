@@ -557,13 +557,17 @@ def import_accounts(
             # session profile (chokepoint in _write_account_credentials), so
             # the next `cswap run` re-bootstraps from the imported creds. A
             # live session keeps running on its own copy — warn about it.
-            live_pids = switcher._live_session_pids(target_num, entry["email"])
-            if live_pids:
+            from ccswap.session import scan_live_sessions, session_details
+
+            live, _ = scan_live_sessions(
+                switcher._session_dir(target_num, entry["email"])
+            )
+            if live:
                 _eprint(
                     f"Warning: {entry['email']} (slot {target_num}) has a live "
-                    f"session-mode instance (PID {', '.join(map(str, live_pids))}); "
+                    f"session-mode instance (PID {', '.join(str(s.pid) for s in live)}); "
                     "its session profile keeps the pre-import credentials until "
-                    "it is restarted via 'ccswap run'."
+                    f"it is restarted via 'ccswap run'.{session_details(live)}"
                 )
         else:
             if entry["exported_num"] not in data.get("accounts", {}):

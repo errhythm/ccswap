@@ -1884,8 +1884,10 @@ class ClaudeAccountSwitcher:
                 try:
                     self._delete_account_files(num, email)
                 except Exception as e:
+                    # A refusal lists live sessions, titles included, on later lines.
+                    why = str(e).partition("\n")[0]
                     self._logger.error(
-                        f"Stale backup left under old key {num} ({email}): {e}"
+                        f"Stale backup left under old key {num} ({email}): {why}"
                     )
         # The .prev generations retained while writing the destination keys
         # hold the displaced material — another account's credential (or a
@@ -2332,8 +2334,10 @@ class ClaudeAccountSwitcher:
         try:
             self._delete_account_files(num_src, email)
         except Exception as e:
+            # A refusal lists live sessions, titles included, on later lines.
+            why = str(e).partition("\n")[0]
             self._logger.error(
-                f"Stale backup left under old key {num_src} ({email}): {e}"
+                f"Stale backup left under old key {num_src} ({email}): {why}"
             )
         if creds:
             # Any .prev retained while overwriting a stale target key holds
@@ -3844,16 +3848,15 @@ class ClaudeAccountSwitcher:
         ``.credentials.json`` overwritten) and slot removal, so treating an
         unreadable record as an absent one runs them under a live instance.
         """
-        from ccswap.session import scan_live_sessions
+        from ccswap.session import scan_live_sessions, session_details
 
         session_dir = self._session_dir(account_num, email)
         sessions, unreadable = scan_live_sessions(session_dir)
-        pids = [s.pid for s in sessions]
-        if pids:
+        if sessions:
             raise SessionError(
                 f"Account-{account_num} ({email}) has a live session-mode Claude "
-                f"instance (PID {', '.join(map(str, pids))}). "
-                f"Exit it first, then retry {action}."
+                f"instance (PID {', '.join(str(s.pid) for s in sessions)}). "
+                f"Exit it first, then retry {action}.{session_details(sessions)}"
             )
         if unreadable:
             raise SessionError(
@@ -9554,7 +9557,7 @@ class ClaudeAccountSwitcher:
         The post-switch display runs after the lock releases so that persist
         callbacks inside list_accounts() can re-acquire it.
         """
-        from ccswap.session import scan_live_sessions
+        from ccswap.session import scan_live_sessions, session_details
 
         self._refuse_session_shell()
         self._require_file_backup(target_account)
@@ -9581,6 +9584,10 @@ class ClaudeAccountSwitcher:
             )
             pids = [s.pid for s in sessions]
             if pids or unreadable:
+                # Only for a person at the terminal: the auto-switch engine
+                # logs and publishes what a quiet switch raises, and these
+                # lines hold session titles and directories.
+                details = session_details(sessions) if emit_output else ""
                 if self._session_profile_ahead(target_account, pre_email, pre_org):
                     who = (
                         "a live session-mode Claude instance "
@@ -9595,7 +9602,7 @@ class ClaudeAccountSwitcher:
                         "activating it would fail with invalid_grant on its first "
                         "refresh. Exit the session (its credential is adopted into "
                         "the backup once nothing runs against it), or switch to "
-                        "another account."
+                        f"another account.{details}"
                     )
                 if pids:
                     msg = (
@@ -9605,7 +9612,7 @@ class ClaudeAccountSwitcher:
                         "account as both the default login and a session can make "
                         "one copy's token go stale if the server rotates it. If the "
                         "session later fails to authenticate, exit it and re-run "
-                        f"'ccswap run {target_account}'."
+                        f"'ccswap run {target_account}'.{details}"
                     )
                     if emit_output:
                         warning(msg)
@@ -10356,24 +10363,25 @@ class ClaudeAccountSwitcher:
                     f"Session profiles under {sessions_root} could not be read. "
                     "Restore access, then retry --purge."
                 ) from exc
-        from ccswap.session import scan_live_sessions
+        from ccswap.session import scan_live_sessions, session_details
 
         live = {}
         unreadable = {}
         for d in session_dirs:
             sessions, bad = scan_live_sessions(d)
             if sessions:
-                live[d.name] = [s.pid for s in sessions]
+                live[d.name] = sessions
             elif bad:
                 unreadable[d.name] = bad
         if live:
             details = "; ".join(
-                f"{name} (PID {', '.join(map(str, pids))})"
-                for name, pids in live.items()
+                f"{name} (PID {', '.join(str(s.pid) for s in sessions)})"
+                for name, sessions in live.items()
             )
             raise SessionError(
                 f"Live session-mode Claude instance(s) found: {details}. "
                 "Exit them first, then retry --purge."
+                f"{session_details([s for group in live.values() for s in group])}"
             )
         if unreadable:
             details = "; ".join(
