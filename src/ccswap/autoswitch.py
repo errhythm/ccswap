@@ -1054,6 +1054,37 @@ _ENGINE_LABELS = {"claude": "Claude", "codex": "Codex", "agy": "Antigravity"}
 ENGINE_RESTART_WAIT_S = 120.0
 
 
+def _parked_exhausted(
+    entry: UsageEntry | None,
+    value: dict | str | None,
+    models: Sequence[str],
+    windows: Sequence[str],
+    now: float,
+) -> bool:
+    """Whether a spent account is parked on its exhausted-cadence plan. Until
+    its reset it cannot be a target, so a read that ignores plans (escalation,
+    the ``active-stale`` landing) would only spend its request budget. A wider
+    plan (a recent 429) is kept past the reset too. A plan due within
+    ``RESET_SLACK_S`` counts as due, so that the ten-minute wake of a spent
+    fleet reads a plan that jitter put just after it."""
+    usage = value if isinstance(value, dict) else None
+    headroom = oauth.account_headroom(usage, models, windows)
+    reset_ts = _limiting_reset_ts(usage, models, windows)
+    return (
+        entry is not None
+        and entry.next_poll_at is not None
+        and now + poll_policy.RESET_SLACK_S < entry.next_poll_at
+        and (entry.poll_interval_s or 0.0) >= poll_policy.EXHAUSTED_INTERVAL_S
+        and headroom is not None
+        and headroom <= 0
+        and (
+            reset_ts is None
+            or now < reset_ts
+            or entry.poll_interval_s > poll_policy.EXHAUSTED_INTERVAL_S
+        )
+    )
+
+
 def engine_holder(root: Path, provider: str) -> int | None:
     """The process that last took ``provider``'s engine lock. The file outlives
     the engine, so this alone does not mean one is running."""
@@ -2424,7 +2455,13 @@ class AutoSwitchEngine:
             # row is left to its own backoff.
             self._check_stop()
             entries = self.switcher.usage_entries_by_account(
-                fetch=set(oauth_candidates)
+                fetch={
+                    n for n in oauth_candidates
+                    if not _parked_exhausted(
+                        entries.get(n), usage.get(n), self._models,
+                        self._windows, self.clock(),
+                    )
+                }
             )
             decided_now = self.clock()
             if not _active_reading_blind(entries.get(current), decided_now):
@@ -2656,7 +2693,10 @@ class AutoSwitchEngine:
                 # is opportunistic, not an escape — never act on stale data
                 # or slide to a worse-ranked target; hold and retry next tick.
                 entry = entries.get(num)
-                if entry is None or not entry.fresh(self.clock()):
+                now = self.clock()
+                # A held reading counts too: nothing here may refetch it, and
+                # the store trusts it until the hold ends.
+                if entry is None or not (entry.fresh(now) or entry.held(now)):
                     self._emit(
                         NoSwitchEvent(
                             reason="stale-usage",
@@ -2823,10 +2863,11 @@ class AutoSwitchEngine:
         # return would refetch it every tick. No age check: a reading older
         # than STALE_OK_S is already unknown, so it never reaches this line.
         stored = entries.get(home)
-        due = (
-            stored is None
-            or stored.next_poll_at is None
-            or now >= stored.next_poll_at
+        # A held reading (``ccswap import-usage --hold``) is not due: nothing
+        # may refetch it, and the store trusts it until the hold ends.
+        due = stored is None or (
+            not stored.held(now)
+            and (stored.next_poll_at is None or now >= stored.next_poll_at)
         )
         if due:
             self._check_stop()
@@ -3652,7 +3693,8 @@ class AutoSwitchEngine:
         it is due — poll_policy's urgent mode is what tightens that cadence
         near the band) plus ONE due candidate (the one with the stalest data
         — never-fetched first, then oldest fetch); everyone else is served
-        from the usage store. Phase B refetches ALL candidates and recomputes
+        from the usage store. Phase B refetches the active account and ALL
+        candidates, less those parked at their limit, and recomputes
         before any switch decision when a switch could be near: active
         utilization within ``ESCALATION_MARGIN_PCT`` of the threshold, or
         active usage unknown (failover must not run on stale candidate data).
@@ -3664,8 +3706,9 @@ class AutoSwitchEngine:
         escalation band, so it instead decides *provisionally* on the stored
         snapshot and, only when a switch would fire, re-runs an escalated
         collection and re-verifies the choice in ``_tick_inner`` (two-phase
-        commit), plus a per-target ``UsageEntry.fresh`` gate before
-        performing.
+        commit), plus a per-target ``UsageEntry.fresh`` gate (or a live hold
+        from ``ccswap import-usage``, which stands in for freshness while it
+        lasts) before performing.
 
         Stalest-first needs no rotation cursor: it reads the persisted store,
         so the loop and cron-driven ``--once`` runs schedule identically.
@@ -3801,25 +3844,23 @@ class AutoSwitchEngine:
         if escalate:
             escalation_fetch = {current, *candidates}
             # Escalation may beat ordinary candidate plans to obtain a fresh
-            # switch decision, but a decision-trusted exhausted row cannot be
-            # a target. Preserve any wider post-429 plan instead of refetching
-            # that token at the bounded all-exhausted wake cadence.
+            # switch decision, but a decision-trusted exhausted row short of
+            # its reset cannot be a target. Preserve any plan at or beyond the
+            # all-exhausted wake cadence (``plan_after_fetch`` plans an
+            # exhausted row at that or wider) instead of refetching that token.
+            # An active account running on extra-usage credits is still being
+            # used: only a wider post-429 plan holds its reads.
+            on_credits = _spend_has_room(active_value, allow_unlimited=True)
             for num in tuple(escalation_fetch):
                 entry = entries.get(num)
-                value = usage.get(num)
-                planned_headroom = oauth.account_headroom(
-                    value if isinstance(value, dict) else None,
-                    self._models,
-                    self._windows,
-                )
                 if (
-                    entry is not None
-                    and entry.next_poll_at is not None
-                    and now < entry.next_poll_at
+                    num == current and on_credits and entry is not None
                     and (entry.poll_interval_s or 0.0)
-                    > poll_policy.EXHAUSTED_INTERVAL_S
-                    and planned_headroom is not None
-                    and planned_headroom <= 0
+                    <= poll_policy.EXHAUSTED_INTERVAL_S
+                ):
+                    continue
+                if _parked_exhausted(
+                    entry, usage.get(num), self._models, self._windows, now
                 ):
                     escalation_fetch.remove(num)
             self._check_stop()

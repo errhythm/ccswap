@@ -262,3 +262,17 @@ def test_a_home_that_cannot_be_switched_to_does_not_stop_the_engine(temp_home):
         {"1": _usage(10), "2": _usage(96), "3": _usage(20)}
     ) is TickOutcome.SWITCHED
     assert h.active_number() == 3
+
+
+def test_returns_home_on_a_held_reading_past_its_poll_plan(temp_home):
+    h = _harness(temp_home)
+    now = h.clock.now
+    entries = {
+        "1": replace(
+            _entry_for(_usage(10), now),
+            fetched_at=now - 300, age_s=300.0, held_until=now + 300,
+        ),
+        "2": _entry_for(_usage(30), now),
+    }
+    assert h.tick_with_entries(entries) is TickOutcome.SWITCHED
+    assert h.active_number() == 1
