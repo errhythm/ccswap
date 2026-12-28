@@ -1322,6 +1322,36 @@ class AutoSwitchEngine:
             log("Refresh-ahead for account %s: %s.", number, status)
         return status
 
+    def _session_blocks_switch(self, number: str, email: str) -> bool:
+        """True when the account has a live `ccswap run` session, or a session
+        record that could not be read.
+
+        A live session owns this account's token in its own profile, so making
+        it the default login too would put one rotating refresh token in two
+        config dirs with nobody reading the warning, and the session is already
+        using its quota. An unreadable record is not evidence that nothing is
+        live. Manual switch_to warns and proceeds; auto skips.
+        """
+        if self.switcher.live_session_pids_for(number, email):
+            return True
+        session_dir = self.switcher._session_dir(number, email)
+        warned = f"sessions:{session_dir}"
+        if self.switcher.session_profile_quiescent_for(number, email):
+            self._slot_warned.discard(warned)
+            return False
+        if warned not in self._slot_warned:
+            # Only this line tells the user why the account sits out. The
+            # record is Claude Code's, so ccswap does not delete it.
+            self._slot_warned.add(warned)
+            _logger.warning(
+                "Account-%s (%s): a session record in %s could not be read, so "
+                "whether a Claude instance is live cannot be determined; "
+                "auto-switch passes over the account until the record can be "
+                "read or is removed",
+                number, email, session_dir / "sessions",
+            )
+        return True
+
     def _freshen_target(self, number: str, email: str) -> str:
         """Ensure a candidate's stored token outlives Claude Code's 5-min
         refresh buffer before it gets activated.
@@ -1329,20 +1359,16 @@ class AutoSwitchEngine:
         Returns ``"ok"``, ``"invalid_grant"`` (dead lineage — quarantine),
         ``"identity-conflict"`` (alive but authenticates as a different
         account — quarantine, do not activate), ``"transient"`` (network
-        trouble — try again next tick), ``"skip-live-session"`` or
-        ``"skip-live-login"`` (the live login already holds this slot's
-        grant). Only ever touches the slot's *backup* store; the active
+        trouble — try again next tick), ``"skip-live-session"`` (also when a
+        session record could not be read) or ``"skip-live-login"`` (the live
+        login already holds this slot's grant). Only ever touches the slot's *backup* store; the active
         credential belongs to Claude Code.
         """
         if self.switcher.account_kind_for(number) == "api_key":
             return "ok"  # API keys don't expire/refresh
-        if self.switcher.live_session_pids_for(number, email):
-            # A live `cswap run` session owns this account's token in its own
-            # profile. Auto-activating it as the default login too would put
-            # one rotating refresh token in two config dirs (the stale-copy
-            # failure class) with nobody reading the warning — and its quota
-            # is already being consumed by that session anyway. Manual
-            # switch_to keeps its warn-and-proceed behavior; auto skips.
+        # Before the refresh below: a live session may already have rotated
+        # past the stored grant that a freshen would consume.
+        if self._session_blocks_switch(number, email):
             return "skip-live-session"
         creds = self.switcher.read_account_credentials(number, email)
         if not creds:
@@ -3694,6 +3720,18 @@ class AutoSwitchEngine:
                 "proactive", "consume-first", "home", "active-stale"
             ) and self._in_cooldown(state):
                 self._emit(NoSwitchEvent(reason="cooldown"))
+                return TickOutcome.NO_ACTION
+
+            # Recheck `ccswap run` sessions under the state lock: one may have
+            # registered, or a record become unreadable, since
+            # `_freshen_target` looked outside the lock.
+            if (
+                self.switcher.account_kind_for(number) != "api_key"
+                and self._session_blocks_switch(number, email)
+            ):
+                self._emit(
+                    NoSwitchEvent(reason="live-session", detail=f"account {number}")
+                )
                 return TickOutcome.NO_ACTION
 
             # Last check, under the state lock, so another engine cannot

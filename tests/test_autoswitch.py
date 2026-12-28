@@ -2979,6 +2979,51 @@ class TestFreshening:
         mock_refresh.assert_not_called()
         assert h.active_number() == 1
 
+    @pytest.mark.parametrize("record", [json.dumps({"pid": os.getpid()}), "{ not json"],
+                             ids=["live", "unreadable"])
+    @pytest.mark.parametrize("active_pct", [95, 100])
+    def test_a_session_record_written_after_the_freshen_blocks_the_switch(
+        self, harness, record, active_pct
+    ):
+        """Caught by the recheck under the state lock, at-limit escapes too."""
+        sessions = harness.switcher._session_dir("2", "b@example.com") / "sessions"
+        real_lock = harness.engine._state_lock
+
+        def register_then_lock():
+            sessions.mkdir(parents=True, exist_ok=True)
+            (sessions / "s1.json").write_text(record, encoding="utf-8")
+            return real_lock()
+
+        with (
+            patch.object(harness.engine, "_state_lock", side_effect=register_then_lock),
+            patch.object(harness.switcher, "switch_to") as switch_to,
+        ):
+            outcome = harness.tick_with_usage({"1": _usage(active_pct), "2": _usage(10)})
+
+        assert outcome is TickOutcome.NO_ACTION
+        switch_to.assert_not_called()
+        assert ("live-session", "account 2") in [
+            (e.reason, e.detail) for e in harness.events if isinstance(e, NoSwitchEvent)
+        ]
+
+    def test_an_unreadable_session_record_skips_the_account_and_is_logged_once(
+        self, harness, caplog
+    ):
+        sessions = harness.switcher._session_dir("2", "b@example.com") / "sessions"
+        sessions.mkdir(parents=True)
+        (sessions / "s1.json").write_text("{ not json", encoding="utf-8")
+        with caplog.at_level(logging.INFO, logger="ccswap"):
+            for _ in range(2):
+                assert (
+                    harness.engine._freshen_target("2", "b@example.com")
+                    == "skip-live-session"
+                )
+        warned = [
+            m for m in caplog.messages
+            if "Account-2 (b@example.com)" in m and str(sessions) in m
+        ]
+        assert len(warned) == 1
+
 
 class TestQuarantineLifecycle:
     def test_quarantine_persists_across_engine_instances(self, harness):
