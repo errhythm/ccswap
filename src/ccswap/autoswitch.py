@@ -1088,6 +1088,21 @@ def hold_engine_lock(root: Path, provider: str, dry_run: bool) -> FileLock | Non
     return lock
 
 
+class _EngineStopped(Exception):
+    """``stop()`` landed during a tick, which gives up at its next step.
+
+    ``stop()`` only asks: the tick runs on, and the caller may have started the
+    next engine already. An exception, so that a stop is never taken for a
+    usage read that answered nothing and counted as unhealthy."""
+
+
+def _stopped_event() -> NoSwitchEvent:
+    return NoSwitchEvent(
+        reason="engine-stopped",
+        detail="this check was stopped before it finished",
+    )
+
+
 class AutoSwitchEngine:
     """Threshold-policy auto-switcher over a :class:`ClaudeAccountSwitcher`.
 
@@ -1423,6 +1438,10 @@ class AutoSwitchEngine:
 
     # -- tick -----------------------------------------------------------------
 
+    def _check_stop(self) -> None:
+        if self._stop.is_set():
+            raise _EngineStopped()
+
     def tick(self) -> TickOutcome:
         """Evaluate once: poll usage, maybe switch. Never raises."""
         try:
@@ -1442,6 +1461,9 @@ class AutoSwitchEngine:
                 except Exception:
                     self._emit(WarmupEvent(message="Warmup unavailable; switching continues"))
             return outcome
+        except _EngineStopped:
+            self._emit(_stopped_event())
+            return TickOutcome.NO_ACTION
         except ClaudeSwitchError as e:
             self._emit(ErrorEvent(message=str(e), transient=True))
             return TickOutcome.ERROR
@@ -1782,6 +1804,8 @@ class AutoSwitchEngine:
         self._ahead_wake_at = None
         self._blocked_wait_long = False
         self._idle_hold_slow = False
+        # Before anything below writes state or spends a refresh grant.
+        self._check_stop()
         settings = self.settings
         # Frozen with `settings` above. apply_threshold()/apply_gates() may
         # replace self.settings mid-tick; this tick keeps deciding on the
@@ -1842,6 +1866,7 @@ class AutoSwitchEngine:
         }
 
         if current not in quarantined:
+            self._check_stop()
             self._refresh_ahead(current, current_email)
         entries, usage, headroom = self._collect_scheduled_usage(
             current, quarantined, threshold=settings.threshold
@@ -2249,6 +2274,7 @@ class AutoSwitchEngine:
             # once the count and the cooldown allow a move, so the ticks
             # spent waiting keep every peer on its own poll plan. The active
             # row is left to its own backoff.
+            self._check_stop()
             entries = self.switcher.usage_entries_by_account(
                 fetch=set(oauth_candidates)
             )
@@ -2298,6 +2324,7 @@ class AutoSwitchEngine:
             # deliberately NOT re-classified if the fresh active crossed the
             # threshold: a still-qualifying sooner target switches anyway,
             # and otherwise the next tick escalates normally and escapes.
+            self._check_stop()
             entries = self.switcher.usage_entries_by_account(
                 fetch={current, *candidates}
             )
@@ -2471,6 +2498,8 @@ class AutoSwitchEngine:
         systemic = ""
         skipped: list[str] = []
         for num in ordered:
+            # Between candidates: each freshen can take a refresh POST.
+            self._check_stop()
             email = self.switcher.account_email(num)
             if trigger == "consume-first":
                 # The phase-2 refetch is best-effort: the collector refuses
@@ -2496,6 +2525,14 @@ class AutoSwitchEngine:
                 # quarantine writes — freshening is a mutation.
                 return self._perform(num, email, trigger, left_snapshot)
             status = self._freshen_target(num, email)
+            if self._stop.is_set():
+                # Before the status branches: the last candidate has no next
+                # pass to notice the stop.
+                if status == "identity-conflict":
+                    # Still recorded: only this refresh can tell, and the
+                    # saved token would pass the next engine's check.
+                    self._quarantine(num, email, "identity-conflict")
+                raise _EngineStopped()
             if status == "identity-conflict":
                 # The slot's credential is alive but belongs to a different
                 # account — switching onto it would silently run the wrong
@@ -2635,6 +2672,7 @@ class AutoSwitchEngine:
             or now >= stored.next_poll_at
         )
         if due:
+            self._check_stop()
             stored = self.switcher.usage_entries_by_account(fetch={home}).get(home)
             if stored is None or not stored.fresh(self.clock()):
                 return None
@@ -2660,7 +2698,10 @@ class AutoSwitchEngine:
             ),
         )
         if not self.dry_run:
+            self._check_stop()
             status = self._freshen_target(home, email)
+            if status != "identity-conflict":
+                self._check_stop()
             if status == "identity-conflict" or status == "invalid_grant":
                 self._quarantine(home, email, status)
                 return None
@@ -3533,6 +3574,7 @@ class AutoSwitchEngine:
                 pick = due_candidate(disabled, pre, now)
             if pick is not None:
                 plan.add(pick)
+        self._check_stop()
         entries = self.switcher.usage_entries_by_account(
             fetch=plan,
             # A candidate-style plan on the active slot is deliberately
@@ -3611,6 +3653,7 @@ class AutoSwitchEngine:
                     and planned_headroom <= 0
                 ):
                     escalation_fetch.remove(num)
+            self._check_stop()
             entries = self.switcher.usage_entries_by_account(
                 fetch=escalation_fetch
             )
@@ -3653,6 +3696,9 @@ class AutoSwitchEngine:
                 self._emit(NoSwitchEvent(reason="cooldown"))
                 return TickOutcome.NO_ACTION
 
+            # Last check, under the state lock, so another engine cannot
+            # switch between it and ours.
+            self._check_stop()
             result = self.switcher.switch_to(number, json_output=True)
             if not result or not result.get("switched"):
                 self._emit(
@@ -3835,7 +3881,8 @@ class AutoSwitchEngine:
     def stop(self) -> None:
         """Ask ``run_loop`` to exit; wakes it from any sleep. Safe to call
         before the loop starts — the stop is never cleared, so the loop
-        exits immediately (engines are single-use)."""
+        exits immediately (engines are single-use). A tick in progress gives up
+        at its next step; a switch already begun is completed."""
         self._stop.set()
         self._wake.set()
 

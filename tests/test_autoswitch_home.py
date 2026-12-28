@@ -229,3 +229,19 @@ def test_no_return_on_a_frozen_home_reading(temp_home):
     active = UsageEntry(last_good=_usage(30), fetched_at=now, age_s=0.0)
     assert h.tick_with_entries({"1": home, "2": active}) is TickOutcome.NO_ACTION
     assert h.active_number() == 2
+
+
+def test_a_stopped_engine_does_not_return_home(temp_home):
+    h = _harness(temp_home)
+    calls = []
+
+    def freshen_then_stop(number, email):
+        calls.append(number)
+        h.engine.stop()  # lands inside the refresh POST
+        return "ok"
+
+    h.engine._freshen_target = freshen_then_stop
+    assert h.tick_with_usage({"1": _usage(70), "2": _usage(30)}) is TickOutcome.NO_ACTION
+    assert calls == ["1"]
+    assert h.active_number() == 2
+    assert h.events[-1].reason == "engine-stopped"

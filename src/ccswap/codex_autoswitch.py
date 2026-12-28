@@ -29,6 +29,8 @@ from ccswap.autoswitch import (
     SwitchEvent,
     TickOutcome,
     WarmupEvent,
+    _EngineStopped,
+    _stopped_event,
     binding_pct,
     hold_engine_lock,
 )
@@ -288,6 +290,9 @@ class CodexAutoSwitchEngine:
             self._warm()
             self._retry_daemon_reload()
             return outcome
+        except _EngineStopped:
+            self._emit(_stopped_event())
+            return TickOutcome.NO_ACTION
         except Exception as exc:
             self._emit(ErrorEvent(message=f"{type(exc).__name__}: {exc}"))
             return TickOutcome.ERROR
@@ -310,7 +315,12 @@ class CodexAutoSwitchEngine:
         except Exception:
             self._emit(WarmupEvent(message="Warmup unavailable; switching continues"))
 
+    def _check_stop(self) -> None:
+        if self._stop.is_set():
+            raise _EngineStopped()
+
     def _tick(self) -> TickOutcome:
+        self._check_stop()
         snapshot = self.switcher.accounts_snapshot(fetch=None)
         self._observe_snapshot(snapshot)
         accounts = {account.number: account for account in snapshot.accounts}
@@ -509,6 +519,7 @@ class CodexAutoSwitchEngine:
             if trigger in ("proactive", "consume-first") and self._in_cooldown(state):
                 self._emit(NoSwitchEvent(reason="cooldown"))
                 return TickOutcome.NO_ACTION
+            self._check_stop()
             # Codex's background server is reloaded after the lock is
             # released: that can take a while, and other engines share it.
             kwargs = {"reload_daemon": False} if self.PROVIDER == "codex" else {}
@@ -555,6 +566,7 @@ class CodexAutoSwitchEngine:
         self._emit(DaemonReloadEvent(outcome=outcome, message=_codex_restart_hint(outcome)))
 
     def stop(self) -> None:
+        """See :meth:`AutoSwitchEngine.stop`."""
         self._stop.set()
         self._wake.set()
 
