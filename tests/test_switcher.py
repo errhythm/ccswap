@@ -1193,7 +1193,7 @@ class TestFetchAccountUsageSessionProfile:
         switcher._write_account_credentials("2", "test@example.com", backup)
         session_dir = self._seed_exited_profile(switcher, session)
         (session_dir / "sessions").mkdir()
-        (session_dir / "sessions" / "9999.json").write_text("not json{{{")
+        (session_dir / "sessions" / f"{os.getpid()}.json").write_text("not json{{{")
 
         with patch("ccswap.oauth.try_fetch_usage_for_account",
                    return_value=oauth.UsageOutcome({"five_hour": {"pct": 5}})) as mock_fetch:
@@ -1769,7 +1769,7 @@ class TestAdoptSessionCredential:
         session_dir = self._seed_profile(switcher, profile)
         records = session_dir / "sessions"
         records.mkdir()
-        (records / "9999.json").write_text("not json{{{", encoding="utf-8")
+        (records / f"{os.getpid()}.json").write_text("not json{{{", encoding="utf-8")
 
         assert switcher._adopt_session_credential("2", self.EMAIL, "org-uuid") is None
         assert switcher.read_account_credentials("2", self.EMAIL) == backup
@@ -1836,7 +1836,7 @@ class TestLiveSessionGuardOnAnUnreadableRecord:
     def test_unreadable_record_refuses_like_a_live_one(self, temp_home: Path):
         switcher = ClaudeAccountSwitcher()
         d = self._sessions_dir(switcher)
-        (d / "9999.json").write_text("not json{{{", encoding="utf-8")
+        (d / f"{os.getpid()}.json").write_text("not json{{{", encoding="utf-8")
 
         with pytest.raises(SessionError, match="could not be read"):
             switcher._ensure_no_live_session("2", "test@example.com", "the operation")
@@ -11522,6 +11522,61 @@ class TestSelfSwitchProvenance:
                 p.stop()
         assert result["switched"] is False
         assert result["reason"] == "already-active"
+
+    @pytest.mark.parametrize("json_output", [True, False], ids=["json", "text"])
+    def test_a_refresh_during_the_lookup_keeps_the_newest_login(
+        self, temp_home, mock_claude_config, sample_sequence_data, capsys, json_output,
+    ):
+        """Claude Code rotating the token while its owner is looked up must
+        not get the slot's older, already spent login activated over it."""
+        def login(name):
+            return json.dumps({"claudeAiOauth": {
+                "accessToken": f"sk-{name}", "refreshToken": f"rt-{name}",
+            }})
+
+        switcher, creds_store, configs_store = self._setup_two_accounts(
+            temp_home, sample_sequence_data,
+        )
+        creds_store[("1", "test@example.com")] = login("old")
+        configs_store[("1", "test@example.com")] = json.dumps({
+            "oauthAccount": {"emailAddress": "test@example.com", "accountUuid": "uuid-1"},
+        })
+        live_state = {"creds": login("mid")}
+
+        def lookup(_token):
+            live_state["creds"] = login("newest")
+            return {"uuid": "uuid-1", "email": "test@example.com", "organizationUuid": ""}
+
+        patches = self._install_store_patches(
+            switcher, creds_store, configs_store, live_state,
+        )
+        try:
+            with patch("ccswap.oauth.fetch_oauth_profile", side_effect=lookup):
+                result = switcher.switch_to("1", json_output=json_output)
+        finally:
+            for p in patches:
+                p.stop()
+        assert live_state["creds"] == login("newest")
+        assert creds_store[("1", "test@example.com")] == login("old")
+        assert not switcher.list_unclaimed_credentials()
+        if json_output:
+            assert (result["switched"], result["reason"]) == (False, "already-active")
+        else:
+            assert "Already on Account-1" in capsys.readouterr().out
+
+    def test_no_stored_login_and_a_corrupt_config_backup_names_the_fix(
+        self, temp_home, mock_claude_config, sample_sequence_data,
+    ):
+        switcher, _creds, _configs = self._setup_two_accounts(
+            temp_home, sample_sequence_data,
+        )
+        email = switcher._get_sequence_data()["accounts"]["2"]["email"]
+        switcher.configs_dir.mkdir(parents=True, exist_ok=True)
+        (switcher.configs_dir / f".claude-config-2-{email}.json").write_bytes(b"\xff\xfe")
+        with patch.object(
+            switcher, "_read_account_credentials_ex", return_value=("", False)
+        ), pytest.raises(SwitchError, match="ccswap add --slot 2"):
+            switcher._read_target_credentials("2", email)
 
     def test_diverged_unresolvable_self_switch_noops_silently(
         self, temp_home, mock_claude_config, sample_sequence_data,

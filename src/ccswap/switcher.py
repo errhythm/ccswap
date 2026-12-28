@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import base64
+import contextlib
 import dataclasses
 import json
 import logging
@@ -1515,8 +1516,10 @@ class ClaudeAccountSwitcher:
             TOKEN_PLACEHOLDER_DOMAIN
         ):
             return f"ccswap add-token --slot {account_num}"
-        if self._read_account_config(account_num, email):
-            return f"ccswap relogin {account_num}"
+        # `relogin` keeps the config backup, so an unreadable one needs `add` too.
+        with contextlib.suppress(OSError, ValueError):
+            if self._read_account_config(account_num, email):
+                return f"ccswap relogin {account_num}"
         return f"ccswap add --slot {account_num}"
 
     def _account_is_switchable(self, account_num: str) -> bool:
@@ -10338,6 +10341,21 @@ class ClaudeAccountSwitcher:
                     current_account, current_email, outgoing_creds,
                     provenance, data,
                 )
+                if kind == "unresolved" and target_account == current_account:
+                    # The live login may be this slot's newest one, and the
+                    # stored one already spent, so activating it could cost
+                    # the login. Same no-op as `_self_switch_action`.
+                    self._logger.info(
+                        "Live login of Account-%s could not be verified; "
+                        "self-switch left everything untouched.",
+                        current_account,
+                    )
+                    if emit_output:
+                        print(
+                            f"{accent('Already on')} Account-{target_account} "
+                            f"({target_email})"
+                        )
+                    return {"from": to_ref, "to": to_ref, "warnings": warnings_out}
                 # An unusable target is refused before the outgoing login is
                 # handled, or that login's stash row stays behind. Not on a
                 # switch to the current slot: only some verdicts rewrite its
