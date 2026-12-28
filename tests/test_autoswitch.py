@@ -3551,7 +3551,7 @@ class TestTokenIdentity:
         """No automatic promotion (fail-open rework of the issue #117 guard):
         a dead slot is quarantined outright; safety copies are forensic
         material, and recovery is the documented /login + cswap add."""
-        harness.switcher._store._write_unclaimed_credential(
+        entry_id = harness.switcher._store._write_unclaimed_credential(
             json.dumps({"claudeAiOauth": {
                 "accessToken": "sk-2-successor",
                 "refreshToken": "rt-2-successor",
@@ -3586,7 +3586,7 @@ class TestTokenIdentity:
         q = harness.state().get("quarantine", {})
         assert q.get("2", {}).get("reason") == "invalid_grant"
         # The safety copy was not consumed, and the switch landed elsewhere.
-        assert len(harness.switcher.list_unclaimed_credentials()) == 1
+        assert entry_id in harness.switcher.list_unclaimed_credentials()
         assert outcome is TickOutcome.SWITCHED
         assert harness.active_number() == 3
 

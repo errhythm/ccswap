@@ -9071,21 +9071,18 @@ class ClaudeAccountSwitcher:
           collect-pass probe in this process already condemned this exact
           lineage (a cached definitive verdict, revalidated against the
           slot's current identity). Routed like ``"alien"``: preserved,
-          never written — a transient probe failure must not let the
-          fail-open backup poison the slot with bytes we have already
-          proven foreign (this switch may BE the repair that verdict
+          never written (this switch may BE the repair that verdict
           triggered).
         - ``"unresolved"``     — mismatch and identity could not be
           established (offline, endpoint failure, malformed response, no
           access token in the blob, bytes moved since the pre-lock read) —
           or was only *partially* established: a response missing email or
           organization matching nothing is indistinguishable from schema
-          drift, and preserve-and-skip on drift would silently recreate the
-          fail-closed behavior this design forbids. Returned only when no
-          other slot's stored backup holds the lineage either. The caller
-          falls back to the exact pre-fix backup: the identity oracle is advisory, and
-          endpoint state must never change switch behavior beyond skipping
-          the extra safety.
+          drift. Returned only when no other slot's stored backup holds the
+          lineage and the dates do not show the slot's own newer login
+          (:meth:`_live_is_own_newer_generation`). Preserved in a safety copy
+          and written into no slot: the live bytes can be another account's,
+          and the slot's backup its only login. The switch still completes.
         """
         kind, foreign_slot = self._attribute_live_credential(
             current_account, current_email, original_creds, provenance, data,
@@ -9094,9 +9091,17 @@ class ClaudeAccountSwitcher:
             kind in ("own-family", "own-rotated", "unresolved")
             and data.get("accounts", {}).get(current_account, {}).get("kind")
             == "api_key"
-            and not looks_like_api_key(original_creds)
         ):
-            return ("api-key-mismatch", None)
+            if not looks_like_api_key(original_creds):
+                return ("api-key-mismatch", None)
+            if kind == "unresolved" and not any(
+                self._read_account_credentials_ex(num, acct.get("email", ""))[1]
+                for num, acct in data["accounts"].items()
+                if num != current_account
+            ):
+                # A key has nothing to look up. Every other slot was read and
+                # none stores it, so it is this slot's new key.
+                return ("own-rotated", None)
         return (kind, foreign_slot)
 
     def _ahead_unreadable_message(self) -> str:
@@ -9127,6 +9132,19 @@ class ClaudeAccountSwitcher:
             == oauth.credential_fingerprint(original_creds)
         ):
             return ("own-family", None)
+        live_oauth = oauth.extract_oauth_data(original_creds)
+        if (
+            backup
+            and live_oauth
+            and live_oauth.get("accessToken")
+            and not live_oauth.get("refreshToken")
+            and not (oauth.extract_oauth_data(backup) or {}).get("refreshToken")
+            and oauth.access_token_fingerprint(backup)
+            == oauth.access_token_fingerprint(original_creds)
+        ):
+            # A setup token has no refresh token, so its fingerprint covers
+            # the MCP sign-ins stored beside it, which change on their own.
+            return ("own-family", None)
         if backup and self._ahead_unwritten.matches((current_account, current_email), (
             oauth.credential_fingerprint(original_creds),
             oauth.credential_fingerprint(backup),
@@ -9134,7 +9152,6 @@ class ClaudeAccountSwitcher:
             # Live holds the pair refresh-ahead spent; the backup holds its
             # only saved successor. Keep the backup.
             return ("own-superseded", None)
-        live_oauth = oauth.extract_oauth_data(original_creds)
         if live_oauth is not None and not (
             live_oauth.get("accessToken") or live_oauth.get("refreshToken")
         ):
@@ -9255,7 +9272,8 @@ class ClaudeAccountSwitcher:
         A lineage a collect pass already found not to be this slot's stays
         ``"known-foreign"`` unless the ids name its owner. A login without
         ids, or whose ids settle nothing because this slot records no uuid,
-        stays ``"unresolved"``.
+        is ``"own-rotated"`` when its dates show this slot's newer login
+        (:meth:`_live_is_own_newer_generation`), else ``"unresolved"``.
         """
         ids = oauth.login_account_ids(original_creds)
         owner = self._slot_for_login_ids(data, *ids) if ids else None
@@ -9277,14 +9295,64 @@ class ClaudeAccountSwitcher:
         kind, slot = self._verdict_without_identity(
             current_account, original_creds, data
         )
+        if kind != "unresolved":
+            return (kind, slot)
         own = data.get("accounts", {}).get(current_account, {})
-        if (
-            kind == "unresolved"
-            and ids
-            and self._login_ids_fit_slot(own, *ids) is False
-        ):
+        if ids and self._login_ids_fit_slot(own, *ids) is False:
             return ("alien", None)
+        # Last: dates are weaker evidence than any answer above.
+        if self._live_is_own_newer_generation(
+            current_account, original_creds, backup, data
+        ):
+            return ("own-rotated", None)
         return (kind, slot)
+
+    def _live_is_own_newer_generation(
+        self, current_account: str, live: str, backup: str | None, data: dict
+    ) -> bool:
+        """Whether the dates show ``live`` to be a refresh of this slot's
+        stored login: the same sign-in (``refreshTokenExpiresAt`` within the
+        jitter), a later access token and a full token pair.
+
+        False when another slot's login has that sign-in date too, or cannot
+        be read to rule it out, and when a date is missing or no number.
+        """
+        def dates(credentials: str) -> tuple[float, float]:
+            found = oauth.extract_oauth_data(credentials) or {}
+            # Not float(), which reads a number out of text.
+            return (
+                (found.get("refreshTokenExpiresAt") or 0) + 0.0,
+                (found.get("expiresAt") or 0) + 0.0,
+            )
+
+        pair = oauth.extract_oauth_data(live) or {}
+        if not (backup and pair.get("accessToken") and pair.get("refreshToken")):
+            return False
+        try:
+            signed_in, ends = dates(live)
+            own_signed_in, own_ends = dates(backup)
+            # `not <=` so that NaN, which fails every comparison, refuses.
+            if (
+                not (signed_in and own_signed_in and ends > own_ends > 0)
+                or not abs(signed_in - own_signed_in) <= _SIGN_IN_DATE_JITTER_MS
+            ):
+                return False
+            for num, account in data.get("accounts", {}).items():
+                if num == current_account:
+                    continue
+                other, unreadable = self._read_account_credentials_ex(
+                    num, account.get("email", "")
+                )
+                if unreadable:
+                    return False
+                other_signed_in = dates(other)[0] if other else 0
+                if other_signed_in and not (
+                    abs(signed_in - other_signed_in) > _SIGN_IN_DATE_JITTER_MS
+                ):
+                    return False
+        except (TypeError, OverflowError):
+            return False
+        return True
 
     def _verdict_without_identity(
         self, current_account: str, original_creds: str, data: dict
@@ -9359,11 +9427,12 @@ class ClaudeAccountSwitcher:
                 "credentialsMtime": creds_mtime,
             },
         )
-        # A login set aside as displaced can be the slot's own, older one.
+        # A login set aside as displaced can be the slot's own, older one, and
+        # an unresolved one the slot's own newer one.
         message = (
             "Live credential set aside before it was replaced, under "
             "Account-%s (%s): stashed as %s (credentials mtime %s)."
-            if reason == "displaced-live-login" else
+            if reason in ("displaced-live-login", "unresolved") else
             "Live credential does not belong to Account-%s (%s): stashed as %s "
             "(credentials mtime %s). Something outside ccswap rewrote the live "
             "login after the last switch."
@@ -9923,9 +9992,9 @@ class ClaudeAccountSwitcher:
                 # says which slot is active; only the classification says who
                 # owns the live bytes (issue #117: an external write here
                 # used to destroy the outgoing slot's refresh token). The
-                # identity oracle is strictly advisory — "unresolved" falls
-                # back to the exact pre-fix backup, so endpoint state never
-                # decides whether a switch completes.
+                # identity oracle is strictly advisory: "unresolved" sets the
+                # live login aside instead of writing it into a slot, so
+                # endpoint state never decides whether a switch completes.
                 kind, foreign_slot = self._classify_outgoing_credential(
                     current_account, current_email, outgoing_creds,
                     provenance, data,
@@ -10065,26 +10134,30 @@ class ClaudeAccountSwitcher:
                 elif kind == "unresolved" and self._ahead_unwritten.unreadable():
                     raise SwitchError(self._ahead_unreadable_message())
                 elif kind == "unresolved":
-                    # Ownership could not be established (offline, endpoint
-                    # failure, malformed response, non-OAuth blob). Fail
-                    # open: exact pre-fix backup. Most such divergences are
-                    # the account's own rotation — skipping the backup would
-                    # leave the slot holding a consumed token — and the
-                    # .prev retention inside the write gives even a wrong
-                    # call a best-effort recovery cushion. Log only:
-                    # indistinguishable from a legitimate rotation, so a
-                    # warning would cry wolf.
-                    self._write_account_credentials(
-                        current_account, current_email, outgoing_creds
+                    # The live bytes can be another account's login, and the
+                    # slot's backup the only copy of its own, so keep both.
+                    self._stash_live_credential(
+                        original_creds, kind, current_account,
+                        provenance.get("resolved"),
                     )
-                    self._write_account_config(
-                        current_account, current_email, original_config
+                    fix = (
+                        "add its key again with: ccswap add-token --slot "
+                        f"{current_account} --email {current_email}"
+                        if data["accounts"][current_account].get("kind")
+                        == "api_key"
+                        else "log in as it and run: ccswap add"
                     )
-                    self._logger.info(
-                        f"Backed up account {current_account} (lineage "
-                        "differs from the stored backup and ownership could "
-                        "not be verified — pre-fix backup)"
+                    msg = (
+                        "The live login differs from Account-"
+                        f"{current_account}'s stored backup, and whose it is "
+                        "could not be checked. It was preserved and not "
+                        f"written into Account-{current_account}. If Account-"
+                        f"{current_account} later cannot authenticate, {fix}"
                     )
+                    if emit_output:
+                        warning(msg)
+                    else:
+                        warnings_out.append(msg)
                 elif kind == "own-superseded":
                     # The slot holds a later copy than the live store, as after
                     # a refresh that reached only the backup. Writing live over
@@ -10127,8 +10200,13 @@ class ClaudeAccountSwitcher:
                     if kind == "own-rotated":
                         # The profile call proved the identity; backfill a
                         # missing slot uuid (add-token placeholder) while the
-                        # sequence file is being rewritten anyway.
-                        resolved = provenance.get("resolved") or {}
+                        # sequence file is being rewritten anyway. An answer
+                        # about other bytes proves nothing about these.
+                        resolved = (
+                            provenance.get("resolved")
+                            if provenance.get("live") == outgoing_creds
+                            else None
+                        ) or {}
                         acct = data.get("accounts", {}).get(current_account, {})
                         if not acct.get("uuid") and resolved.get("uuid"):
                             acct["uuid"] = resolved["uuid"]
