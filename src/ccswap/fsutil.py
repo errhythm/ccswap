@@ -8,6 +8,7 @@ the paths/models/usage_store import cycle.
 from __future__ import annotations
 
 import errno
+import json
 import os
 import sys
 import tempfile
@@ -20,6 +21,15 @@ from pathlib import Path
 # also be a persistent condition (ACLs, read-only attribute), which still
 # surfaces once the bounded retries are exhausted.
 _TRANSIENT_WIN_ERRORS = frozenset({5, 32, 33})
+
+
+def read_json_dict(path: Path) -> dict:
+    """The JSON object at ``path``; ``{}`` when it is missing, unreadable or not an object."""
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return {}
+    return data if isinstance(data, dict) else {}
 
 
 def read_text_with_retry(
@@ -333,15 +343,6 @@ def make_dir_link(target: os.PathLike | str, link: os.PathLike | str) -> None:
         _winapi.CreateJunction(os.fspath(target), os.fspath(link))
     else:
         os.symlink(target, link, target_is_directory=True)
-
-
-def make_file_link(target: os.PathLike | str, link: os.PathLike | str) -> None:
-    """Put a symlink at ``link`` leading to the file ``target``.
-
-    The one link cswap makes that needs a privilege on Windows: Developer
-    Mode, or an elevated token. ``can_symlink`` says so in advance.
-    """
-    os.symlink(target, link)
 
 
 # ``(directory, kind) -> bool``: each probe runs once per process. Module-level

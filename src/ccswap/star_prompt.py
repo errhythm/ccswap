@@ -13,7 +13,7 @@ import time
 import webbrowser
 from pathlib import Path
 
-from ccswap.fsutil import atomic_write_text
+from ccswap.fsutil import atomic_write_text, read_json_dict
 from ccswap.printer import accent, muted
 from ccswap.usage_store import UsageStore
 
@@ -48,14 +48,6 @@ def _left_near_limit(backup_dir: Path, seq: dict, num: str, now: float) -> bool:
     return pct is not None and pct >= THRESHOLD_PCT
 
 
-def _read_state(path: Path) -> dict:
-    try:
-        data = json.loads(path.read_text(encoding="utf-8"))
-        return data if isinstance(data, dict) else {}
-    except (OSError, ValueError):
-        return {}
-
-
 def _interactive() -> bool:
     return sys.stdin.isatty() and sys.stdout.isatty()
 
@@ -69,7 +61,7 @@ def maybe_ask(switcher, from_num: str | None) -> None:
         if str(seq.get("activeAccountNumber")) == str(from_num):
             return  # no switch happened
         path = Path(switcher.backup_dir) / "cache" / STATE_NAME
-        state = _read_state(path)
+        state = read_json_dict(path)
         now = time.time()
         if state.get("never") or now - float(state.get("lastShownAt") or 0) < INTERVAL_S:
             return
@@ -99,7 +91,7 @@ def maybe_ask(switcher, from_num: str | None) -> None:
 
 def dismissed(backup_dir: Path) -> bool:
     """The user starred, opened the repo, or picked "never" (CLI or TUI)."""
-    return bool(_read_state(Path(backup_dir) / "cache" / STATE_NAME).get("never"))
+    return bool(read_json_dict(Path(backup_dir) / "cache" / STATE_NAME).get("never"))
 
 
 def star(backup_dir: Path) -> str:
@@ -122,7 +114,7 @@ def star(backup_dir: Path) -> str:
     if how == "opened":
         webbrowser.open(REPO_URL)
     path = Path(backup_dir) / "cache" / STATE_NAME
-    state = _read_state(path)
+    state = read_json_dict(path)
     state["never"] = True
     try:
         path.parent.mkdir(parents=True, exist_ok=True)

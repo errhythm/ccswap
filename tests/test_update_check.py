@@ -14,7 +14,6 @@ from ccswap.update_check import (
     CACHE_TTL,
     FAILURE_TTL,
     _detect_install_method,
-    _installed_version_on_disk,
     check_for_update,
     held_back_release_notice,
     run_self_upgrade,

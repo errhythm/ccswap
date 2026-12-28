@@ -5783,9 +5783,6 @@ class TestBootstrapRefreshRoutesThroughGate:
         monkeypatch.setattr(
             "ccswap.oauth.try_refresh_oauth_credentials", direct_post
         )
-        monkeypatch.setattr(
-            "ccswap.oauth.refresh_oauth_credentials", direct_post
-        )
         from ccswap.session import SessionManager
         mgr = SessionManager(s)
         # setup_session is the seam: it must call the gate BEFORE the

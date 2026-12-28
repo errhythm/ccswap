@@ -84,10 +84,7 @@ class GateDecision:
 
 def _pct(usage: dict, key: str) -> float | None:
     window = usage.get(key)
-    pct = window.get("pct") if isinstance(window, dict) else None
-    if isinstance(pct, bool) or not isinstance(pct, (int, float)):
-        return None
-    return float(pct)
+    return _number(window.get("pct")) if isinstance(window, dict) else None
 
 
 def _number(value) -> float | None:

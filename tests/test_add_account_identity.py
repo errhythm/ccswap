@@ -21,6 +21,7 @@ from unittest.mock import patch
 
 import pytest
 
+from ccswap import oauth
 from ccswap.switcher import ClaudeAccountSwitcher
 from ccswap.exceptions import ClaudeSwitchError, ConfigError, ValidationError
 
@@ -138,7 +139,8 @@ def test_CONTROL_expired_credential_whose_refresh_fails_still_registers(
         "expiresAt": 1}})
 
     with patch.object(s, "_read_capture_credentials", return_value=EXPIRED), \
-         patch("ccswap.oauth.refresh_oauth_credentials", return_value=None), \
+         patch("ccswap.oauth.try_refresh_oauth_credentials",
+               return_value=oauth.RefreshOutcome(None, "transient")), \
          patch("ccswap.oauth.fetch_oauth_profile") as mock_fetch:
         s.add_account(slot=7, assume_yes=True)
 
@@ -439,7 +441,7 @@ def test_an_expired_credential_is_unresolvable_and_never_consumes_a_grant(
         "expiresAt": 1}})
 
     with patch.object(s, "_read_capture_credentials", return_value=EXPIRED), \
-         patch("ccswap.oauth.refresh_oauth_credentials") as mock_refresh, \
+         patch("ccswap.oauth.try_refresh_oauth_credentials") as mock_refresh, \
          patch("ccswap.oauth.fetch_oauth_profile") as mock_fetch:
         s.add_account(slot=7, assume_yes=True)
 
@@ -524,7 +526,7 @@ def test_an_expired_FOREIGN_credential_registers_and_that_is_deliberate(
         "expiresAt": 1}})
 
     with patch.object(s, "_read_capture_credentials", return_value=EXPIRED_FOREIGN), \
-         patch("ccswap.oauth.refresh_oauth_credentials") as mock_refresh, \
+         patch("ccswap.oauth.try_refresh_oauth_credentials") as mock_refresh, \
          patch("ccswap.oauth.fetch_oauth_profile") as mock_fetch:
         s.add_account(slot=7, assume_yes=True)
 

@@ -43,7 +43,6 @@ import sys
 import threading
 import time
 from dataclasses import dataclass, replace
-from datetime import datetime, timezone
 from pathlib import Path
 from typing import Callable
 
@@ -55,7 +54,6 @@ from ccswap.menubar import (
     REFRESH_CHOICES,  # noqa: F401 - re-exported for shells
     EngineStoppedEvent,
     MenuBarSettings,
-    _adapt_snapshot,
     _take_worker_snapshot,
     _usage_log_key,
     active_usage_age,
@@ -68,6 +66,7 @@ from ccswap.menubar import (
     resolve_title_provider,
     should_surface_engine_error,
 )
+from ccswap.pace import iso_utc
 from ccswap.settings import BACKGROUND_CHOICES, TITLE_PCT_CHOICES, load_settings, load_ui_settings, parse_model_names, set_setting, settings_stamp
 from ccswap.snapshot_source import SnapshotSource
 from ccswap.switcher import SENTINEL_NOTES, USAGE_RELOGIN_REQUIRED
@@ -251,7 +250,7 @@ class MenuBarController:
         self._last_usage_log: dict = {}  # (provider, account num) -> last-logged key
         self._checked_at: float | None = None
         self._last_health: tuple[str, bool] | None = None
-        self._claude_state: dict[str, bool | None] = {k: None for k in CLAUDE_INTEGRATIONS.values()}
+        self._claude_state: dict[str, bool | None] = dict.fromkeys(CLAUDE_INTEGRATIONS.values())
         self._claude_busy = False
         self._claude_note: tuple[bool, str] | None = None
         self._claude_dirty = False
@@ -548,9 +547,6 @@ class MenuBarController:
             return load_settings(self.backup_root).threshold
         except Exception:
             return 0
-
-    def restart_note(self, provider_id: str) -> str:
-        return _restart_note(self.providers[provider_id])
 
     # ---- auto-switch engines --------------------------------------------------
     def _auto_enabled(self, pid: str) -> bool:
@@ -1128,7 +1124,7 @@ def _use_plan_row(plan) -> dict | None:
     until, unused = plan.get("until"), plan.get("unused_pct")
     return {
         "state": plan["state"],
-        "until": datetime.fromtimestamp(until, timezone.utc).isoformat(timespec="seconds").replace("+00:00", "Z")
+        "until": iso_utc(until)
         if isinstance(until, (int, float)) else None,
         "unusedPct": round(unused, 1) if isinstance(unused, (int, float)) else None,
         "why": plan.get("why"),

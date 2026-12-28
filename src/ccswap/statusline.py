@@ -26,10 +26,11 @@ from datetime import UTC, datetime
 from pathlib import Path
 
 from ccswap import oauth, pace, paths
+from ccswap.fsutil import read_json_dict
 from ccswap.locking import FileLock
+from ccswap.masking import present_alias, present_email
 from ccswap.quota_display import QuotaDisplay
-from ccswap.settings import atomic_write_json, load_ui_settings
-from ccswap.tui.data import present_alias, present_email
+from ccswap.settings import atomic_write_json, load_settings, load_ui_settings
 from ccswap.usage_store import LIVE_WINDOWS, STALE_OK_S, UsageEntry, UsageStore
 
 # Palette: tui/theme.py (hex constants copied; that module imports textual,
@@ -139,14 +140,6 @@ def _clock(epoch: float, with_date: bool) -> str:
     return f"{dt.strftime('%b').lower()} {dt.day}, {text}" if with_date else text
 
 
-def _read_json(path: Path) -> dict:
-    try:
-        data = json.loads(path.read_text(encoding="utf-8"))
-    except (OSError, ValueError):
-        return {}
-    return data if isinstance(data, dict) else {}
-
-
 def _git(cwd: str) -> tuple[str, bool] | None:
     """``(branch, dirty)`` from one short-timeout ``git status``; None on any failure."""
     try:
@@ -179,7 +172,7 @@ def _duration(ms: object) -> str | None:
 def _effort(data: dict) -> str:
     level = (data.get("effort") or {}).get("level")
     if not isinstance(level, str) or not level:
-        settings = _read_json(paths.get_claude_config_home() / "settings.json")
+        settings = read_json_dict(paths.get_claude_config_home() / "settings.json")
         level = settings.get("effortLevel")
     return level if isinstance(level, str) and level else "default"
 
@@ -195,7 +188,7 @@ class _Account:
 def _session_login() -> list[str]:
     """``[email, organizationUuid]`` this session runs on: ``oauthAccount`` in
     the config it reads, a ``ccswap run`` profile included."""
-    account = _read_json(paths.get_global_config_path()).get("oauthAccount")
+    account = read_json_dict(paths.get_global_config_path()).get("oauthAccount")
     account = account if isinstance(account, dict) else {}
     return [account.get("emailAddress") or "", account.get("organizationUuid") or ""]
 
@@ -211,7 +204,7 @@ def _accounts(
     no config yet) it is the slot ccswap last recorded. Resolving the login
     from credentials would read the keychain, which a statusline must not.
     """
-    seq = _read_json(backup_root / "sequence.json")
+    seq = read_json_dict(backup_root / "sequence.json")
     recs = seq.get("accounts")
     if not isinstance(recs, dict):
         return None, None
@@ -224,8 +217,8 @@ def _accounts(
     active_num: str | None = str(seq.get("activeAccountNumber"))
     if login and login[0]:
         active_num = next((n for n, ident in identities.items() if list(ident) == login), None)
-    active = best = None
-    best_pct = 101.0
+    threshold = load_settings(backup_root).threshold
+    active = best = best_rank = None
     for num in identities:
         rec = recs[num]
         entry = entries[num]
@@ -237,8 +230,12 @@ def _accounts(
             active = acct
         elif not rec.get("disabled") and usage:
             pct = _worst_pct(usage)
-            if pct is not None and pct < best_pct:
-                best, best_pct = acct, pct
+            if pct is None:
+                continue
+            # Match auto-switch: use a standby only when no regular account has room.
+            rank = (pct >= threshold, bool(rec.get("standby")), pct)
+            if best_rank is None or rank < best_rank:
+                best, best_rank = acct, rank
     return active, best
 
 
@@ -444,7 +441,7 @@ def ingest(data: dict, backup_root: Path) -> bool:
     if not cache.is_dir() or not lock.acquire():
         return False
     try:
-        seen = _read_json(cache / SEEN_FILE)
+        seen = read_json_dict(cache / SEEN_FILE)
         prev = seen.pop(session, None)
         if isinstance(prev, dict) and prev.get("v") == raw:
             seen[session] = prev
@@ -460,7 +457,7 @@ def ingest(data: dict, backup_root: Path) -> bool:
     if not isinstance(prev, dict) or prev.get("who") != who or not who[0]:
         return False
     changed = {k: v for k, v in raw.items() if (prev.get("v") or {}).get(k) != v}
-    seq = _read_json(backup_root / "sequence.json")
+    seq = read_json_dict(backup_root / "sequence.json")
     recs = seq.get("accounts") if isinstance(seq.get("accounts"), dict) else {}
     slots = [
         str(n) for n, rec in recs.items()

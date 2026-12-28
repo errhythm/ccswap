@@ -161,7 +161,7 @@ def test_usage_entry_resolves_instead_of_trusting_caller(usage, monkeypatch):
     write(home / 'auth.json', rotated)
     seen = []
     monkeypatch.setattr(module, 'fetch_codex_usage', lambda auth, **_: seen.append(auth) or {})
-    switcher._usage_entry('1', baseline, True, 100, is_active=False)
+    switcher._usage_entry('1', baseline, True, 100)
     assert seen == [rotated]
 
 
@@ -433,7 +433,7 @@ def test_no_sessions_observation_never_takes_store_lock(usage, monkeypatch):
     monkeypatch.setattr(cs, 'slot_custody', lambda *_a, **_k: pytest.fail('custody scan'))
     assert switcher._session_status('1') == {
         'state': 'absent', 'capturePending': False, 'runCount': 0, 'shared': False}
-    assert switcher._account_plan('1', {'planType': 'plus'}, None) == 'plus'
+    assert switcher._account_plan('1', {'planType': 'plus'}) == 'plus'
     assert switcher.accounts_snapshot().accounts[0].switchable
 
 

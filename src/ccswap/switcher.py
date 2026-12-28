@@ -81,7 +81,6 @@ from ccswap.printer import (
     bolded,
     dimmed,
     entrypoint_label,
-    error,
     format_age,
     ide_short_name,
     muted,
@@ -2343,25 +2342,15 @@ class ClaudeAccountSwitcher:
 
         self._logger.info(f"Moved slot: {num_src} ({email}) -> {target}")
 
-    def slot_for_directory(self, directory: str | Path) -> tuple[str | None, str | None]:
-        """Resolve a directory to its mapped account slot.
-
-        Returns (slot, email): (None, None) when no mapping covers the
-        directory, (None, email) when a mapping exists but its account was
-        removed, and (slot, email) when the mapping resolves.
-        """
-        slot, email, _ = self.account_for_directory(directory)
-        return slot, email
-
     def account_for_directory(
         self, directory: str | Path
     ) -> tuple[str | None, str | None, str]:
         """Resolve a directory to its mapped account, for `ccswap run`.
 
-        Returns (slot, email, organizationUuid), shaped like
-        ``slot_for_directory`` with the organisation added ("" when no
-        mapping covers the directory). The slot is only where the account
-        sat when this was read: a later swap or move renumbers it, so a
+        Returns (slot, email, organizationUuid): (None, None, "") when no
+        mapping covers the directory, slot None when a mapping exists but its
+        account was removed. The slot is only where the account sat when this
+        was read: a later swap or move renumbers it, so a
         caller that acts on the slot hands the identity along with it.
         """
         from ccswap.mappings import MappingStore, entry_accounts
@@ -2422,32 +2411,11 @@ class ClaudeAccountSwitcher:
         """Public wrapper for session bootstrap. Empty string when missing."""
         return self._read_account_credentials(account_num, email)
 
-    def write_account_credentials(
-        self, account_num: str, email: str, credentials: str
-    ) -> None:
-        """Public wrapper for session bootstrap.
-
-        Takes NO lock: the caller is expected to hold ``self.lock_file``
-        already. Never combine with the locking persist callback in
-        list_accounts() — FileLock is not re-entrant across instances in one
-        process (see the v0.7.3 deadlock history).
-        """
-        self._write_account_credentials(account_num, email, credentials)
-
     def read_account_config(self, account_num: str, email: str) -> str:
         """Public wrapper for session bootstrap. Empty string when missing."""
         return self._read_account_config(account_num, email)
 
     # -- public accessors for the auto-switch engine -----------------------
-
-    def usage_by_account(self) -> dict[str, dict | str | None]:
-        """Public wrapper: account number → decision-grade usage value.
-
-        Each value is a usage dict (last-good, trusted while ≤
-        ``usage_store.STALE_OK_S`` old), a sentinel string, or ``None``
-        (unknown).
-        """
-        return self._usage_by_account()
 
     def usage_entries_by_account(
         self, fetch: set[str] | None = None, *, scheduled: bool = False
@@ -2638,22 +2606,6 @@ class ClaudeAccountSwitcher:
             accounts=tuple(accounts),
             taken_at=self._usage_store.clock(),
         )
-
-    def usage_fetch_stamps(self) -> dict[str, float | None]:
-        """Per-slot ``fetchedAt`` snapshot from the usage store — a pure file
-        read (no fetching, no credential access). The TUI watch view diffs
-        consecutive snapshots to flash rows whose usage just refreshed.
-        """
-        data = self._get_sequence_data() or {}
-        identities = {
-            num: (info.get("email", ""), info.get("organizationUuid", "") or "")
-            for num, info in data.get("accounts", {}).items()
-        }
-        # No models needed: only fetched_at is read, never scoped-window trust.
-        return {
-            num: entry.fetched_at
-            for num, entry in self._usage_store.entries(identities).items()
-        }
 
     def set_poll_policy_inputs(
         self,
@@ -2995,18 +2947,6 @@ class ClaudeAccountSwitcher:
         from ccswap.session import profile_is_quiescent
 
         return profile_is_quiescent(self._session_dir(account_num, email))
-
-    def persist_backup_credentials(
-        self, account_num: str, email: str, credentials: str
-    ) -> None:
-        """Persist rotated credentials to a slot's backup store, under the lock.
-
-        For inactive accounts only — never routes to the active store. Mirrors
-        the persist callback ``_fetch_account_usage`` uses. The caller must NOT
-        hold ``self.lock_file`` (FileLock is non-reentrant).
-        """
-        with FileLock(self.lock_file):
-            self._write_account_credentials(account_num, email, credentials)
 
     def account_identity(self, account_num: str) -> dict:
         """Stored identity for a slot: ``{"email", "organizationUuid", "uuid"}``."""
@@ -4803,9 +4743,9 @@ class ClaudeAccountSwitcher:
             )
 
     @staticmethod
-    def _get_display_tag(email: str, org_name: str, org_uuid: str) -> str:
+    def _get_display_tag(org_name: str) -> str:
         """Return display tag for an account's org context."""
-        return org_name if org_name else "personal"
+        return org_name or "personal"
 
     def _tag_suffix(
         self, mode: str, emails: list[str], email: str, org_name: str, org_uuid: str
@@ -4814,7 +4754,7 @@ class ClaudeAccountSwitcher:
         (``mode``) hides it; ``emails`` lists every managed account's email."""
         if not org_tag_shown(mode, email, emails):
             return ""
-        return f" {muted(f'[{self._get_display_tag(email, org_name, org_uuid)}]')}"
+        return f" {muted(f'[{self._get_display_tag(org_name)}]')}"
 
     def _find_account_by_alias(
         self, alias: str, data: dict | None = None
@@ -5059,7 +4999,7 @@ class ClaudeAccountSwitcher:
             seq["lastUpdated"] = get_timestamp()
             self._write_json(self.sequence_file, seq)
 
-            tag = self._get_display_tag(current_email, matched_org_name, current_org_uuid)
+            tag = self._get_display_tag(matched_org_name)
             self._logger.info(f"Updated credentials for account {account_num}: {current_email}")
             print(
                 f"{accent('Updated credentials')} for Account {account_num} "
@@ -5093,11 +5033,7 @@ class ClaudeAccountSwitcher:
                 is_same = (existing_email == current_email
                            and existing.get("organizationUuid", "") == current_org_uuid)
                 if not is_same:
-                    existing_tag = self._get_display_tag(
-                        existing_email,
-                        existing.get("organizationName", ""),
-                        existing.get("organizationUuid", ""),
-                    )
+                    existing_tag = self._get_display_tag(existing.get("organizationName", ""))
                     warning(f"Slot {slot} already occupied")
                     print(
                         f"{existing_email} {muted(f'[{existing_tag}]')}"
@@ -5230,7 +5166,7 @@ class ClaudeAccountSwitcher:
         data["lastUpdated"] = get_timestamp()
 
         self._write_json(self.sequence_file, data)
-        tag = self._get_display_tag(current_email, organization_name, organization_uuid)
+        tag = self._get_display_tag(organization_name)
         self._logger.info(f"Added account {account_num}: {current_email} (org: {organization_uuid or 'personal'})")
         if migrate_from:
             print(f"{dimmed(f'Moved from slot {migrate_from} → {slot}')}")
@@ -5468,7 +5404,7 @@ class ClaudeAccountSwitcher:
             delete_macos_keychain_entry(profile)
             shutil.rmtree(profile, ignore_errors=True)
 
-        tag = self._get_display_tag(new_email, org_name, org_uuid)
+        tag = self._get_display_tag(org_name)
         who = f"{new_email} {muted(f'[{tag}]')}"
         if email is not None and new_email.lower() != email.lower():
             raise ValidationError(
@@ -5703,11 +5639,7 @@ class ClaudeAccountSwitcher:
                     and existing.get("organizationUuid", "") == ""
                 )
                 if not is_same:
-                    existing_tag = self._get_display_tag(
-                        existing_email,
-                        existing.get("organizationName", ""),
-                        existing.get("organizationUuid", ""),
-                    )
+                    existing_tag = self._get_display_tag(existing.get("organizationName", ""))
                     warning(f"Slot {slot} already occupied")
                     print(f"{existing_email} {muted(f'[{existing_tag}]')}")
                     if not assume_yes:
@@ -5827,11 +5759,7 @@ class ClaudeAccountSwitcher:
                     print(f"Multiple accounts found for '{identifier}':")
                     for num in matches:
                         acc = data["accounts"][num]
-                        tag = self._get_display_tag(
-                            acc.get("email", ""),
-                            acc.get("organizationName", ""),
-                            acc.get("organizationUuid", ""),
-                        )
+                        tag = self._get_display_tag(acc.get("organizationName", ""))
                         print(f"  {num}: {identifier} {muted(f'[{tag}]')}")
                     choice = input("Enter account number to remove: ").strip()
                     if not choice.isdigit() or choice not in matches:
@@ -7148,7 +7076,7 @@ class ClaudeAccountSwitcher:
                 self._heal_active_quarantine_from_live(
                     entry, num, _i[1], _i[3], _i[5]
                 )
-            if self._entry_token_dead(entry, num, _i[1], _i[5], _i[4]):
+            if self._entry_token_dead(entry, num, _i[1], _i[5]):
                 # A dead BACKUP is expected, not a fault, once a session
                 # profile has taken over the account's credential truth (see
                 # the comment in ``_fetch_account_usage``): the profile's
@@ -7265,9 +7193,7 @@ class ClaudeAccountSwitcher:
             # slot looking merely refresh-failed until the next refresh notices.
             for num in accepted:
                 _i = info_by_num[num]
-                if self._entry_token_dead(
-                    entries[num], num, _i[1], _i[5], _i[4]
-                ):
+                if self._entry_token_dead(entries[num], num, _i[1], _i[5]):
                     sentinels[num] = USAGE_RELOGIN_REQUIRED
 
         return {
@@ -7385,7 +7311,7 @@ class ClaudeAccountSwitcher:
             stored = active_value
         else:
             stored = backup
-        return self._entry_token_dead(entry, num, email, stored, is_active)
+        return self._entry_token_dead(entry, num, email, stored)
 
     def _entry_token_dead(
         self,
@@ -7393,7 +7319,6 @@ class ClaudeAccountSwitcher:
         num: str,
         email: str,
         stored: str,
-        is_active: bool,
     ) -> bool:
         """Fingerprint-bound dead verdict against EVERY stored source.
 
@@ -7553,6 +7478,18 @@ class ClaudeAccountSwitcher:
         else:
             warning(msg)
 
+    def _other_candidates(self, current_num: str | None, standby: bool | None) -> list[str]:
+        """Enabled, switchable slots besides ``current_num``, in rotation order.
+        ``standby`` keeps only standby (True) or regular (False) ones."""
+        data = self._get_sequence_data() or {}
+        return [
+            str(n) for n in data.get("sequence", [])
+            if str(n) != str(current_num)
+            and self._account_is_switchable(str(n))
+            and not self._disabled_from_data(data, str(n))
+            and (standby is None or self._standby_from_data(data, str(n)) == standby)
+        ]
+
     def _select_best_switchable(
         self,
         current_num: str | None,
@@ -7586,14 +7523,7 @@ class ClaudeAccountSwitcher:
         Ties (including current-vs-other) resolve in favour of staying put.
         Never raises on network failure.
         """
-        data = self._get_sequence_data() or {}
-        others = [
-            str(n) for n in data.get("sequence", [])
-            if str(n) != str(current_num)
-            and self._account_is_switchable(str(n))
-            and not self._disabled_from_data(data, str(n))
-            and (standby is None or self._standby_from_data(data, str(n)) == standby)
-        ]
+        others = self._other_candidates(current_num, standby)
         if not others:
             return None, "none"
 
@@ -7649,14 +7579,7 @@ class ClaudeAccountSwitcher:
         when the current account already resets soonest. Ties go to the current
         account, then to the earliest slot.
         """
-        data = self._get_sequence_data() or {}
-        others = [
-            str(n) for n in data.get("sequence", [])
-            if str(n) != str(current_num)
-            and self._account_is_switchable(str(n))
-            and not self._disabled_from_data(data, str(n))
-            and (standby is None or self._standby_from_data(data, str(n)) == standby)
-        ]
+        others = self._other_candidates(current_num, standby)
         if not others:
             return None, "none"
 
@@ -8777,11 +8700,7 @@ class ClaudeAccountSwitcher:
                     print(f"Multiple accounts found for '{identifier}':")
                     for num in matches:
                         acc = data["accounts"][num]
-                        tag = self._get_display_tag(
-                            acc.get("email", ""),
-                            acc.get("organizationName", ""),
-                            acc.get("organizationUuid", ""),
-                        )
+                        tag = self._get_display_tag(acc.get("organizationName", ""))
                         print(f"  {num}: {identifier} {muted(f'[{tag}]')}")
                     choice = input("Enter account number to switch to: ").strip()
                     if not choice.isdigit() or choice not in matches:

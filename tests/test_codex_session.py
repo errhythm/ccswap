@@ -1177,7 +1177,6 @@ def test_sharing_source_redirections(sharing, monkeypatch, kind):
 
 @pytest.mark.parametrize("removed", [False, True])
 def test_sharing_copy_foreign_child_retained(sharing, windows_copy, monkeypatch, removed):
-    from pathlib import Path
 
     root, source, home, _ = sharing
     (source / "rules").mkdir()

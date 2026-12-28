@@ -3,7 +3,7 @@
 Stored at ``<backup_root>/burn_state.json`` separately from ``settings.json`` so
 polling ticks never rewrite user configuration. Short-lived read-modify-write
 transactions take ``burn_state.lock``, separate from the daemon's lifetime lock
-``burn_autoswitch.lock``.
+``.autoswitch-burn.lock``.
 """
 
 from __future__ import annotations
@@ -20,7 +20,6 @@ from ccswap.settings import atomic_write_json
 STATE_SCHEMA_VERSION = 1
 STATE_FILENAME = "burn_state.json"
 STATE_LOCK_FILENAME = "burn_state.lock"
-DAEMON_LOCK_FILENAME = "burn_autoswitch.lock"
 
 _logger = logging.getLogger("ccswap")
 
@@ -60,10 +59,6 @@ def burn_state_path(backup_root: Path) -> Path:
 
 def burn_lock_path(backup_root: Path) -> Path:
     return Path(backup_root) / STATE_LOCK_FILENAME
-
-
-def burn_daemon_lock_path(backup_root: Path) -> Path:
-    return Path(backup_root) / DAEMON_LOCK_FILENAME
 
 
 def burn_state_lock(backup_root: Path) -> FileLock:

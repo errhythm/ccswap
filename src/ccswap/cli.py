@@ -3245,51 +3245,28 @@ def _main(argv: list[str]) -> None:
         _provider_command(registry.get(argv[0]), argv[1:])
         return
 
-    # `run` and `auto` keep their dedicated pre-dispatch parsers.
-    if argv and argv[0] == "run":
-        _run_command(argv[1:])
-        return  # only reachable in tests where exec/exit is mocked
     if argv and argv[0] in ("rc", "remote-control"):
         _rc_command(argv[0], argv[1:])
         return  # only reachable in tests where exec/exit is mocked
-    if argv and argv[0] == "hub":
-        _hub_command(argv[1:])
-        return
-    if argv and argv[0] == "guard":
-        _guard_command(argv[1:])
-        return
-    if argv and argv[0] == "auto":
-        _auto_command(argv[1:])
-        return  # only reachable in tests where sys.exit is mocked
-    if argv and argv[0] == "burn":
-        _burn_command(argv[1:])
-        return
-    if argv and argv[0] == "config":
-        _config_command(argv[1:])
-        return
-    if argv and argv[0] == "history":
-        _history_command(argv[1:])
-        return
-    if argv and argv[0] == "map":
-        _map_command(argv[1:])
-        return
-    if argv and argv[0] == "unmap":
-        _unmap_command(argv[1:])
-        return
-    if argv and argv[0] == "unclaimed":
-        _unclaimed_command(argv[1:])
-        return
-    if argv and argv[0] == "alias":
-        _alias_command(argv[1:])
-        return
-    if argv and argv[0] == "standby":
-        _standby_command(argv[1:])
-        return
-    if argv and argv[0] == "swap":
-        _swap_command(argv[1:])
-        return
-    if argv and argv[0] == "move":
-        _move_command(argv[1:])
+    # Verbs with their own parser.
+    commands = {
+        "run": _run_command,
+        "auto": _auto_command,
+        "hub": _hub_command,
+        "guard": _guard_command,
+        "burn": _burn_command,
+        "config": _config_command,
+        "history": _history_command,
+        "map": _map_command,
+        "unmap": _unmap_command,
+        "unclaimed": _unclaimed_command,
+        "alias": _alias_command,
+        "standby": _standby_command,
+        "swap": _swap_command,
+        "move": _move_command,
+    }
+    if argv and argv[0] in commands:
+        commands[argv[0]](argv[1:])
         return
 
     # Bare `cswap` in an interactive terminal opens the TUI dashboard (like
