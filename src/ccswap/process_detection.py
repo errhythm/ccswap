@@ -14,6 +14,7 @@ import json
 import logging
 import os
 import platform
+import re
 import subprocess
 import sys
 import time
@@ -349,6 +350,9 @@ def scan_sessions(claude_dir: Path | None = None) -> tuple[list[ClaudeSession], 
       ``.credentials.json``) and account removal, so reading "could not tell"
       as "nobody there" runs them underneath a live instance.
 
+    A cut-off record whose file name gives a dead pid is not counted: nothing
+    is live there, and nothing would ever rewrite the file.
+
     So the count is returned rather than swallowed, and ``list_sessions``
     below is the scan-shaped view that drops it.
 
@@ -412,9 +416,27 @@ def scan_sessions(claude_dir: Path | None = None) -> tuple[list[ClaudeSession], 
             RecursionError,         # pathologically nested JSON in json.loads
             OSError,
         ) as exc:
-            unreadable += 1
+            if not _torn_record_of_dead_process(path, exc):
+                unreadable += 1
             logger.debug("Skipping session file %s: %s", path, exc)
     return sessions, unreadable
+
+
+def _torn_record_of_dead_process(path: Path, exc: Exception) -> bool:
+    """Whether an unparseable record belongs to a process that is gone.
+
+    Claude Code names each record ``<pid>.json``, so a file cut off by a crash
+    still says whose it was. Only for text that is not JSON: a file that could
+    not be read, or JSON of another shape, stays unknown.
+    """
+    if not isinstance(exc, (json.JSONDecodeError, UnicodeDecodeError)):
+        return False
+    if not re.fullmatch(r"[1-9][0-9]{0,9}", path.stem):
+        return False
+    try:
+        return not is_pid_alive(int(path.stem))
+    except (OSError, OverflowError):
+        return False
 
 
 def list_sessions(claude_dir: Path | None = None) -> list[ClaudeSession]:

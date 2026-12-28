@@ -725,6 +725,31 @@ class TestScanSessions:
         destructive step on it permanently."""
         assert scan_sessions(tmp_path) == ([], 0)
 
+    @pytest.mark.parametrize(
+        "name, content, alive, unreadable",
+        [
+            ("4242.json", b"", False, 0),
+            ("4242.json", b'{"pid": 42', False, 0),
+            ("4242.json", b"\xff\xfe", False, 0),
+            ("4242.json", b"", True, 1),
+            ("s1.json", b"", False, 1),
+            ("0.json", b"", False, 1),
+            ("4242.json", b"[]", False, 1),  # JSON of an unknown shape
+        ],
+    )
+    def test_a_cut_off_record_counts_unless_its_process_is_gone(
+        self, tmp_path, name, content, alive, unreadable
+    ):
+        (tmp_path / "sessions").mkdir()
+        (tmp_path / "sessions" / name).write_bytes(content)
+        with patch("ccswap.process_detection.is_pid_alive", return_value=alive):
+            assert scan_sessions(tmp_path) == ([], unreadable)
+
+    def test_an_unopenable_record_of_a_dead_process_still_counts(self, tmp_path):
+        (tmp_path / "sessions" / "4242.json").mkdir(parents=True)
+        with patch("ccswap.process_detection.is_pid_alive", return_value=False):
+            assert scan_sessions(tmp_path) == ([], 1)
+
     def test_record_name_casing_follows_the_platform_like_glob_did(self, tmp_path):
         """The listing used to be `glob("*.json")`, which is case-insensitive
         on Windows and case-sensitive elsewhere; the `iterdir` filter must

@@ -3322,11 +3322,15 @@ class TestFreshening:
         mock_refresh.assert_not_called()
         assert h.active_number() == 1
 
-    @pytest.mark.parametrize("record", [json.dumps({"pid": os.getpid()}), "{ not json"],
-                             ids=["live", "unreadable"])
+    @pytest.mark.parametrize(
+        "record, reason",
+        [(json.dumps({"pid": os.getpid()}), "live-session"),
+         ("{ not json", "unreadable-session")],
+        ids=["live", "unreadable"],
+    )
     @pytest.mark.parametrize("active_pct", [95, 100])
     def test_a_session_record_written_after_the_freshen_blocks_the_switch(
-        self, harness, record, active_pct
+        self, harness, record, reason, active_pct
     ):
         """Caught by the recheck under the state lock, at-limit escapes too."""
         sessions = harness.switcher._session_dir("2", "b@example.com") / "sessions"
@@ -3345,7 +3349,7 @@ class TestFreshening:
 
         assert outcome is TickOutcome.NO_ACTION
         switch_to.assert_not_called()
-        assert ("live-session", "account 2") in [
+        assert (reason, "account 2") in [
             (e.reason, e.detail) for e in harness.events if isinstance(e, NoSwitchEvent)
         ]
 
@@ -3359,7 +3363,7 @@ class TestFreshening:
             for _ in range(2):
                 assert (
                     harness.engine._freshen_target("2", "b@example.com")
-                    == "skip-live-session"
+                    == "skip-unreadable-session"
                 )
         warned = [
             m for m in caplog.messages
@@ -10493,6 +10497,24 @@ class TestSwitchBlockedAlert:
         assert "Account-2" in message
         assert "98%" in message
         assert "in use by a live session" in message
+
+    @pytest.mark.parametrize("alive", [True, False])
+    def test_a_cut_off_session_record_blocks_only_while_its_process_runs(
+        self, temp_home, alive
+    ):
+        h = self._two(temp_home)
+        email = h.switcher._get_sequence_data()["accounts"]["1"]["email"]
+        sessions = h.switcher._session_dir("1", email) / "sessions"
+        sessions.mkdir(parents=True)
+        (sessions / "4242.json").touch()
+        with patch("ccswap.process_detection.is_pid_alive", return_value=alive):
+            outcome = h.tick_with_usage({"1": _usage(10), "2": _usage(98)})
+        if not alive:
+            assert outcome is TickOutcome.SWITCHED
+            return
+        assert outcome is TickOutcome.BLOCKED
+        [event] = self._blocked(h)
+        assert "Account-1 has a session record that cannot be read" in event.human()
 
     def test_same_condition_within_the_hour_notifies_once(self, temp_home):
         h = self._two(temp_home)

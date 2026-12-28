@@ -35,7 +35,8 @@ inside that session signed it in to another account.
 If session records or profile folders can't be read, ccswap can't tell whether
 Claude is running. It refuses profile removal and defers token refresh;
 backup updates preserve the profile's credentials until it is safe to replace
-them. Restore access and retry.
+them. Restore access and retry. A record cut off by a crash doesn't count once
+the process it is named after is gone.
 
 ## Sharing details — MCP servers & chat history
 

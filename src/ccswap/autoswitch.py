@@ -521,6 +521,7 @@ _BLOCKED_REASON_WORDS = {
 
 _CANDIDATE_STATUS_WORDS = {
     "skip-live-session": "is in use by a live session",
+    "skip-unreadable-session": "has a session record that cannot be read",
     "skip-live-login": "is held by the live login",
     "identity-conflict": "holds a different account's login",
     "invalid_grant": "needs logging in again",
@@ -536,7 +537,7 @@ class SwitchBlockedEvent(AutoSwitchEvent):
 
     Sent beside the ``no-switch`` event of the same tick, which only logs.
     ``candidates`` holds one ``"#<number> <status>"`` per other account:
-    a skip reason (``skip-live-session``), ``quarantined``, ``api-key``,
+    a skip reason (such as ``skip-live-session``), ``quarantined``, ``api-key``,
     ``usage-unknown``, or its reading (``88%``).
     """
 
@@ -1460,9 +1461,10 @@ class AutoSwitchEngine:
             log("Refresh-ahead for account %s: %s.", number, status)
         return status
 
-    def _session_blocks_switch(self, number: str, email: str) -> bool:
-        """True when the account has a live `ccswap run` session, or a session
-        record that could not be read.
+    def _session_blocks_switch(self, number: str, email: str) -> str | None:
+        """``"live-session"`` when the account has a live `ccswap run` session,
+        ``"unreadable-session"`` when a session record could not be read, else
+        None.
 
         A live session owns this account's token in its own profile, so making
         it the default login too would put one rotating refresh token in two
@@ -1471,15 +1473,15 @@ class AutoSwitchEngine:
         live. Manual switch_to warns and proceeds; auto skips.
         """
         if self.switcher.live_session_pids_for(number, email):
-            return True
+            return "live-session"
         session_dir = self.switcher._session_dir(number, email)
         warned = f"sessions:{session_dir}"
         if self.switcher.session_profile_quiescent_for(number, email):
             self._slot_warned.discard(warned)
-            return False
+            return None
         if warned not in self._slot_warned:
-            # Only this line tells the user why the account sits out. The
-            # record is Claude Code's, so ccswap does not delete it.
+            # Only this line names the folder. The record is Claude Code's,
+            # so ccswap does not delete it.
             self._slot_warned.add(warned)
             _logger.warning(
                 "Account-%s (%s): a session record in %s could not be read, so "
@@ -1488,7 +1490,7 @@ class AutoSwitchEngine:
                 "read or is removed",
                 number, email, session_dir / "sessions",
             )
-        return True
+        return "unreadable-session"
 
     def _freshen_target(self, number: str, email: str) -> str:
         """Ensure a candidate's stored token outlives Claude Code's 5-min
@@ -1497,8 +1499,8 @@ class AutoSwitchEngine:
         Returns ``"ok"``, ``"invalid_grant"`` (dead lineage — quarantine),
         ``"identity-conflict"`` (alive but authenticates as a different
         account — quarantine, do not activate), ``"transient"`` (network
-        trouble — try again next tick), ``"skip-live-session"`` (also when a
-        session record could not be read) or ``"skip-live-login"`` (the live
+        trouble — try again next tick), ``"skip-live-session"``,
+        ``"skip-unreadable-session"`` or ``"skip-live-login"`` (the live
         login already holds this slot's grant). Only ever touches the slot's *backup* store; the active
         credential belongs to Claude Code.
         """
@@ -1507,8 +1509,8 @@ class AutoSwitchEngine:
             return "ok"  # API keys don't expire/refresh
         # Before the refresh below: a live session may already have rotated
         # past the stored grant that a freshen would consume.
-        if self._session_blocks_switch(number, email):
-            return "skip-live-session"
+        if blocked := self._session_blocks_switch(number, email):
+            return f"skip-{blocked}"
         creds = self.switcher.read_account_credentials(number, email)
         if not creds:
             return "transient"
@@ -2767,7 +2769,9 @@ class AutoSwitchEngine:
                 ) < _SYSTEMIC_STATUSES.index(systemic):
                     systemic = status
                 continue
-            if status in ("skip-live-session", "skip-live-login"):
+            if status in (
+                "skip-live-session", "skip-unreadable-session", "skip-live-login"
+            ):
                 skipped.append(f"#{num} {status}")
                 continue
             try:
@@ -3928,10 +3932,10 @@ class AutoSwitchEngine:
             # `_freshen_target` looked outside the lock.
             if (
                 self.switcher.account_kind_for(number) != "api_key"
-                and self._session_blocks_switch(number, email)
+                and (blocked := self._session_blocks_switch(number, email))
             ):
                 self._emit(
-                    NoSwitchEvent(reason="live-session", detail=f"account {number}")
+                    NoSwitchEvent(reason=blocked, detail=f"account {number}")
                 )
                 return TickOutcome.NO_ACTION
 

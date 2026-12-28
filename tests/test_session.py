@@ -378,7 +378,7 @@ class TestHelpers:
         """A dead PID and an unreadable record both yield zero live sessions.
         Only the first is evidence that nothing is running."""
         (tmp_path / "sessions").mkdir(parents=True, exist_ok=True)
-        (tmp_path / "sessions" / "9999.json").write_text(
+        (tmp_path / "sessions" / f"{os.getpid()}.json").write_text(
             "not json{{{", encoding="utf-8"
         )
 
@@ -629,7 +629,7 @@ class TestBootstrap:
             seeded_switcher.backup_dir, ACCOUNT_NUM, ACCOUNT_EMAIL
         )
         (session_dir / "sessions").mkdir(parents=True)
-        (session_dir / "sessions" / "4242.json").write_text("{")
+        (session_dir / "sessions" / f"{os.getpid()}.json").write_text("{")
         creds = session_dir / ".credentials.json"
         creds.write_text("the login made in the session")
         config = session_dir / ".claude.json"
@@ -4150,7 +4150,7 @@ class TestHistoryMergeSharesTheDestination:
             history_setup, "-home-user-app/aaa.jsonl", OLDER, NEWER
         )
         (source / "sessions").mkdir()
-        (source / "sessions" / "4242.json").write_text("{not json")
+        (source / "sessions" / f"{os.getpid()}.json").write_text("{not json")
 
         mgr._sync_sharing(session_dir, share=True, share_history=True)
 
