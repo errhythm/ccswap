@@ -9888,6 +9888,18 @@ class TestProvenanceGuard:
             temp_home, sample_sequence_data, old, new, unreadable=unreadable,
         ) == ((old, 1) if unreadable else (new, 0))
 
+    def test_a_new_api_key_is_not_backed_up_when_the_roster_names_another_slot(
+        self, temp_home, mock_claude_config, sample_sequence_data,
+    ):
+        """~/.claude.json names slot 1 but slot 3 was switched to last, so
+        the key can be slot 3's."""
+        sample_sequence_data["accounts"]["1"]["kind"] = "api_key"
+        sample_sequence_data["activeAccountNumber"] = 3
+        old = "sk-ant-api03-old"
+        assert self._switch_offline(
+            temp_home, sample_sequence_data, old, "sk-ant-api03-new",
+        ) == (old, 1)
+
     def test_an_answer_about_other_bytes_does_not_fill_in_the_slots_uuid(
         self, temp_home, mock_claude_config, sample_sequence_data,
     ):

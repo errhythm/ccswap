@@ -9120,13 +9120,16 @@ class ClaudeAccountSwitcher:
         ):
             if not looks_like_api_key(original_creds):
                 return ("api-key-mismatch", None)
-            if kind == "unresolved" and not any(
+            if kind == "unresolved" and current_account == str(
+                data.get("activeAccountNumber")
+            ) and not any(
                 self._read_account_credentials_ex(num, acct.get("email", ""))[1]
                 for num, acct in data["accounts"].items()
                 if num != current_account
             ):
-                # A key has nothing to look up. Every other slot was read and
-                # none stores it, so it is this slot's new key.
+                # A key has nothing to look up. The config and the roster both
+                # name this slot, and every other slot was read and does not
+                # store it, so it is this slot's new key.
                 return ("own-rotated", None)
         return (kind, foreign_slot)
 
