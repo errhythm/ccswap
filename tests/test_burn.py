@@ -887,6 +887,14 @@ class TestCachedDiskReadersAndCoordinator:
             if c1._engine_lock is not None:
                 c1._engine_lock.release()
 
+    def test_a_closed_output_ends_the_burn_loop(self, tmp_path, monkeypatch):
+        def closed(_event):
+            raise BrokenPipeError
+
+        monkeypatch.setattr("ccswap.burn_runner.run_burn_once", MagicMock(side_effect=ValueError))
+        engine = BurnCoordinator(tmp_path, AutoSwitchSettings(interval_seconds=60), closed)
+        assert engine.run_loop() == 0
+
     def test_unpolled_burn_providers_warns_when_polling_off(self):
         burn = BurnSettings(enabled=True, peers=_peers())
         assert unpolled_burn_providers(burn, AutoSwitchSettings(antigravity=False, codex_auto=False)) == ("agy", "codex")

@@ -5,6 +5,7 @@ from __future__ import annotations
 import base64
 import json
 import os
+import socket
 import sys
 import time
 import urllib.error
@@ -29,7 +30,11 @@ from ccswap.exceptions import (
 from ccswap.usage_store import FetchRecord, UsageEntry, UsageStore
 from ccswap.macos_keychain import KeychainError
 from ccswap.models import Platform, normalize_alias
-from ccswap.paths import get_backup_root, get_credentials_path
+from ccswap.paths import (
+    get_backup_root,
+    get_credentials_path,
+    get_global_config_path,
+)
 from ccswap.session import mark_session_stale
 from ccswap.settings import set_setting, settings_path
 from ccswap.credentials import ActiveCredentials
@@ -4080,6 +4085,37 @@ class TestActiveAccountRefresh:
         write_backup.assert_not_called()
         mock_fetch.assert_not_called()
 
+    @pytest.mark.parametrize(
+        "failure, expected",
+        [
+            (urllib.error.URLError(ConnectionRefusedError()), "network"),
+            (urllib.error.URLError(socket.gaierror()), "network"),
+            (urllib.error.URLError(TimeoutError()), "refresh-failed"),
+            (TimeoutError(), "refresh-failed"),
+        ],
+    )
+    def test_the_active_refresh_keeps_a_never_sent_failure_as_network(
+        self, temp_home: Path, mock_claude_config: Path,
+        sample_sequence_data: dict, failure, expected,
+    ):
+        """A POST that never left the machine says the network is down, not
+        that the token is dead; a failure that may have reached the server
+        stays the generic refresh failure."""
+        switcher = self._switcher(sample_sequence_data)
+
+        with patch.object(switcher, "_read_credentials", return_value=self._EXPIRED), \
+             patch.object(
+                 switcher, "_read_account_credentials", return_value=self._EXPIRED
+             ), \
+             patch.object(switcher, "_write_credentials"), \
+             patch.object(switcher, "_write_account_credentials"), \
+             patch("ccswap.oauth.urllib.request.urlopen", side_effect=failure):
+            result = switcher._fetch_active_usage(
+                "1", "test@example.com", self._EXPIRED
+            )
+
+        assert result.error == expected
+
 
 @pytest.mark.usefixtures("locked_reads_follow_the_stand_in")
 class TestRefreshActiveAhead:
@@ -7191,6 +7227,40 @@ class TestSwitchSkipsBrokenSlots:
             data["activeAccountNumber"] = num
         s._write_json(s.sequence_file, data)
 
+    def test_a_switch_onto_the_current_slot_rewrites_its_torn_config(
+        self, temp_home: Path,
+    ):
+        s = self._setup(temp_home)
+        self._seed(s, 1, "a@example.com")
+        get_credentials_path().write_text(
+            s._read_account_credentials("1", "a@example.com")
+        )
+        get_global_config_path().write_text(json.dumps({"oauthAccount": {
+            "emailAddress": "a@example.com", "accountUuid": "uuid-1",
+        }}))
+        s._write_account_config("1", "a@example.com", "{torn")
+
+        s._perform_switch("1", emit_output=False)
+
+        assert json.loads(s._read_account_config("1", "a@example.com"))
+
+    def test_a_missing_login_is_named_before_a_torn_config(
+        self, temp_home: Path,
+    ):
+        s = self._setup(temp_home)
+        self._seed(s, 1, "a@example.com")
+        self._seed(s, 2, "b@example.com", creds=False)
+        get_credentials_path().write_text(
+            s._read_account_credentials("1", "a@example.com")
+        )
+        get_global_config_path().write_text(json.dumps({"oauthAccount": {
+            "emailAddress": "a@example.com", "accountUuid": "uuid-1",
+        }}))
+        s._write_account_config("2", "b@example.com", "{torn")
+
+        with pytest.raises(SwitchError, match="has no stored credentials"):
+            s._perform_switch("2", emit_output=False)
+
     def test_account_is_switchable_helper(self, temp_home: Path):
         s = self._setup(temp_home)
         self._seed(s, 1, "a@example.com")
@@ -9155,18 +9225,23 @@ class TestProvenanceGuard:
             for w in op["warnings"]
         )
 
+    @pytest.mark.parametrize("stored", [
+        json.dumps({
+            "mcpOAuth": {"some-server|abc123": {"serverName": "some-server"}},
+        }),
+        "",
+    ], ids=["mcp-only", "empty"])
     def test_backup_holding_no_login_is_still_advanced(
-        self, temp_home, mock_claude_config, sample_sequence_data,
+        self, temp_home, mock_claude_config, sample_sequence_data, stored,
     ):
         """The other side of that rule: a backup with no login in it (the
-        MCP-only blob #383's overwrite leaves behind) has nothing to lose."""
+        MCP-only blob #383's overwrite leaves behind, or nothing at all) has
+        nothing to lose."""
         switcher, creds_store, configs_store = self._setup_two_accounts(
             temp_home, sample_sequence_data,
         )
         creds_store[("1", "test@example.com")] = self._A1_BACKUP
-        creds_store[("2", "account2@example.com")] = json.dumps({
-            "mcpOAuth": {"some-server|abc123": {"serverName": "some-server"}},
-        })
+        creds_store[("2", "account2@example.com")] = stored
         live = self._oauth("sk-2-live", "rt-2-live", 2_000)
         live_state = {"creds": live}
         patches = self._install_store_patches(

@@ -7,6 +7,7 @@ import gc
 import ipaddress
 import json
 import os
+import signal
 import socket
 import subprocess
 import sys
@@ -816,6 +817,15 @@ def _unreachable_urlopen(*args, **kwargs):
 
 
 urllib.request.urlopen = _unreachable_urlopen
+
+
+@pytest.fixture(autouse=True)
+def _restore_signal_handlers():
+    """``ccswap auto`` run in this process leaves its handlers behind."""
+    saved = {s: signal.getsignal(s) for s in (signal.SIGINT, signal.SIGTERM)}
+    yield
+    for signum, handler in saved.items():
+        signal.signal(signum, handler)
 
 
 @pytest.fixture(autouse=True)

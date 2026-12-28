@@ -2751,6 +2751,53 @@ class TestAutoScreen:
             summary = app.screen.query_one("#auto-summary", Static).render().plain
             assert "7d 80%" in summary and "98" not in summary
 
+    async def test_summary_leads_with_the_snapshot_age(self, tmp_path, fake_engine):
+        """At 80 columns the header has no room for the note."""
+        from textual.widgets import Static
+
+        fake = FakeSwitcher([make_account(1, active=True), make_account(2)], tmp_path)
+        app = make_app(fake)
+        async with app.run_test(size=(80, 40)) as pilot:
+            await self._open(pilot)
+            await settle(pilot)
+            summary = app.screen.query_one("#auto-summary", Static)
+            assert "snapshot" not in summary.render().plain
+            app.snapshots = {
+                **app.snapshots,
+                "claude": dataclasses.replace(
+                    snap_of(app), taken_at=time.time() - app.SNAPSHOT_AGE_NOTE_S - 1.0
+                ),
+            }
+            app._update_refresh_status()
+            await pilot.pause()
+            assert summary.render().plain.startswith(
+                "Claude Code snapshot 1m ago · auto-switch"
+            )
+
+    async def test_candidates_show_the_spend_of_a_budget_only_account(
+        self, tmp_path, fake_engine
+    ):
+        from textual.widgets import Static
+
+        spend = {"used": 95.0, "limit": 100.0, "pct": 95.0, "currency": "USD"}
+        fake = FakeSwitcher(
+            [
+                make_account(1, active=True),
+                make_account(2, entry=make_entry(None, None, spend=spend)),
+                make_account(3, entry=make_entry(42.0, 10.0, spend=spend)),
+            ],
+            tmp_path,
+        )
+        app = make_app(fake)
+        async with app.run_test(size=(100, 40)) as pilot:
+            await self._open(pilot)
+            await settle(pilot)
+            plain = app.screen.query_one("#candidates", Static).render().plain
+            rows = plain.splitlines()[1:]
+            # Ranked last, as an account without a usage window is.
+            assert "user3@example.com" in rows[0] and "$$" not in rows[0]
+            assert rows[1].endswith("user2@example.com  $$ 95%")
+
     async def test_candidates_ranked_by_headroom(self, tmp_path, fake_engine):
         fake = FakeSwitcher(
             [
