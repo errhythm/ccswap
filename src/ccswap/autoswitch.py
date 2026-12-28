@@ -1138,12 +1138,29 @@ def _stopped_event() -> NoSwitchEvent:
     )
 
 
+def _deliver(engine, event: AutoSwitchEvent) -> None:
+    """Hand ``event`` to the engine's consumer, whose errors end no tick.
+
+    A broken pipe means the consumer is gone. It is recorded rather than
+    raised: ``--once`` must keep its 0/1/2/3 exit codes, and only ``run_loop``
+    reads the flag. The wake ends the sleep this emit was made in.
+    """
+    try:
+        engine.on_event(event)
+    except Exception as exc:
+        if isinstance(exc, BrokenPipeError):
+            engine._consumer_gone = True
+            engine._wake.set()
+        _logger.warning("auto-switch event consumer raised: %s", exc)
+
+
 class AutoSwitchEngine:
     """Threshold-policy auto-switcher over a :class:`ClaudeAccountSwitcher`.
 
-    ``on_event`` receives every :class:`AutoSwitchEvent`; exceptions it raises
-    are not caught (a broken frontend should fail loudly in tests). ``clock``
-    is wall time (persisted cooldown timestamps must survive processes).
+    ``on_event`` receives every :class:`AutoSwitchEvent`. An ``Exception`` it
+    raises is logged and dropped, so a broken frontend cannot fail a tick, and
+    a ``BrokenPipeError`` also ends ``run_loop``. ``clock`` is wall time
+    (persisted cooldown timestamps must survive processes).
     """
 
     def __init__(
@@ -4094,7 +4111,7 @@ class AutoSwitchEngine:
         return datetime.fromtimestamp(earliest, tz=timezone.utc)
 
     def _emit(self, event: AutoSwitchEvent) -> None:
-        self.on_event(event)
+        _deliver(self, event)
         if self._notifier is not None:
             self._notifier.handle(event)
 
@@ -4339,6 +4356,7 @@ class AutoSwitchEngine:
                 self._engine_lock = None
 
     _engine_lock: FileLock | None = None
+    _consumer_gone = False  # set by `_deliver`
 
     def claim(self) -> None:
         """Take the provider's engine lock now (:func:`hold_engine_lock`), so a
@@ -4355,7 +4373,7 @@ class AutoSwitchEngine:
             # timeout is then never lost — the tick right after this clear
             # already sees whatever settings that wake announced.
             self._wake.clear()
-            if self._stop.is_set():
+            if self._stop.is_set() or self._consumer_gone:
                 return 0
             try:
                 outcome = self.tick()

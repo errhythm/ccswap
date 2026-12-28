@@ -2,11 +2,13 @@
 
 from __future__ import annotations
 
+import contextlib
 import json
 import os
 import subprocess
 import sys
 import textwrap
+import time
 from pathlib import Path
 from unittest.mock import MagicMock, patch
 
@@ -18,6 +20,7 @@ from ccswap.credentials import ActiveCredentials
 from ccswap.printer import warning
 from ccswap.settings import set_setting
 from ccswap.switcher import ClaudeAccountSwitcher
+from tests.test_autoswitch import EngineHarness, _entry_for, _usage
 
 # src layout: ensure subprocess can find ccswap
 _SRC_DIR = str(Path(__file__).resolve().parent.parent / "src")
@@ -1402,6 +1405,13 @@ class TestJsonOutputCli:
         assert captured.err == ""  # nothing on stderr in JSON mode
 
 
+def _closed_pipe():
+    """A text stream on a pipe nobody reads, line-buffered like stderr."""
+    read_fd, write_fd = os.pipe()
+    os.close(read_fd)
+    return os.fdopen(write_fd, "w", buffering=1)
+
+
 class TestAutoCommand:
     """`cswap auto` pre-dispatch: parsing, settings merge, exit codes, JSONL."""
 
@@ -1432,7 +1442,8 @@ class TestAutoCommand:
             pass
 
     @pytest.fixture(autouse=True)
-    def _fresh_fake(self):
+    def _fresh_fake(self, monkeypatch):
+        monkeypatch.setattr(os, "geteuid", lambda: 1000, raising=False)
         self.FakeEngine.instances = []
         self.FakeEngine.tick_outcome = None
 
@@ -1461,6 +1472,67 @@ class TestAutoCommand:
 
         self.FakeEngine.tick_outcome = TickOutcome.BLOCKED
         assert self._run(["--once"], temp_home) == 3
+
+    @pytest.mark.parametrize(
+        "argv, code",
+        [(["--once", "--json"], 2), ([], 0)],
+        ids=["once", "loop"],
+    )
+    def test_closed_output_pipes_keep_the_exit_code(
+        self, temp_home, monkeypatch, argv, code
+    ):
+        from ccswap.autoswitch import NoSwitchEvent, TickOutcome
+
+        def emit(engine):
+            # The engine drops its consumer's error; the text stays buffered.
+            with contextlib.suppress(OSError):
+                engine.on_event(NoSwitchEvent(reason="below-threshold"))
+
+        def tick(engine):
+            emit(engine)
+            return TickOutcome.NO_ACTION
+
+        def run_loop(engine):
+            emit(engine)
+            return 0
+
+        monkeypatch.setattr(self.FakeEngine, "tick", tick)
+        monkeypatch.setattr(self.FakeEngine, "run_loop", run_loop)
+        with _closed_pipe() as stdout, _closed_pipe() as stderr:
+            monkeypatch.setattr(sys, "stdout", stdout)
+            monkeypatch.setattr(sys, "stderr", stderr)
+            assert self._run(argv, temp_home) == code
+            stdout.flush()  # Python does this again at exit
+            stderr.flush()
+
+    def test_ctrl_c_with_a_closed_stdout_pipe_exits_130(
+        self, temp_home, monkeypatch
+    ):
+        def run_loop(engine):
+            raise KeyboardInterrupt
+
+        monkeypatch.setattr(self.FakeEngine, "run_loop", run_loop)
+        with _closed_pipe() as stdout:
+            monkeypatch.setattr(sys, "stdout", stdout)
+            assert self._run([], temp_home) == 130
+            stdout.flush()
+
+    @pytest.mark.parametrize(
+        "argv", [["--once", "--json"], ["--once"]], ids=["once-json", "once"]
+    )
+    def test_switcher_error_with_closed_output_pipes_exits_1(
+        self, temp_home, monkeypatch, argv
+    ):
+        from ccswap.exceptions import ConfigError
+
+        with _closed_pipe() as stdout, _closed_pipe() as stderr:
+            monkeypatch.setattr(sys, "stdout", stdout)
+            monkeypatch.setattr(sys, "stderr", stderr)
+            with patch("ccswap.cli.ClaudeAccountSwitcher",
+                       side_effect=ConfigError("nope")):
+                assert self._run(argv, temp_home) == 1
+            stdout.flush()  # Python does this again at exit
+            stderr.flush()
 
     def test_loop_mode_returns_loop_exit(self, temp_home):
         assert self._run([], temp_home) == 0
@@ -2082,6 +2154,374 @@ class TestUnclaimedCommand:
              patch.object(sys, "argv", ["claude-swap", "unclaimed", "--purge", "x"]):
             cli.main()
         fn.assert_called_once_with(["--purge", "x"])
+
+
+class TestAutoSignals:
+    """Ctrl-C and SIGTERM let `ccswap auto` finish a switch it has begun."""
+
+    def test_ctrl_c_stops_the_engine_the_way_the_banner_promises(
+        self, temp_home
+    ):
+        """The banner says "Ctrl-C to stop", so SIGINT must be handled.
+
+        `KeyboardInterrupt` is a `BaseException`, so neither `except
+        ClaudeSwitchError` nor `except Exception` in `tick()` catches it. Unhandled
+        it propagates out of `_perform` between `switch_to` and the state write:
+        the account IS switched, `lastSwitchAt` is not recorded, and the next
+        engine sees no cooldown.
+
+        Asserts the HANDLER is installed rather than simulating delivery;
+        `stop()`'s own behaviour is covered on the engine side.
+        """
+        import signal as signal_mod
+
+        installed = {}
+
+        def record(sig, handler):
+            installed[sig] = handler
+
+        stopped = []
+
+        class _Engine:
+            dry_run = False
+
+            def claim(self):
+                pass
+
+            def stop(self):
+                stopped.append(True)
+
+            def run_loop(self):
+                return 0
+
+        with patch.object(signal_mod, "signal", record), \
+                patch("ccswap.autoswitch.AutoSwitchEngine",
+                      return_value=_Engine()), \
+                patch.object(sys, "argv", ["claude-swap", "auto"]):
+            with pytest.raises(SystemExit):
+                cli.main()
+
+        assert signal_mod.SIGINT in installed, (
+            f"handlers installed for {sorted(s.name for s in installed)}, the "
+            "banner tells the user Ctrl-C stops it and nothing handles SIGINT"
+        )
+        installed[signal_mod.SIGINT]()
+        installed[signal_mod.SIGTERM]()
+        assert len(stopped) == 2, "a handler does not stop the engine"
+
+    def test_a_second_ctrl_c_aborts_rather_than_doing_nothing(
+        self, temp_home
+    ):
+        """One Ctrl-C asks; a second must be able to insist.
+
+        `stop()` is idempotent, so a second call does nothing. The handler
+        restores the default, so a second signal raises KeyboardInterrupt.
+        """
+        import signal as signal_mod
+
+        installed = {}
+
+        def record(sig, handler):
+            installed[sig] = handler
+
+        class _Engine:
+            dry_run = False
+
+            def claim(self):
+                pass
+
+            def stop(self):
+                pass
+
+            def run_loop(self):
+                return 0
+
+        with patch.object(signal_mod, "signal", record), \
+                patch("ccswap.autoswitch.AutoSwitchEngine",
+                      return_value=_Engine()), \
+                patch.object(sys, "argv", ["claude-swap", "auto"]):
+            with pytest.raises(SystemExit):
+                cli.main()
+            # Delivered INSIDE the patch, so the handler's own re-install is
+            # recorded here instead of touching the test process's signals.
+            installed[signal_mod.SIGINT]()
+
+        assert installed[signal_mod.SIGINT] is signal_mod.default_int_handler, (
+            "after the first Ctrl-C the handler is still the engine's stop(), "
+            "which is a no-op the second time, so a second Ctrl-C cannot abort "
+            "the check"
+        )
+
+    @pytest.mark.parametrize(
+        "name, said", [("SIGINT", True), ("SIGTERM", False)], ids=["sigint", "sigterm"]
+    )
+    def test_one_signal_ends_the_loop_and_only_ctrl_c_says_so(
+        self, temp_home, capsys, name, said
+    ):
+        import signal as signal_mod
+
+        installed = {}
+
+        class _Engine:
+            dry_run = False
+
+            def claim(self):
+                pass
+
+            def stop(self):
+                pass
+
+            def run_loop(self):
+                installed[getattr(signal_mod, name)]()
+                return 0
+
+        with patch.object(signal_mod, "signal", installed.__setitem__), \
+                patch("ccswap.autoswitch.AutoSwitchEngine",
+                      return_value=_Engine()), \
+                patch.object(sys, "argv", ["claude-swap", "auto"]):
+            with pytest.raises(SystemExit) as excinfo:
+                cli.main()
+
+        assert excinfo.value.code == 0
+        assert ("Auto-switch stopped" in capsys.readouterr().out) == said
+
+    def test_one_ctrl_c_under_json_keeps_stdout_json_lines(
+        self, temp_home, capsys
+    ):
+        import signal as signal_mod
+
+        from ccswap.autoswitch import ConfigWarningEvent
+
+        installed = {}
+
+        class _Engine:
+            dry_run = False
+
+            def claim(self):
+                pass
+
+            def __init__(self, switcher, settings, on_event, **kwargs):
+                self.on_event = on_event
+
+            def stop(self):
+                pass
+
+            def run_loop(self):
+                self.on_event(ConfigWarningEvent(message="x"))
+                installed[signal_mod.SIGINT]()
+                return 0
+
+        with patch.object(signal_mod, "signal", installed.__setitem__), \
+                patch("ccswap.autoswitch.AutoSwitchEngine", _Engine), \
+                patch.object(sys, "argv", ["claude-swap", "auto", "--json"]):
+            with pytest.raises(SystemExit) as excinfo:
+                cli.main()
+
+        assert excinfo.value.code == 0
+        out, err = capsys.readouterr()
+        kinds = [json.loads(line)["event"] for line in out.splitlines()]
+        assert kinds == ["config-warning"]
+        assert "Auto-switch stopped" in err
+
+    def test_one_ctrl_c_with_a_closed_stdout_pipe_exits_0(
+        self, temp_home, monkeypatch
+    ):
+        import signal as signal_mod
+
+        from ccswap.autoswitch import AutoSwitchEngine
+
+        tick = AutoSwitchEngine.tick
+
+        def interrupted_tick(engine):
+            signal_mod.raise_signal(signal_mod.SIGINT)
+            return tick(engine)
+
+        # The real engine: its loop has to end with the reader gone as well.
+        monkeypatch.setattr(AutoSwitchEngine, "tick", interrupted_tick)
+        with _closed_pipe() as stdout:
+            monkeypatch.setattr(sys, "stdout", stdout)
+            with patch.object(sys, "argv", ["claude-swap", "auto"]):
+                with pytest.raises(SystemExit) as excinfo:
+                    cli.main()
+            stdout.flush()  # Python does this again at exit
+
+        assert excinfo.value.code == 0
+
+    def test_once_is_interruptible_too(self, temp_home):
+        """The handlers are installed before `--once` ticks.
+
+        `--once` takes the same `_perform` path, so a Ctrl-C between
+        `switch_to` and the state write would leave the account switched with
+        no `lastSwitchAt`. Cron runs it, and a cron wrapper's timeout kills
+        with SIGTERM.
+
+        Asserts the handlers are in place WHEN THE TICK RUNS: installing them
+        after the tick would satisfy a weaker assert and close nothing.
+        """
+        import signal as signal_mod
+
+        installed = {}
+        at_tick = {}
+
+        def record(sig, handler):
+            installed[sig] = handler
+
+        class _Engine:
+            dry_run = False
+
+            def claim(self):
+                pass
+
+            def stop(self):
+                pass
+
+            def tick(self):
+                at_tick.update(installed)
+                from ccswap.autoswitch import TickOutcome
+
+                return TickOutcome.NO_ACTION
+
+        with patch.object(signal_mod, "signal", record), \
+                patch("ccswap.autoswitch.AutoSwitchEngine",
+                      return_value=_Engine()), \
+                patch.object(sys, "argv", ["claude-swap", "auto", "--once"]):
+            with pytest.raises(SystemExit):
+                cli.main()
+
+        missing = {signal_mod.SIGINT, signal_mod.SIGTERM} - set(at_tick)
+        assert not missing, (
+            f"`--once` ran its tick with {sorted(s.name for s in missing)} "
+            "unhandled, a signal there leaves the account switched and "
+            "lastSwitchAt unwritten"
+        )
+
+    @pytest.mark.parametrize(
+        "name, code", [("SIGINT", 130), ("SIGTERM", 143)], ids=["sigint", "sigterm"]
+    )
+    def test_once_stopped_by_a_signal_does_not_exit_no_action(
+        self, temp_home, monkeypatch, capsys, name, code
+    ):
+        import signal as signal_mod
+
+        from ccswap.autoswitch import AutoSwitchEngine
+
+        tick = AutoSwitchEngine.tick
+
+        def signalled_tick(engine):
+            signal_mod.raise_signal(getattr(signal_mod, name))
+            return tick(engine)
+
+        monkeypatch.setattr(AutoSwitchEngine, "tick", signalled_tick)
+        with patch.object(sys, "argv", ["claude-swap", "auto", "--once", "--json"]):
+            with pytest.raises(SystemExit) as excinfo:
+                cli.main()
+
+        assert json.loads(capsys.readouterr().out)["reason"] == "engine-stopped"
+        assert excinfo.value.code == code
+
+    @pytest.mark.parametrize(
+        "flags, code", [(["--once"], 130), ([], 0)], ids=["once", "loop"]
+    )
+    def test_codex_auto_finishes_the_check_too(self, temp_home, monkeypatch, flags, code):
+        import signal as signal_mod
+
+        from ccswap.autoswitch import TickOutcome
+        from ccswap.codex_autoswitch import CodexAutoSwitchEngine
+
+        finished = []
+
+        def signalled_tick(engine):
+            signal_mod.raise_signal(signal_mod.SIGINT)
+            finished.append(engine._stop.is_set())
+            return TickOutcome.NO_ACTION
+
+        monkeypatch.setattr(CodexAutoSwitchEngine, "tick", signalled_tick)
+        monkeypatch.setattr(sys, "argv", ["ccswap", "codex", "auto", *flags])
+        with pytest.raises(SystemExit) as excinfo:
+            cli.main()
+        assert excinfo.value.code == code
+        assert finished == [True]
+
+    def _about_to_switch(self, temp_home, monkeypatch):
+        """A harness whose next `ccswap auto` check switches from 1 to 2, and a
+        list whose sum moves ``time.monotonic`` forward."""
+        clock = time.monotonic
+        later = []
+        monkeypatch.setattr(time, "monotonic", lambda: clock() + sum(later))
+        harness = EngineHarness(temp_home)
+        harness.seed(1, "a@example.com")
+        harness.seed(2, "b@example.com")
+        harness.make_live("a@example.com", 1)
+        entries = {
+            num: _entry_for(_usage(pct), time.time())
+            for num, pct in (("1", 95), ("2", 5))
+        }
+        monkeypatch.setattr(
+            harness.switcher, "usage_entries_by_account", lambda **_: entries
+        )
+        monkeypatch.setattr(cli, "ClaudeAccountSwitcher", lambda **_: harness.switcher)
+        return harness, later
+
+    @pytest.mark.parametrize(
+        "names",
+        [["SIGINT"], ["SIGTERM", "SIGTERM"]],
+        ids=["sigint", "sigterm-twice-within-a-second"],
+    )
+    def test_once_signalled_during_the_switch_records_it_and_exits_0(
+        self, temp_home, monkeypatch, names
+    ):
+        import signal as signal_mod
+
+        harness, later = self._about_to_switch(temp_home, monkeypatch)
+        switch_to = harness.switcher.switch_to
+
+        def signalled_switch(*args, **kwargs):
+            for name in names:
+                signal_mod.raise_signal(getattr(signal_mod, name))
+                later.append(0.8)
+            return switch_to(*args, **kwargs)
+
+        monkeypatch.setattr(harness.switcher, "switch_to", signalled_switch)
+        with patch.object(sys, "argv", ["claude-swap", "auto", "--once", "--json"]):
+            with pytest.raises(SystemExit) as excinfo:
+                cli.main()
+
+        assert excinfo.value.code == 0
+        assert harness.state()["lastSwitchTo"] == "2"
+        assert "lastSwitchAt" in harness.state()
+
+    @pytest.mark.parametrize("flags", [["--once"], []], ids=["once", "loop"])
+    @pytest.mark.parametrize(
+        "name, code", [("SIGINT", 130), ("SIGTERM", 143)], ids=["sigint", "sigterm"]
+    )
+    def test_a_second_signal_aborts_the_check(
+        self, temp_home, monkeypatch, capsys, name, code, flags
+    ):
+        import signal as signal_mod
+
+        signum = getattr(signal_mod, name)
+        harness, later = self._about_to_switch(temp_home, monkeypatch)
+        unwound = []
+
+        def stuck_switch(*args, **kwargs):
+            signal_mod.raise_signal(signum)
+            later.append(1.1)
+            try:
+                signal_mod.raise_signal(signum)
+            finally:
+                if name == "SIGTERM":
+                    # The abort's own duplicate must not cut the unwinding short.
+                    signal_mod.raise_signal(signum)
+                    unwound.append(True)
+
+        monkeypatch.setattr(harness.switcher, "switch_to", stuck_switch)
+        with patch.object(sys, "argv", ["claude-swap", "auto", "--json", *flags]):
+            with pytest.raises(SystemExit) as excinfo:
+                cli.main()
+
+        assert excinfo.value.code == code
+        assert "Auto-switch stopped" in capsys.readouterr().err
+        assert bool(unwound) == (name == "SIGTERM")
 
 
 class TestMapCommand:

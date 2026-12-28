@@ -7,6 +7,7 @@ import threading
 import time
 from collections.abc import Callable, Iterable
 from dataclasses import dataclass, replace
+from functools import partial
 from pathlib import Path
 from typing import Any, ClassVar
 
@@ -15,6 +16,7 @@ from ccswap.autoswitch import (
     ErrorEvent,
     QuotaDisplay,
     TickOutcome,
+    _deliver,
     hold_engine_lock,
 )
 from ccswap.burn import evaluate_burn, read_cached_snapshots
@@ -197,6 +199,7 @@ class BurnCoordinator:
     """Side-engine loop wired into ``ccswap auto`` (separate lifetime and state locks)."""
 
     PROVIDER = "burn"
+    _consumer_gone = False  # set by `_deliver`
 
     def __init__(
         self,
@@ -234,14 +237,14 @@ class BurnCoordinator:
                 dry_run=self.dry_run,
                 fetch=False,
                 notifier=self._notifier,
-                on_event=self.on_event,
+                on_event=partial(_deliver, self),
             )
             if result.wrote or result.decision.switched:
                 return TickOutcome.SWITCHED
             return TickOutcome.NO_ACTION
         except Exception as exc:
             _logger.warning("burn coordinator tick failed: %s", exc)
-            self.on_event(ErrorEvent(message=f"Burn router error: {exc}", transient=True))
+            _deliver(self, ErrorEvent(message=f"Burn router error: {exc}", transient=True))
             return TickOutcome.ERROR
 
     def run_loop(self) -> int:
@@ -249,7 +252,7 @@ class BurnCoordinator:
         try:
             while True:
                 self._wake.clear()
-                if self._stop.is_set():
+                if self._stop.is_set() or self._consumer_gone:
                     return 0
                 self.tick()
                 self._wake.wait(self.settings.interval_seconds)

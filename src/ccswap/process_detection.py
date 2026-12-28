@@ -128,6 +128,7 @@ def _ps(pid: int, *columns: str) -> str | None:
             text=True,
             timeout=5,
             env={**os.environ, "LC_ALL": "C", "TZ": "UTC"},
+            rerun_if_signalled=True,
         )
     except (OSError, subprocess.TimeoutExpired):
         return None

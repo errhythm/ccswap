@@ -29,6 +29,7 @@ from ccswap.autoswitch import (
     SwitchEvent,
     TickOutcome,
     WarmupEvent,
+    _deliver,
     _EngineStopped,
     _stopped_event,
     binding_pct,
@@ -158,7 +159,7 @@ class CodexAutoSwitchEngine:
         )
 
     def _emit(self, event: AutoSwitchEvent) -> None:
-        self.on_event(event)
+        _deliver(self, event)
         if self._notifier is not None:
             self._notifier.handle(event)
 
@@ -585,6 +586,7 @@ class CodexAutoSwitchEngine:
         self.settings = settings
 
     _engine_lock: FileLock | None = None
+    _consumer_gone = False  # set by `_deliver`
 
     def claim(self) -> None:
         """See :meth:`AutoSwitchEngine.claim`."""
@@ -600,7 +602,7 @@ class CodexAutoSwitchEngine:
                 # Clear before the tick, not after the wait, as AutoSwitchEngine
                 # does: a wake() racing the wait's timeout is never lost.
                 self._wake.clear()
-                if self._stop.is_set():
+                if self._stop.is_set() or self._consumer_gone:
                     return 0
                 self.tick()
                 self._wake.wait(self.settings.interval_seconds)
