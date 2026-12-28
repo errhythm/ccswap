@@ -11314,6 +11314,51 @@ class TestProvenanceGuard:
         assert live["claudeAiOauth"]["accessToken"] == "sk-stale-2"
         assert "some-server|abc123" in live["mcpOAuth"]
 
+    def test_a_changed_key_nobody_can_place_is_the_value_set_aside(
+        self, temp_home, mock_claude_config, sample_sequence_data,
+    ):
+        """The live item holds only MCP sign-ins while a key is active. When a
+        changed key's owner cannot be checked, the key itself is preserved: the
+        switch clears it, and the MCP item is not a copy of it."""
+        sample_sequence_data["activeAccountNumber"] = 2
+        switcher, creds_store, _live, patches = self._api_key_slot_one(
+            temp_home, sample_sequence_data, self._MCP_ONLY,
+        )
+        new_key = "sk-ant-api03-changed"
+        try:
+            with patch.object(switcher._store, "_read_managed_key", return_value=new_key):
+                op = self._run_switch(switcher, resolver=None)
+        finally:
+            for p in patches:
+                p.stop()
+        assert creds_store[("1", "test@example.com")] == "sk-ant-api03-key"
+        (entry_id,) = switcher.list_unclaimed_credentials()
+        assert _read_safety_copy(switcher, entry_id) == new_key
+        assert any("could not be checked" in w for w in op["warnings"])
+
+    def test_a_login_already_proven_own_is_backed_up_when_the_lookup_fails(
+        self, temp_home, mock_claude_config, sample_sequence_data,
+    ):
+        """An earlier lookup named this slot, so its dates need not prove it."""
+        switcher, creds_store, configs_store = self._setup_two_accounts(
+            temp_home, sample_sequence_data,
+        )
+        live = json.dumps({"claudeAiOauth": {"accessToken": "sk-new", "refreshToken": "rt-new"}})
+        creds_store[("1", "test@example.com")] = json.dumps(
+            {"claudeAiOauth": {"accessToken": "sk-old", "refreshToken": "rt-old"}})
+        patches = self._install_store_patches(
+            switcher, creds_store, configs_store, {"creds": live},
+        )
+        switcher._probe_verdicts[switcher._lineage_key(
+            "1", "test@example.com", oauth.credential_fingerprint(live))] = True
+        try:
+            self._run_switch(switcher, resolver=None)
+        finally:
+            for p in patches:
+                p.stop()
+        assert json.loads(creds_store[("1", "test@example.com")])["claudeAiOauth"]["refreshToken"] == "rt-new"
+        assert switcher.list_unclaimed_credentials() == {}
+
     def test_api_key_slot_never_captures_an_unresolved_login(
         self, temp_home, mock_claude_config, sample_sequence_data,
     ):

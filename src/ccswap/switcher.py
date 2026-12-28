@@ -9608,14 +9608,15 @@ class ClaudeAccountSwitcher:
         owner = self._slot_for_login_ids(data, *ids) if ids else None
         if owner is not None and owner != current_account:
             return self._foreign_verdict(owner, original_creds, data)
-        if self._probe_verdicts.get(
+        verdict = self._probe_verdicts.get(
             self._lineage_key(
                 current_account, current_email,
                 oauth.credential_fingerprint(original_creds) or "",
             )
-        ) is False:
+        )
+        if verdict is False:
             return ("known-foreign", None)
-        if owner is not None:
+        if owner is not None or verdict:  # its ids, or an earlier lookup, name this slot
             if self._slot_supersedes_live(
                 current_account, current_email, backup, original_creds
             ):
@@ -10486,8 +10487,10 @@ class ClaudeAccountSwitcher:
                 elif kind == "unresolved":
                     # The live bytes can be another account's login, and the
                     # slot's backup the only copy of its own, so keep both.
+                    # Not original_creds: a key slot's live value is the
+                    # managed key, which the switch is about to clear.
                     self._stash_live_credential(
-                        original_creds, kind, current_account,
+                        outgoing_creds, kind, current_account,
                         provenance.get("resolved"),
                     )
                     fix = (
