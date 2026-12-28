@@ -1181,6 +1181,9 @@ class AutoSwitchEngine:
         # ``_idle_hold_slow`` is per-tick like ``_blocked_wait_long``.
         self._idle_hold_since: float | None = None
         self._idle_hold_slow = False
+        # Set once the network cause of an expired active token is logged;
+        # cleared when the outage ends so the next one is logged again.
+        self._network_outage_logged = False
         # Refresh-ahead: per slot, the earliest clock() at which to read the
         # active credential again and whether that is the window opening
         # (worth waking for); plus this tick's wake time for the active slot.
@@ -2145,6 +2148,7 @@ class AutoSwitchEngine:
         elif active_headroom is not None:
             self._unhealthy_ticks = 0
             self._idle_hold_since = None
+            self._network_outage_logged = False
             # No per-gate overrides: the historical `max(pct) >= threshold`
             # test, on absolute headroom. With overrides, policy headroom
             # crosses the same line when ANY gate reaches its own threshold.
@@ -2179,6 +2183,27 @@ class AutoSwitchEngine:
                 now = self.clock()
                 if self._idle_hold_since is None:
                     self._idle_hold_since = now
+                # The grace is anchored to the last network failure's
+                # backoff_until: a failure record alone writes it (a deferred
+                # pass leaves it), so repeated failures push the anchor and
+                # deferred passes cannot stretch the window.
+                network = False
+                if (
+                    active_entry is not None
+                    and active_entry.last_error == "network"
+                    and active_entry.backoff_until is not None
+                ):
+                    self._idle_hold_since = max(
+                        self._idle_hold_since,
+                        min(now, active_entry.backoff_until),
+                    )
+                    network = now - self._idle_hold_since <= IDLE_HOLD_MAX_S
+                if network and not self._network_outage_logged:
+                    _logger.info(
+                        "Active token expired and the refresh could not "
+                        "reach the network; holding until it returns"
+                    )
+                self._network_outage_logged = network
                 if now - self._idle_hold_since <= IDLE_HOLD_MAX_S:
                     self._unhealthy_ticks = 0
                     self._idle_hold_slow = True
@@ -2186,8 +2211,11 @@ class AutoSwitchEngine:
                         NoSwitchEvent(
                             reason="active-idle",
                             detail=(
-                                "token expired while Claude Code is idle; "
-                                "resumes on next use"
+                                "token expired and the refresh cannot reach "
+                                "the network; resumes when it returns"
+                                if network
+                                else "token expired while Claude Code is "
+                                "idle; resumes on next use"
                             ),
                         )
                     )
@@ -3628,7 +3656,8 @@ class AutoSwitchEngine:
         so the loop and cron-driven ``--once`` runs schedule identically.
         Backoff (``backoffUntil``) is enforced by the collector even for the
         active account — a Retry-After must never be defeated — and during an
-        idle-hold no candidate is polled at all (slow crawl for everything).
+        idle-hold no candidate is polled at all (slow crawl for everything),
+        until the hold passes its cap.
         Adapted cadences are persisted by the collector itself after each
         fetch (shared with every other surface), not by the engine.
 
@@ -3683,7 +3712,12 @@ class AutoSwitchEngine:
             )
         ):
             plan.add(current)
-        if self._idle_hold_since is None:
+        # No candidate is polled while an idle hold lasts. Past its cap the
+        # engine counts toward a failover, and needs somewhere to go.
+        if (
+            self._idle_hold_since is None
+            or now - self._idle_hold_since > IDLE_HOLD_MAX_S
+        ):
             pick = due_candidate(candidates, pre, now)
             if pick is None:
                 disabled = [
