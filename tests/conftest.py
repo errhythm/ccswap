@@ -19,6 +19,7 @@ from unittest.mock import patch
 import pytest
 
 from ccswap import macos_keychain as _macos_keychain
+from ccswap import oauth as _oauth
 from ccswap import paths as _paths
 
 
@@ -816,6 +817,81 @@ def _unreachable_urlopen(*args, **kwargs):
 
 
 urllib.request.urlopen = _unreachable_urlopen
+
+_real_open_no_redirect = _oauth.open_no_redirect
+
+
+def _open_no_redirect_through_urlopen(req, timeout, *, context=None):
+    """The real one sends through an opener of its own, which neither the guard
+    above nor a test's stand-in for ``urllib.request.urlopen`` would catch."""
+    return urllib.request.urlopen(
+        req, timeout=timeout, **({} if context is None else {"context": context})
+    )
+
+
+_oauth.open_no_redirect = _open_no_redirect_through_urlopen
+
+
+@pytest.fixture
+def real_open_no_redirect(monkeypatch):
+    """Put the real ``oauth.open_no_redirect`` back, for loopback servers only.
+    Proxies are off, so a loopback address is dialled directly."""
+    for name in ("http_proxy", "https_proxy", "all_proxy"):
+        monkeypatch.delenv(name, raising=False)
+        monkeypatch.delenv(name.upper(), raising=False)
+    monkeypatch.delenv("NO_PROXY", raising=False)
+    monkeypatch.setenv("no_proxy", "*")
+    _oauth._no_redirect_opener.cache_clear()  # the opener reads proxies when built
+    monkeypatch.setattr(_oauth, "open_no_redirect", _real_open_no_redirect)
+    yield
+    _oauth._no_redirect_opener.cache_clear()
+
+
+@pytest.fixture
+def redirecting_pair():
+    """Two loopback servers: ``pair(status, answer)`` makes the first answer
+    every request with ``status`` and a ``Location`` naming the second, which
+    answers ``answer`` (status, body). A ``status`` of 200 redirects nowhere.
+    Returns the first one's URL and the requests each server received."""
+    from http.server import BaseHTTPRequestHandler, HTTPServer
+
+    servers = []
+
+    def pair(status, answer=(200, b"{}")):
+        received = {"first": [], "elsewhere": []}
+
+        def serve(name, code, body, location=None):
+            class Handler(BaseHTTPRequestHandler):
+                def log_message(self, *args):
+                    pass
+
+                def do_GET(self):
+                    received[name].append(self.headers.get("Authorization"))
+                    self.rfile.read(int(self.headers.get("Content-Length") or 0))
+                    self.send_response(code)
+                    if location:
+                        self.send_header("Location", location)
+                    self.send_header("Content-Length", str(len(body)))
+                    self.end_headers()
+                    self.wfile.write(body)
+
+                do_POST = do_GET
+
+            server = HTTPServer(("127.0.0.1", 0), Handler)
+            threading.Thread(
+                target=server.serve_forever, kwargs={"poll_interval": 0.01}, daemon=True
+            ).start()
+            servers.append(server)
+            return f"http://127.0.0.1:{server.server_port}/"
+
+        elsewhere = serve("elsewhere", *answer)
+        location = None if status == 200 else elsewhere
+        return serve("first", status, b"{}" if status == 200 else b"", location), received
+
+    yield pair
+    for server in servers:
+        server.shutdown()
+        server.server_close()
 
 
 @pytest.fixture(autouse=True)

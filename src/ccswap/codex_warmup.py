@@ -16,11 +16,10 @@ import json
 import math
 import time
 import urllib.error
-import urllib.request
 from collections.abc import Callable
 from typing import TYPE_CHECKING
 
-from ccswap import codex_usage
+from ccswap import codex_usage, oauth
 from ccswap.codex import _decode_jwt_payload
 from ccswap.codex_session import extract_identity
 from ccswap.exceptions import SessionError
@@ -133,7 +132,7 @@ def _send(auth: dict, base_url: str) -> int | None:
     # between chunks (read(n) would block until n bytes arrive).
     deadline = time.monotonic() + TIMEOUT_S
     try:
-        with urllib.request.urlopen(request, timeout=READ_WAIT_S) as response:
+        with oauth.open_no_redirect(request, timeout=READ_WAIT_S) as response:
             # Let the turn finish; the body is never logged.
             while response.read1(65536) and time.monotonic() < deadline:
                 pass
