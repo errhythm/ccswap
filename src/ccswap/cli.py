@@ -159,8 +159,9 @@ Examples:
 
     # The parser's --help belongs on stdout. Nothing printed after it does:
     # see _run_launch.
+    protocol_stdout = sys.stdout
     with contextlib.redirect_stdout(sys.stderr):
-        _run_launch(args, tail)
+        _run_launch(args, tail, protocol_stdout=protocol_stdout)
 
 
 def _add_session_options(parser: argparse.ArgumentParser) -> None:
@@ -297,11 +298,21 @@ def _rc_command(verb: str, argv: list[str]) -> None:
     if args.worktree:
         claude_args += ["--spawn", "worktree"]
     # Stdout is claude's here as well: see _run_launch.
+    protocol_stdout = sys.stdout
     with contextlib.redirect_stdout(sys.stderr):
-        _run_launch(args, [*claude_args, *forwarded, *argv[split + 1 :]])
+        _run_launch(
+            args,
+            [*claude_args, *forwarded, *argv[split + 1 :]],
+            protocol_stdout=protocol_stdout,
+        )
 
 
-def _run_launch(args: argparse.Namespace, tail: list[str]) -> None:
+def _run_launch(
+    args: argparse.Namespace,
+    tail: list[str],
+    *,
+    protocol_stdout=None,
+) -> None:
     """Resolve the account for `cswap run` and hand the terminal to claude.
 
     Runs with stdout redirected to stderr. Stdout belongs to claude, and a
@@ -423,6 +434,31 @@ def _run_launch(args: argparse.Namespace, tail: list[str]) -> None:
                 )
                 return  # only reachable in tests
             if fail_closed:
+                from ccswap.stream_json import (
+                    fail_closed_quota_summary,
+                    is_claude_stream_json_invocation,
+                    resumed_session_id,
+                    serve_fail_closed_stream_json,
+                )
+
+                if is_claude_stream_json_invocation(tail):
+                    try:
+                        summary = fail_closed_quota_summary(
+                            switcher, require_session=args.require_session
+                        )
+                    except Exception:
+                        logging.getLogger(__name__).debug(
+                            "stream-json fail-closed summary failed", exc_info=True
+                        )
+                        summary = None
+                    if summary is not None:
+                        sys.exit(
+                            serve_fail_closed_stream_json(
+                                summary,
+                                session_id=resumed_session_id(tail),
+                                stdout=protocol_stdout,
+                            )
+                        )
                 error(
                     "ccswap run: no account has room under the autoswitch "
                     "threshold; refusing to launch (--fail-closed)."
