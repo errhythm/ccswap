@@ -1050,6 +1050,15 @@ _ENGINE_LABELS = {"claude": "Claude", "codex": "Codex", "agy": "Antigravity"}
 ENGINE_RESTART_WAIT_S = 120.0
 
 
+def engine_holder(root: Path, provider: str) -> int | None:
+    """The process that last took ``provider``'s engine lock. The file outlives
+    the engine, so this alone does not mean one is running."""
+    try:
+        return int((root / f".autoswitch-{provider}.pid").read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return None
+
+
 def hold_engine_lock(root: Path, provider: str, dry_run: bool) -> FileLock | None:
     """The one-live-engine-per-provider lock, held for a ``run_loop``.
 
@@ -1063,10 +1072,7 @@ def hold_engine_lock(root: Path, provider: str, dry_run: bool) -> FileLock | Non
     lock = FileLock(root / f".autoswitch-{provider}.lock")
     owner = root / f".autoswitch-{provider}.pid"
     if not lock.acquire(timeout=0):
-        try:
-            holder = int(owner.read_text(encoding="utf-8"))
-        except (OSError, ValueError):
-            holder = None
+        holder = engine_holder(root, provider)
         # This process holding it means a restart: the engine it just stopped
         # releases the lock once its current tick returns.
         if holder != os.getpid() or not lock.acquire(timeout=ENGINE_RESTART_WAIT_S):

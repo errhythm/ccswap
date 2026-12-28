@@ -14,6 +14,7 @@ import plistlib
 import stat
 import subprocess
 import sys
+from contextlib import contextmanager
 from pathlib import Path
 from unittest.mock import patch
 
@@ -21,6 +22,8 @@ import pytest
 
 from ccswap import launch_agent
 from ccswap.exceptions import ClaudeSwitchError
+
+pytestmark = pytest.mark.real_launchctl  # subprocess.run is patched here instead
 
 PROGRAM = ["/Users/x/.local/bin/cswap"]
 UID = 501
@@ -724,3 +727,98 @@ def test_restart_running_starts_auto_that_already_exited(tmp_path):
         restarted = launch_agent.restart_running(uid=UID, backup_dir=tmp_path)
     assert restarted == {launch_agent.AUTO_LABEL: True}
     assert _kicks(mock) == [["launchctl", "kickstart", f"gui/{UID}/{launch_agent.AUTO_LABEL}"]]
+
+
+# --- the dashboard's Auto-switch toggle -------------------------------------
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="no os.getuid on Windows")
+@pytest.mark.parametrize(
+    "pids, installed, expected",
+    [([7], True, "on"), ([None], True, "stopped"), (None, False, "off")],
+)
+def test_auto_state(pids, installed, expected):
+    # Path.home() is the isolated test home.
+    if installed:
+        path = launch_agent.plist_path(launch_agent.AUTO_LABEL)
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_bytes(b"")
+    with _launchd({launch_agent.AUTO_LABEL: pids} if pids else {}):
+        assert launch_agent.auto_state() == expected
+
+
+def test_auto_state_off_macos_never_asks_launchctl():
+    with (
+        patch.object(launch_agent.sys, "platform", "linux"),
+        patch.object(launch_agent.subprocess, "run") as run,
+    ):
+        assert launch_agent.auto_state() == "unsupported"
+    run.assert_not_called()
+
+
+@contextmanager
+def _auto_service(*pids):
+    """``status`` reports ``pids`` in turn (then the last one again); yields the
+    ``install`` mock."""
+    seen = iter(pids)
+    with (
+        patch.object(launch_agent, "status", side_effect=lambda label: {"pid": next(seen, pids[-1])}),
+        patch.object(launch_agent, "install") as install,
+        patch.object(launch_agent.time, "sleep"),
+        patch.object(launch_agent, "_AUTO_START_TIMEOUT_SECONDS", 0.05),
+    ):
+        yield install
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="takes the real FileLock, which has no fcntl on Windows")
+def test_set_auto_waits_until_the_service_holds_the_engine_lock(tmp_path):
+    owner = tmp_path / ".autoswitch-claude.pid"
+    with _auto_service(None, None, 7) as install:
+        install.side_effect = lambda label: owner.write_text("7")
+        launch_agent.set_auto(True, tmp_path)
+    install.assert_called_once_with(launch_agent.AUTO_LABEL)
+
+
+def test_set_auto_leaves_a_running_service_alone(tmp_path):
+    with _auto_service(7) as install:
+        launch_agent.set_auto(True, tmp_path)
+    install.assert_not_called()
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="takes the real FileLock, which has no fcntl on Windows")
+def test_set_auto_says_when_the_service_does_not_stay_up(tmp_path):
+    with _auto_service(None) as install, pytest.raises(ClaudeSwitchError, match="did not stay running"):
+        launch_agent.set_auto(True, tmp_path)
+    install.assert_called_once_with(launch_agent.AUTO_LABEL)
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="takes the real FileLock, which has no fcntl on Windows")
+def test_set_auto_installs_nothing_while_another_engine_runs(tmp_path):
+    from ccswap.autoswitch import hold_engine_lock
+
+    lock = hold_engine_lock(tmp_path, "claude", dry_run=False)
+    (tmp_path / ".autoswitch-claude.pid").write_text("4242")
+    try:
+        with (
+            _auto_service(None) as install,
+            pytest.raises(ClaudeSwitchError, match=r"already running \(process 4242\)"),
+        ):
+            launch_agent.set_auto(True, tmp_path)
+    finally:
+        lock.release()
+    install.assert_not_called()
+
+
+def test_set_auto_off_lets_the_service_finish_its_check_first():
+    order = []
+    pids = iter([7, 7, None])  # running, mid-tick, gone
+    with (
+        patch.object(launch_agent, "status", side_effect=lambda *a: {"pid": next(pids)}),
+        patch.object(launch_agent.os, "kill", side_effect=lambda *a: order.append(a)),
+        patch.object(launch_agent, "uninstall", side_effect=order.append),
+        patch.object(launch_agent, "_wait_until_unloaded"),
+        patch.object(launch_agent.time, "sleep"),
+    ):
+        launch_agent.set_auto(False, Path("/unused"))
+    assert order == [(7, launch_agent.signal.SIGTERM), launch_agent.AUTO_LABEL]
+    assert next(pids, "used up") == "used up"
