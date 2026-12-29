@@ -746,3 +746,13 @@ def test_login_headers_do_not_follow_a_redirect():
 
 def test_user_agent_names_ccswap_and_its_version():
     assert USER_AGENT == f"ccswap/{__version__}"
+
+
+def test_a_redirected_token_refresh_is_not_followed(real_open_no_redirect, redirecting_pair):
+    """The 401 another address answers would read as a dead login."""
+    url, received = redirecting_pair(302, (401, b"{}"))
+    with pytest.raises(codex_usage.CodexUsageError) as raised:
+        codex_usage.refresh_codex_auth({"tokens": {"refresh_token": "rt"}}, refresh_url=url)
+    assert raised.value.status_code == 302
+    assert len(received["first"]) == 1
+    assert received["elsewhere"] == []

@@ -190,7 +190,7 @@ def account_commands(app: "CswapApp") -> list[Command]:
                     provider=name, number=acc.number, email=who
                 ),
                 tr("Same as {cli} remove {number}").format(cli=cli, number=acc.number),
-                partial(app.confirm_remove, p, acc.number, acc.email),
+                partial(app.confirm_remove, p, acc),
             ))
     return _visible(app, out)
 

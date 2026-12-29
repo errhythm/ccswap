@@ -80,8 +80,8 @@ class FakeSwitcher:
     def set_account_disabled(self, identifier, disabled):
         self._record("set_account_disabled", identifier, disabled)
 
-    def remove_account(self, identifier, assume_yes=False):
-        self._record("remove_account", identifier, assume_yes=assume_yes)
+    def remove_account(self, identifier, assume_yes=False, shown=None):
+        self._record("remove_account", identifier, assume_yes=assume_yes, shown=shown)
 
     def add_account(self, slot=None):
         self._record("add_account")
@@ -431,7 +431,7 @@ def test_capability_gates(env):
 def test_remove_add_token_and_refresh_creds(env):
     ctl = env.ctl
     assert ctl.remove("codex", 1)
-    assert env.sw["codex"].calls == [("remove_account", ("1",), {"assume_yes": True})]
+    assert env.sw["codex"].calls == [("remove_account", ("1",), {"assume_yes": True, "shown": None})]
     assert ctl.add_token("a@x.com", " tok ") and env.sw["claude"].calls[-1][0] == "add_account_from_token"
     assert ctl.refresh_creds() is False  # no active login
     assert "No active Claude Code login" in env.alerts[-1][1]
@@ -854,3 +854,41 @@ def test_add_login_refuses_a_provider_whose_add_needs_a_terminal(env):
     assert ctl.add_login("codex") is False
     assert called == []
     assert "ccswap codex login" in env.alerts[-1][1]
+
+
+def test_remove_hands_over_the_named_account_and_refreshes_after_a_refusal(env):
+    ctl, sw = env.ctl, env.sw["codex"]
+    refreshed = []
+    ctl.refresh = lambda pid=None, full=False: refreshed.append(pid)
+    ctl._on_main = lambda fn, *a: fn(*a)
+    sw.raise_on = ClaudeSwitchError("Slot 1 now holds another account")
+    assert ctl.remove("codex", 1, {"email": "c@x.com"}) is False
+    assert sw.calls == [("remove_account", ("1",), {"assume_yes": True, "shown": {"email": "c@x.com"}})]
+    assert "another account" in env.alerts[-1][1] and refreshed == ["codex"]
+
+
+@pytest.mark.parametrize("action", ["switch_to", "switch"])
+def test_a_claude_switch_that_did_not_happen_is_not_announced_as_one(env, monkeypatch, action):
+    ctl, sw = env.ctl, env.sw["claude"]
+    result = {"switched": False, "reason": "no-valid-target", "to": None,
+              "message": "No other accounts have valid stored credentials/config.",
+              "warnings": ["Skipped Account-2 (disabled)"]}
+    asked = []
+    monkeypatch.setattr(sw, action, lambda *a, **kw: asked.append(kw["json_output"]) or result)
+    body = {"provider": "claude", **({"action": "switch", "number": 1} if action == "switch_to"
+                                     else {"action": "rotate", "strategy": "best"})}
+
+    reply = menubar_popover.dispatch(ctl, body)
+    why = "No other accounts have valid stored credentials/config.\nSkipped Account-2 (disabled)"
+    assert asked == [True] and env.notes == [("ccswap", "Claude Code", why)]
+    assert reply["ok"] and reply["restart"] is False and reply["note"] == why
+
+    result.update(reason="unmanaged-account", warnings=[], message="run ccswap --add-account")
+    assert "Add account" in menubar_popover.dispatch(ctl, body)["note"]  # the menu's own entry, not a command
+
+
+def test_a_claude_switch_that_happened_is_announced(env, monkeypatch):
+    ctl, sw = env.ctl, env.sw["claude"]
+    monkeypatch.setattr(sw, "switch_to", lambda *a, **kw: {"switched": True})
+    assert ctl.switch_to("claude", 1)
+    assert [n[1] for n in env.notes] == ["Account switched"] and ctl.last_note is None

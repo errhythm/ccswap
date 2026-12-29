@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import functools
 import hashlib
 import json
 import logging
@@ -72,6 +73,39 @@ _OAUTH_ERROR_CODES = frozenset({
     "invalid_request", "invalid_client", "invalid_grant",
     "unauthorized_client", "unsupported_grant_type", "invalid_scope",
 })
+
+
+def _build_no_redirect_opener(*handlers) -> urllib.request.OpenerDirector:
+    """urllib's default opener (proxies included) minus the redirect step."""
+    import urllib.request
+
+    class NoRedirect(urllib.request.HTTPRedirectHandler):
+        def redirect_request(self, *args, **kwargs):
+            return None  # urllib then raises the 3xx as an HTTPError
+
+    return urllib.request.build_opener(NoRedirect, *handlers)
+
+
+# Built at the first request, as urllib builds its own, so an injected
+# truststore is already in place.
+_no_redirect_opener = functools.cache(_build_no_redirect_opener)
+
+
+def open_no_redirect(req: urllib.request.Request, timeout: float, *, context=None):
+    """``urlopen`` for a request that carries a credential: a redirect is an
+    ``HTTPError`` with the 3xx status, and no second request is made.
+
+    urllib would copy the credential to the address a redirect names and hand
+    that address's reply back as the endpoint's own: a 401 or ``invalid_grant``
+    from there would mark a working login dead, and a token would be stored.
+    """
+    import urllib.request
+
+    opener = (
+        _no_redirect_opener() if context is None
+        else _build_no_redirect_opener(urllib.request.HTTPSHandler(context=context))
+    )
+    return opener.open(req, timeout=timeout)
 
 
 def extract_access_token(credentials: str) -> str | None:
@@ -289,6 +323,10 @@ class RefreshOutcome:
     # tell the user what to do next must not promise a stash that never
     # happened.
     stashed: bool = False
+    # A ``transient`` that is a network-layer failure with no HTTP answer, so
+    # it says nothing about the token. The same rule as the usage path's
+    # ``"network"`` kind: a timeout or a TLS refusal is not marked.
+    offline: bool = False
 
 
 def try_refresh_oauth_credentials(
@@ -339,7 +377,7 @@ def try_refresh_oauth_credentials(
             },
             method="POST",
         )
-        with urllib.request.urlopen(req, timeout=timeout_s) as resp:
+        with open_no_redirect(req, timeout=timeout_s) as resp:
             resp_data = json.loads(resp.read().decode())
 
         now_ms = int(datetime.now(timezone.utc).timestamp() * 1000)
@@ -430,7 +468,9 @@ def try_refresh_oauth_credentials(
                 credential_fingerprint(credentials)[:19],
                 what,
             )
-        return RefreshOutcome(None, "transient")
+        return RefreshOutcome(
+            None, "transient", offline=_classify_usage_error(e)[0] == "network"
+        )
     except Exception as e:
         # The request went out and no usable reply came back: a timeout or
         # reset while waiting, or a reply that could not be read. The type
@@ -516,7 +556,7 @@ def fetch_oauth_profile(access_token: str) -> dict | None:
     }
     req = urllib.request.Request(url, headers=headers)
     try:
-        with urllib.request.urlopen(req, timeout=5) as resp:
+        with open_no_redirect(req, timeout=5) as resp:
             data = json.loads(resp.read().decode())
     except urllib.error.HTTPError as e:
         if e.code == 401:
@@ -703,7 +743,7 @@ def request_usage_data(
     req = urllib.request.Request(url, headers=headers)
     outcome, resp_headers = "?", None
     try:
-        with urllib.request.urlopen(req, timeout=5) as resp:
+        with open_no_redirect(req, timeout=5) as resp:
             resp_headers = resp.headers
             data = json.loads(resp.read().decode())
         outcome = "http-200"
@@ -899,7 +939,7 @@ def request_usage_via_probe(access_token: str) -> dict:
     import urllib.request
 
     try:
-        with urllib.request.urlopen(
+        with open_no_redirect(
             _probe_request(access_token, USAGE_PROBE_MODEL), timeout=10
         ) as resp:
             return parse_unified_ratelimit_headers(resp.headers)
@@ -1027,7 +1067,7 @@ def _probe_scoped_limit(
     import urllib.request
 
     try:
-        with urllib.request.urlopen(
+        with open_no_redirect(
             _probe_request(access_token, model), timeout=10
         ) as resp:
             return _scoped_limit_from_headers(resp.headers, prefix, None, now)

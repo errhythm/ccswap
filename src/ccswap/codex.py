@@ -42,7 +42,7 @@ from ccswap.exceptions import (
 )
 from ccswap.json_output import SCHEMA_VERSION, USAGE_API_KEY, usage_row_fields
 from ccswap.locking import FileLock
-from ccswap.models import AccountSnapshot, AccountsSnapshot, get_timestamp
+from ccswap.models import AccountSnapshot, AccountsSnapshot, check_shown, get_timestamp
 from ccswap.oauth import account_headroom, format_reset, relevant_windows
 from ccswap.paths import get_backup_root
 from ccswap.poll_policy import parse_reset_ts, reset_sort_key
@@ -652,11 +652,14 @@ class CodexAccountSwitcher:
             self._usage_cache.pop(number, None)
         print(f"Added Codex Account {number}: {email}")
 
-    def remove_account(self, identifier: str, assume_yes: bool = False) -> None:
+    def remove_account(
+        self, identifier: str, assume_yes: bool = False, shown: dict | None = None
+    ) -> None:
         with FileLock(self.lock_file), FileLock(self.provider_dir / ".usage.lock"):
             data = self._read_sequence()
             number = self._resolve(identifier, data)
             account = data["accounts"][number]
+            check_shown(shown, number, account.get("email", ""), account.get("accountId", ""))
             self._guard_session_slot(number)
             before = self._switch_slot_snapshot(number)
             if not assume_yes:

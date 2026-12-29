@@ -2,7 +2,10 @@
 
 from __future__ import annotations
 
+import unicodedata
 from pathlib import Path
+
+import pytest
 
 from ccswap.mappings import MappingStore, normalize_path
 
@@ -106,6 +109,47 @@ def test_set_overwrites_same_key(tmp_path: Path):
     assert entry["email"] == "b@x.com"
     assert entry["organizationUuid"] == "org-9"
     assert len(store.all()) == 1
+
+
+@pytest.mark.parametrize(
+    ("on_disk", "typed"),
+    [
+        ("Work", "work"),
+        (unicodedata.normalize("NFC", "Büro"), unicodedata.normalize("NFD", "Büro")),
+    ],
+    ids=["case", "unicode"],
+)
+def test_other_spelling_of_the_same_directory(tmp_path: Path, on_disk: str, typed: str):
+    """macOS opens a directory under a spelling its name does not have, and
+    os.getcwd() then reports the name on disk instead of the typed one."""
+    (tmp_path / on_disk / "app").mkdir(parents=True)
+    if not (tmp_path / typed).exists():
+        pytest.skip("this file system tells the two spellings apart")
+    store = MappingStore(tmp_path / "backup")
+    store.set(tmp_path / typed, "a@x.com", "")
+
+    match = store.resolve(tmp_path / on_disk / "app")
+    assert match is not None
+    assert match[1]["email"] == "a@x.com"
+
+    store.set(tmp_path / on_disk, "b@x.com", "")
+    assert [entry["email"] for entry in store.all().values()] == ["b@x.com"]
+    assert store.get(tmp_path / typed)["email"] == "b@x.com"
+
+    assert store.remove(tmp_path / on_disk) is True
+    assert store.all() == {}
+
+
+def test_directories_that_differ_only_in_case_stay_apart(tmp_path: Path):
+    (tmp_path / "Work").mkdir()
+    if (tmp_path / "work").exists():
+        pytest.skip("this file system ignores case")
+    (tmp_path / "work").mkdir()
+    store = MappingStore(tmp_path / "backup")
+    store.set(tmp_path / "Work", "a@x.com", "")
+
+    assert store.resolve(tmp_path / "work") is None
+    assert store.remove(tmp_path / "work") is False
 
 
 def test_prune_account(tmp_path: Path):
@@ -271,7 +315,19 @@ class TestPickMappedSlot:
         sw = self._sw(tmp_path, {"4": USAGE_TOKEN_EXPIRED, "1": self._u(5)})
         assert pick_mapped_slot(sw, ["4", "1"]) == ("4", None)  # expired still refreshes
 
-    def test_skips_an_api_key_account_that_run_would_refuse(self, tmp_path):
+    def test_an_api_key_account_runs_only_when_the_list_holds_no_other(self, tmp_path):
+        from ccswap.session import pick_mapped_slot
+
+        sw = self._sw(
+            tmp_path, {"4": "relogin-required"}, switchable=("1", "3", "4")
+        )
+        sw.account_kind_for.side_effect = lambda n: "oauth" if n == "4" else "api_key"
+        slot, why = pick_mapped_slot(sw, ["1", "4"])
+        assert slot == "4" and "API-key account" in why
+        assert pick_mapped_slot(sw, ["1", "3"]) == ("1", None)
+        assert pick_mapped_slot(sw, ["1"]) == ("1", None)
+
+    def test_skips_an_api_key_account_billed_by_use(self, tmp_path):
         from ccswap.session import pick_mapped_slot
 
         sw = self._sw(tmp_path, {"4": self._u(99), "2": self._u(5)}, switchable=("1", "2", "4"))

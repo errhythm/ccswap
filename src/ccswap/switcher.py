@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import base64
+import contextlib
 import dataclasses
 import json
 import logging
@@ -22,11 +23,13 @@ from ccswap import macos_keychain
 
 from ccswap.exceptions import (
     AccountNotFoundError,
+    ClaudeSwitchError,
     ConfigError,
     CredentialReadError,
     LockError,
     SessionError,
     SwitchError,
+    TargetSlotError,
     ValidationError,
 )
 from ccswap import oauth, pace, subscription, use_plan
@@ -125,6 +128,10 @@ KEYRING_SERVICE = "claude-code"
 
 # SECURITY_SERVICE and CLAUDE_CODE_KEYCHAIN_SERVICE now live in credentials.py
 # (storage concerns); re-exported above for migrations.py and the test suite.
+
+#: Domain of the placeholder address ``add_account_from_token`` gives a token
+#: that carries no account of its own.
+TOKEN_PLACEHOLDER_DOMAIN = "@token.local"
 
 # Setup-tokens are inference-only server-side; wider scopes trigger 403s
 # on profile endpoints. Matches Claude Code's CLAUDE_CODE_OAUTH_TOKEN path.
@@ -1496,6 +1503,25 @@ class ClaudeAccountSwitcher:
             return config_file.read_text(encoding="utf-8")
         return ""
 
+    def _restore_command(self, account_num: str) -> str:
+        """The command that gives a slot with no stored login one again.
+
+        ``add --slot`` needs Claude Code signed in as that account, so it is
+        named only when the config backup, which ``relogin`` does not write,
+        is gone too.
+        """
+        data = self._get_sequence_data() or {}
+        email = data.get("accounts", {}).get(account_num, {}).get("email", "")
+        if self._account_kind(account_num) == "api_key" or email.endswith(
+            TOKEN_PLACEHOLDER_DOMAIN
+        ):
+            return f"ccswap add-token --slot {account_num}"
+        # `relogin` keeps the config backup, so an unreadable one needs `add` too.
+        with contextlib.suppress(OSError, ValueError):
+            if self._read_account_config(account_num, email):
+                return f"ccswap relogin {account_num}"
+        return f"ccswap add --slot {account_num}"
+
     def _account_is_switchable(self, account_num: str) -> bool:
         """Whether a slot has both stored credentials and config backups.
 
@@ -1513,9 +1539,11 @@ class ClaudeAccountSwitcher:
         # path re-reads the backup fresh before using it.
         if not self._read_account_credentials(str(account_num), email, cached=True):
             return False
-        if not self._read_account_config(str(account_num), email):
-            return False
-        return True
+        # An unreadable config counts as present: the switch names that slot's fault.
+        try:
+            return bool(self._read_account_config(str(account_num), email))
+        except (OSError, ValueError):
+            return True
 
     def _write_account_config(
         self, account_num: str, email: str, config: str
@@ -1574,6 +1602,13 @@ class ClaudeAccountSwitcher:
         except ValueError as e:
             raise ValidationError(str(e)) from e
 
+        with FileLock(self.lock_file):
+            return self._set_alias_locked(identifier, normalized)
+
+    def _set_alias_locked(
+        self, identifier: str, normalized: str
+    ) -> tuple[str, str]:
+        """Rest of :meth:`set_alias`; the caller holds ``self.lock_file``."""
         self._get_sequence_data_migrated()
         account_num = self._resolve_account_identifier(identifier)
         if not account_num:
@@ -1605,6 +1640,11 @@ class ClaudeAccountSwitcher:
             AccountNotFoundError: identifier doesn't match any account.
         """
         self._refuse_session_shell()
+        with FileLock(self.lock_file):
+            return self._unset_alias_locked(identifier)
+
+    def _unset_alias_locked(self, identifier: str) -> str:
+        """Rest of :meth:`unset_alias`; the caller holds ``self.lock_file``."""
         self._get_sequence_data_migrated()
         account_num = self._resolve_account_identifier(identifier)
         if not account_num:
@@ -1884,8 +1924,10 @@ class ClaudeAccountSwitcher:
                 try:
                     self._delete_account_files(num, email)
                 except Exception as e:
+                    # A refusal lists live sessions, titles included, on later lines.
+                    why = str(e).partition("\n")[0]
                     self._logger.error(
-                        f"Stale backup left under old key {num} ({email}): {e}"
+                        f"Stale backup left under old key {num} ({email}): {why}"
                     )
         # The .prev generations retained while writing the destination keys
         # hold the displaced material — another account's credential (or a
@@ -2332,8 +2374,10 @@ class ClaudeAccountSwitcher:
         try:
             self._delete_account_files(num_src, email)
         except Exception as e:
+            # A refusal lists live sessions, titles included, on later lines.
+            why = str(e).partition("\n")[0]
             self._logger.error(
-                f"Stale backup left under old key {num_src} ({email}): {e}"
+                f"Stale backup left under old key {num_src} ({email}): {why}"
             )
         if creds:
             # Any .prev retained while overwriting a stale target key holds
@@ -2597,8 +2641,12 @@ class ClaudeAccountSwitcher:
                     disabled=self._disabled_from_data(seq_data, n),
                     standby=self._standby_from_data(seq_data, n),
                     login_expires_at=oauth.login_expires_at_epoch(creds),
+                    access_token_fp=oauth.access_token_fingerprint(creds),
                     subscription_plan=plans.get(n),
                     use_plan=use_plans.get(n),
+                    account_uuid=(
+                        seq_data.get("accounts", {}).get(n) or {}
+                    ).get("uuid") or "",
                 )
             )
         return AccountsSnapshot(
@@ -2842,6 +2890,20 @@ class ClaudeAccountSwitcher:
         if not self.sequence_file.exists():
             raise ConfigError("No accounts are managed yet")
 
+        with FileLock(self.lock_file):
+            taken_out = self._set_disabled_locked(identifier, disabled)
+        # With the lock released: the check reads every account's stored login.
+        if taken_out and not self.switchable_account_numbers():
+            warning(
+                "  No accounts remain in rotation — auto-switch and bare "
+                "switch have nothing to pick. Re-enable one with "
+                "ccswap enable <num|email>."
+            )
+
+    def _set_disabled_locked(self, identifier: str, disabled: bool) -> bool:
+        """Rest of :meth:`set_account_disabled`; the caller holds
+        ``self.lock_file``. True when it took an account out of rotation.
+        """
         # resolve_account migrates org fields and hard-errors on ambiguity.
         account_num, email, _ = self.resolve_account(identifier)
 
@@ -2853,7 +2915,7 @@ class ClaudeAccountSwitcher:
         verb = "disabled" if disabled else "enabled"
         if bool(record.get("disabled")) == disabled:
             print(dimmed(f"Account-{account_num} ({email}) is already {verb}."))
-            return
+            return False
 
         if disabled:
             record["disabled"] = True
@@ -2872,14 +2934,9 @@ class ClaudeAccountSwitcher:
                     "  It is the active account — it stays live until you switch "
                     "away; it just won't be an automatic switch target."
                 ))
-            if not self.switchable_account_numbers():
-                warning(
-                    "  No accounts remain in rotation — auto-switch and bare "
-                    "switch have nothing to pick. Re-enable one with "
-                    "ccswap enable <num|email>."
-                )
         else:
             print(dimmed("  It is back in the rotation."))
+        return disabled
 
     def account_kind_for(self, account_num: str) -> str:
         """Public wrapper: ``"api_key"`` or ``"oauth"`` (setup-tokens read as oauth)."""
@@ -3307,6 +3364,10 @@ class ClaudeAccountSwitcher:
                 "Refresh for account %s ended without a successor (%s).",
                 account_num, result.error or "empty reply",
             )
+            if result.error == "invalid_grant":
+                self._record_refused_login(
+                    account_num, email, org_uuid, consumed_fp
+                )
             # Strike binding must follow the POSTed bytes: the gate may have
             # substituted a locked re-read or the session profile for the
             # caller's snapshot, and failures are the only outcomes that
@@ -3463,6 +3524,48 @@ class ClaudeAccountSwitcher:
         return oauth.RefreshOutcome(
             outcome_creds, None, result.token_account, consumed_fp
         )
+
+    def _record_refused_login(
+        self, account_num: str, email: str, org_uuid: str, refused_fp: str | None
+    ) -> None:
+        """Strike the slot in the usage store for a stored login the token
+        endpoint refused, so auto-switch passes over it whichever caller
+        asked for the refresh.
+
+        Only while the slot still stores the refused login, and not while a
+        session runs in its profile: that claude rotates its own copy, so a
+        refused backup says nothing about the login the session holds.
+
+        The usage collector records its own refresh. Its lease on the row is
+        live while it calls the gate, and ``UsageStore.record`` leaves a
+        leased row to the holder, so that refusal counts once.
+
+        Never raises, as the gate does not.
+        """
+        from ccswap.session import profile_is_quiescent
+
+        try:
+            stored, unreadable = self._read_account_credentials_ex(
+                account_num, email
+            )
+            if (
+                unreadable
+                or not stored
+                or oauth.credential_fingerprint(stored) != refused_fp
+                or not profile_is_quiescent(self._session_dir(account_num, email))
+            ):
+                return
+            self._usage_store.record(
+                {account_num: FetchRecord(
+                    error="invalid_grant", struck_fp=refused_fp
+                )},
+                {account_num: (email, org_uuid)},
+            )
+        except Exception:
+            self._logger.warning(
+                "Could not record that account %s's stored login was refused.",
+                account_num, exc_info=True,
+            )
 
     def _live_login_holds(self, credentials: str) -> bool | None:
         """Whether the live store holds the refresh token in ``credentials``.
@@ -3798,16 +3901,15 @@ class ClaudeAccountSwitcher:
         ``.credentials.json`` overwritten) and slot removal, so treating an
         unreadable record as an absent one runs them under a live instance.
         """
-        from ccswap.session import scan_live_sessions
+        from ccswap.session import scan_live_sessions, session_details
 
         session_dir = self._session_dir(account_num, email)
         sessions, unreadable = scan_live_sessions(session_dir)
-        pids = [s.pid for s in sessions]
-        if pids:
+        if sessions:
             raise SessionError(
                 f"Account-{account_num} ({email}) has a live session-mode Claude "
-                f"instance (PID {', '.join(map(str, pids))}). "
-                f"Exit it first, then retry {action}."
+                f"instance (PID {', '.join(str(s.pid) for s in sessions)}). "
+                f"Exit it first, then retry {action}.{session_details(sessions)}"
             )
         if unreadable:
             raise SessionError(
@@ -3856,9 +3958,10 @@ class ClaudeAccountSwitcher:
         keeps a fresh re-login in the backup from reading as drift -- there
         the backup is the later one.
 
-        Three shapes answer None outright: a profile that an in-session
-        /login re-pointed at another account (a different family, not a
-        newer generation of this one); a profile flagged stale (the backup
+        Four shapes answer None outright: an API-key slot, which has no
+        login family to follow; a profile that an in-session /login
+        re-pointed at another account (a different family, not a newer
+        generation of this one); a profile flagged stale (the backup
         moved under it while it was live, and cswap has already decided it
         re-bootstraps); and anything unreadable, because a read error is not
         evidence of drift. An unreadable identity file is the one exception:
@@ -3872,6 +3975,8 @@ class ClaudeAccountSwitcher:
             session_identity_drifted,
         )
 
+        if self._account_kind(account_num) == "api_key":
+            return None
         session_dir = self._session_dir(account_num, email)
         if is_session_stale(session_dir):
             return None
@@ -4052,14 +4157,18 @@ class ClaudeAccountSwitcher:
 
     def _init_sequence_file(self) -> None:
         """Initialize sequence.json if it doesn't exist."""
-        if not self.sequence_file.exists():
-            init_data = {
-                "activeAccountNumber": None,
-                "lastUpdated": get_timestamp(),
-                "sequence": [],
-                "accounts": {},
-            }
-            self._write_json(self.sequence_file, init_data)
+        if self.sequence_file.exists():
+            return
+        with FileLock(self.lock_file):
+            # Asked again: another command may have made the list and filled it.
+            if not self.sequence_file.exists():
+                init_data = {
+                    "activeAccountNumber": None,
+                    "lastUpdated": get_timestamp(),
+                    "sequence": [],
+                    "accounts": {},
+                }
+                self._write_json(self.sequence_file, init_data)
 
     def _get_sequence_data(self) -> dict | None:
         """Get sequence data. None ONLY when the roster does not exist yet.
@@ -4274,6 +4383,58 @@ class ClaudeAccountSwitcher:
             account_num, email, own["email"], own["organizationUuid"],
             own["uuid"], fingerprint,
         )
+
+    def _reject_changed_slot(self, num: str, then: dict, now: dict) -> None:
+        """Refuse when slot ``num`` no longer holds what it did in ``then``.
+
+        ``then`` is the account list a command asked or decided from, ``now``
+        the one it read under the lock. A slot's account is its email,
+        organisation and uuid, so a slot that was swapped, emptied or filled
+        since is refused before anything is written. A uuid one side does not
+        record (it can be filled in later) is no difference.
+        """
+        was = then.get("accounts", {}).get(num) or {}
+        holds = now.get("accounts", {}).get(num) or {}
+        same_login = all(
+            (was.get(key) or "") == (holds.get(key) or "")
+            for key in ("email", "organizationUuid")
+        )
+        uuids = [(row.get("uuid") or "").strip() for row in (was, holds)]
+        if same_login and (not all(uuids) or uuids[0] == uuids[1]):
+            return
+
+        # Two organizations under one email can share a name.
+        one_name = was.get("email") == holds.get("email") and (
+            was.get("organizationName") or "personal"
+        ) == (holds.get("organizationName") or "personal")
+
+        def named(row: dict) -> str:
+            if not row:
+                return "no account"
+            tag = self._get_display_tag(row.get("organizationName", ""))
+            org = row.get("organizationUuid", "")
+            # An id is named when nothing else tells the two apart.
+            which = ""
+            if same_login:
+                which = f" (account id {row['uuid']})"
+            elif one_name and org:
+                which = f" (organization id {org})"
+            return f"{row.get('email', '')} [{tag}]{which}"
+
+        raise ClaudeSwitchError(
+            f"Slot {num} now holds {named(holds)}; it held {named(was)} when "
+            "this command read it. This command changed nothing; run it again."
+        )
+
+    def _sequence_data_still_there(self) -> dict:
+        """The account list, for a command that set it up before asking."""
+        data = self._get_sequence_data()
+        if data is None:
+            raise ConfigError(
+                "The account list was removed while this command was running. "
+                "This command changed nothing; run it again."
+            )
+        return data
 
     @staticmethod
     def _find_account_slot(
@@ -4915,19 +5076,26 @@ class ClaudeAccountSwitcher:
             slot: Specify the slot number to store the account in.
                   When None, auto-assigns the next available number.
                   When specified, prompts for confirmation if the slot
-                  is already occupied by a different account. Re-adding
-                  the account that already holds the slot (or moving it
-                  there from another) refreshes the login and keeps the
-                  settings the user put on it: alias and disabled flag.
-            assume_yes: Skip that overwrite prompt (callers with their own
+                  is already occupied by a different account, or the
+                  account already lives in another slot (which it empties).
+                  Re-adding the account that already holds the slot (or
+                  moving it there from another) refreshes the login and
+                  keeps the settings the user put on it: alias and
+                  disabled flag.
+            assume_yes: Skip that confirmation (callers with their own
                   confirmation UI, e.g. the TUI, confirm before calling).
             alias: Optional short display alias to set on this account.
                   When omitted, an existing alias on the slot is preserved.
+
+        Raises:
+            ClaudeSwitchError: the confirmation is needed and stdin is at its
+                  end, or a slot changed while the add was running.
         """
         self._refuse_session_shell()
         self._setup_directories()
         self._init_sequence_file()
-        self._migrate_org_fields()
+        with FileLock(self.lock_file):
+            self._migrate_org_fields()
 
         if alias is not None:
             try:
@@ -4940,83 +5108,16 @@ class ClaudeAccountSwitcher:
             raise ConfigError("No active Claude account found. Please log in first.")
         current_email, current_org_uuid, current_account_uuid = identity
 
-        # When no slot specified and account already exists, refresh credentials in place
-        if slot is None and self._account_exists(current_email, current_org_uuid):
-            seq = self._get_sequence_data()
-            account_num = self._find_account_slot(seq, current_email, current_org_uuid)
-            matched_org_name = seq["accounts"][account_num].get("organizationName", "") if account_num else ""
-
-            if alias is not None:
-                conflict = self._alias_in_use(alias, exclude_num=account_num)
-                if conflict is not None:
-                    raise ValidationError(
-                        f"Alias '{alias}' is already used by account {conflict}"
-                    )
-
-            current_creds = self._read_capture_credentials()
-            if current_creds is None:
-                raise CredentialReadError("Failed to read credentials for current account")
-            if not current_creds:
-                raise CredentialReadError("No credentials found for current account")
-            self._reject_live_api_key_capture(current_creds)
-            current_creds = self._reject_foreign_credential_capture(
-                current_creds, current_email, current_org_uuid,
-                current_account_uuid,
-            )
-            self._reject_credential_drift_since_verify(current_creds)
-
-            config_path = self._get_claude_config_path()
-            try:
-                current_config = config_path.read_text(encoding="utf-8")
-            except FileNotFoundError:
-                raise ConfigError("Claude config file not found")
-            except PermissionError:
-                raise ConfigError("Permission denied reading Claude config")
-
-            # AFTER the read, because it licenses those bytes. Ahead of it, a
-            # `/login` landing between the check and the read stores a config
-            # the check never saw. The create path below has always had this
-            # order.
-            #
-            # THE TRIPLE THAT WAS READ, never a rebuild from the unpacked
-            # names. A sibling change overwrites two of them with an un-spliced
-            # email and org while leaving the third literal, and the mix
-            # describes no real account -- so the guard would compare it against
-            # a fresh read, never match, and refuse every time instead of only
-            # on a race.
-            self._reject_identity_drift_since_verify(identity)
-
-            self._write_account_credentials(account_num, current_email, current_creds)
-            self._write_account_config(account_num, current_email, current_config)
-            self._usage_store.clear_dead_token(
-                [account_num], {account_num: (current_email, current_org_uuid)}
-            )
-
-            if alias is not None:
-                seq["accounts"][account_num]["alias"] = alias
-
-            seq["activeAccountNumber"] = int(account_num)
-            seq["lastUpdated"] = get_timestamp()
-            self._write_json(self.sequence_file, seq)
-
-            tag = self._get_display_tag(matched_org_name)
-            self._logger.info(f"Updated credentials for account {account_num}: {current_email}")
-            print(
-                f"{accent('Updated credentials')} for Account {account_num} "
-                f"({current_email} {muted(f'[{tag}]')})."
-            )
-            return
-
-        # Determine slot number and collect confirmation decisions
-        # (no destructive operations until new account is verified readable)
-        displace_slot = None  # slot to clean up (occupied by different account)
+        # Ask before anything is written. The locked part reads the list again
+        # and refuses when a slot the question was about has changed.
+        listed = None  # the list the --slot question was made from
         migrate_from = None   # old slot to clean up (same account, different slot)
 
         if slot is not None:
             if slot < 1:
                 raise ConfigError("Slot number must be >= 1")
             account_num = str(slot)
-            data = self._get_sequence_data()
+            data = listed = self._get_sequence_data()
 
             # Find if current account already exists in a different slot
             if self._account_exists(current_email, current_org_uuid):
@@ -5027,6 +5128,7 @@ class ClaudeAccountSwitcher:
                     migrate_from = old_num
 
             # Check if target slot is occupied by a different account
+            occupant = None
             if account_num in data.get("accounts", {}):
                 existing = data["accounts"][account_num]
                 existing_email = existing.get("email", "unknown")
@@ -5034,53 +5136,64 @@ class ClaudeAccountSwitcher:
                            and existing.get("organizationUuid", "") == current_org_uuid)
                 if not is_same:
                     existing_tag = self._get_display_tag(existing.get("organizationName", ""))
+                    occupant = f"{existing_email} [{existing_tag}]"
                     warning(f"Slot {slot} already occupied")
                     print(
                         f"{existing_email} {muted(f'[{existing_tag}]')}"
                     )
-                    if not assume_yes:
-                        try:
-                            answer = input(f"Overwrite slot {slot}? [y/N] ").strip().lower()
-                        except (EOFError, KeyboardInterrupt):
-                            print(f"\n{dimmed('Cancelled')}")
-                            return
-                        if answer not in ("y", "yes"):
-                            print(dimmed("Cancelled"))
-                            return
-                    displace_slot = (
-                        account_num,
-                        existing_email,
-                        existing.get("organizationUuid", "") or "",
-                    )
-        else:
-            account_num = str(self._get_next_account_number())
 
-        # Capture the settings the user put on the slot before the destructive
-        # cleanup below deletes the old record (same account moving slots, or
-        # refreshing in place). The alias and the disabled flag belong to the
-        # account, not to the login being refreshed, so losing them here would
-        # silently return a parked account to automatic rotation. Only a
-        # record belonging to the SAME account is read: a displaced occupant's
-        # lineage ends with it, and the newcomer must not inherit its state.
-        carried: dict = {}
-        if slot is not None:
-            prior = data.get("accounts", {}).get(account_num) or {}
-            if (
-                prior.get("email") == current_email
-                and prior.get("organizationUuid", "") == current_org_uuid
-            ):
-                carried = self._carried_settings(prior)
-            if migrate_from:
-                carried.update(self._carried_settings(data["accounts"][migrate_from]))
-
-        if alias is not None:
-            conflict = self._alias_in_use(alias, exclude_num=account_num)
-            if conflict is not None:
-                raise ValidationError(
-                    f"Alias '{alias}' is already used by account {conflict}"
+            # One prompt for everything this add removes. It names the account
+            # being added: the live login is not always the one the caller had
+            # in mind, and a move out of another slot is as destructive as an
+            # overwrite.
+            if (occupant or migrate_from) and not assume_yes:
+                config = self._read_json(self._get_claude_config_path(), strict=True) or {}
+                self._reject_identity_drift_since_verify(identity)
+                incoming_tag = self._get_display_tag(
+                    (config.get("oauthAccount") or {}).get("organizationName", "")
                 )
+                notes = []
+                if migrate_from:
+                    profile = (
+                        " and its `ccswap run` profile removed"
+                        if self._session_dir(migrate_from, current_email).exists()
+                        else ""
+                    )
+                    notes.append(
+                        f"It lives in slot {migrate_from} now; "
+                        f"slot {migrate_from} will be emptied{profile}."
+                    )
+                if occupant:
+                    notes.append(f"Slot {slot} holds {occupant}; it will be removed.")
+                try:
+                    answer = input(
+                        f"Add {current_email} [{incoming_tag}] to slot {slot}? "
+                        f"{' '.join(notes)} [y/N] "
+                    ).strip().lower()
+                except KeyboardInterrupt:
+                    print(f"\n{dimmed('Cancelled')}")
+                    return
+                except (EOFError, RuntimeError):  # RuntimeError: stdin closed
+                    print()
+                    # Into a free slot, `move` then this add asks nothing.
+                    way = (
+                        f" Run `ccswap move {migrate_from} {slot}` first, "
+                        "then the add again."
+                        if migrate_from
+                        and not occupant
+                        and slot <= 99  # move's own limit for a new slot
+                        else ""
+                    )
+                    raise ClaudeSwitchError(
+                        "Nothing was changed: this add needs a yes, and no "
+                        f"answer could be read.{way}"
+                    ) from None
+                if answer not in ("y", "yes"):
+                    print(dimmed("Cancelled"))
+                    return
 
-        # Read new account credentials BEFORE any destructive operations
+        # Read the live login before the lock: the ownership check asks the
+        # network.
         current_creds = self._read_capture_credentials()
         if current_creds is None:
             raise CredentialReadError("Failed to read credentials for current account")
@@ -5090,6 +5203,28 @@ class ClaudeAccountSwitcher:
         current_creds = self._reject_foreign_credential_capture(
             current_creds, current_email, current_org_uuid, current_account_uuid
         )
+
+        with FileLock(self.lock_file):
+            self._add_account_locked(slot, alias, identity, current_creds, listed)
+
+    def _add_account_locked(
+        self,
+        slot: int | None,
+        alias: str | None,
+        identity: tuple[str, str, str],
+        current_creds: str,
+        listed: dict | None,
+    ) -> None:
+        """Rest of :meth:`add_account`; the caller holds ``self.lock_file``.
+
+        ``identity`` and ``current_creds`` are the live login as verified.
+        ``listed`` is the account list the ``--slot`` question was made from;
+        without ``--slot`` it is None and the slot is chosen here.
+        """
+        current_email, current_org_uuid, _ = identity
+
+        # AFTER the reads, because they license those bytes, and under the
+        # lock, because a switch can land before it is taken.
         self._reject_credential_drift_since_verify(current_creds)
 
         config_path = self._get_claude_config_path()
@@ -5100,25 +5235,118 @@ class ClaudeAccountSwitcher:
         except PermissionError:
             raise ConfigError("Permission denied reading Claude config")
 
-        # Get account UUID and org fields. Read strictly, because the ownership
-        # probe's network round-trip sits between the identity read this add was
-        # verified against and this one: a `.claude.json` caught mid-rewrite came
-        # back as None and the `.get` below died with a raw AttributeError, which
-        # `cli.py`'s `except ClaudeSwitchError` does not catch -- so `--json`
-        # emitted no envelope at all. Falling back to `{}` is not the answer
-        # either; it would blank the uuid and org fields of a slot whose live
-        # config carries real ones. `strict` speaks for a file that is THERE but
-        # unreadable, so None now means only that it was deleted in that same
-        # window, which is the refusal the read above already makes.
+        # Strict: a config caught mid-rewrite is a refusal, never blank org fields.
         config_data = self._read_json(config_path, strict=True)
         if config_data is None:
             raise ConfigError("Claude config file not found")
+
+        # THE TRIPLE THAT WAS READ, never a rebuild from the unpacked
+        # names. A sibling change overwrites two of them with an un-spliced
+        # email and org while leaving the third literal, and the mix
+        # describes no real account -- so the guard would compare it against
+        # a fresh read, never match, and refuse every time instead of only
+        # on a race.
+        self._reject_identity_drift_since_verify(identity)
+
         oauth_data = config_data.get("oauthAccount", {})
         account_uuid = oauth_data.get("accountUuid", "") or ""
         organization_uuid = oauth_data.get("organizationUuid", "") or ""
         organization_name = oauth_data.get("organizationName", "") or ""
 
-        self._reject_identity_drift_since_verify(identity)
+        fresh = self._sequence_data_still_there()
+        held = self._find_account_slot(fresh, current_email, current_org_uuid)
+
+        # When no slot specified and account already exists, refresh credentials in place
+        if slot is None and held is not None:
+            account_num = held
+            matched_org_name = fresh["accounts"][account_num].get("organizationName", "")
+
+            if alias is not None:
+                conflict = self._alias_in_use(alias, exclude_num=account_num)
+                if conflict is not None:
+                    raise ValidationError(
+                        f"Alias '{alias}' is already used by account {conflict}"
+                    )
+
+            self._write_account_credentials(account_num, current_email, current_creds)
+            self._write_account_config(account_num, current_email, current_config)
+            self._usage_store.clear_dead_token(
+                [account_num], {account_num: (current_email, current_org_uuid)}
+            )
+
+            if alias is not None:
+                fresh["accounts"][account_num]["alias"] = alias
+
+            fresh["activeAccountNumber"] = int(account_num)
+            fresh["lastUpdated"] = get_timestamp()
+            self._write_json(self.sequence_file, fresh)
+
+            tag = self._get_display_tag(matched_org_name)
+            self._logger.info(f"Updated credentials for account {account_num}: {current_email}")
+            print(
+                f"{accent('Updated credentials')} for Account {account_num} "
+                f"({current_email} {muted(f'[{tag}]')})."
+            )
+            return
+
+        displace_slot = None  # slot to clean up (occupied by different account)
+        migrate_from = None   # old slot to clean up (same account, different slot)
+
+        if slot is None:
+            account_num = str(self._get_next_account_number())
+        else:
+            account_num = str(slot)
+            migrate_from = held if held != account_num else None
+            existing = fresh["accounts"].get(account_num)
+            if existing and not (
+                existing.get("email") == current_email
+                and existing.get("organizationUuid", "") == current_org_uuid
+            ):
+                displace_slot = (
+                    account_num,
+                    existing.get("email", "unknown"),
+                    existing.get("organizationUuid", "") or "",
+                )
+
+        if alias is not None:
+            conflict = self._alias_in_use(alias, exclude_num=account_num)
+            if conflict is not None:
+                raise ValidationError(
+                    f"Alias '{alias}' is already used by account {conflict}"
+                )
+
+        # Another terminal can reassign a slot, or change its settings, while
+        # the question is open.
+        carried: dict = {}
+        if slot is not None:
+            listed_in = self._find_account_slot(
+                listed, current_email, current_org_uuid
+            )
+            for num in filter(None, (listed_in, account_num, migrate_from)):
+                self._reject_changed_slot(num, listed, fresh)
+
+            # Capture the settings the user put on the slot before the
+            # destructive cleanup below deletes the old record (same account
+            # moving slots, or refreshing in place). The alias and the
+            # disabled flag belong to the account, not to the login being
+            # refreshed, so losing them here would silently return a parked
+            # account to automatic rotation. Only a record belonging to
+            # the SAME account is read: a displaced occupant's lineage ends with
+            # it, and the newcomer must not inherit its state.
+            prior = fresh["accounts"].get(account_num) or {}
+            if (
+                prior.get("email") == current_email
+                and prior.get("organizationUuid", "") == current_org_uuid
+            ):
+                carried = self._carried_settings(prior)
+            if migrate_from:
+                carried.update(self._carried_settings(fresh["accounts"][migrate_from]))
+
+        # Both slots are checked before the first delete: a refusal removes nothing.
+        if displace_slot:
+            self._ensure_no_live_session(*displace_slot[:2], "the add")
+        if migrate_from:
+            self._ensure_no_live_session(migrate_from, current_email, "the add")
 
         # Now safe to perform destructive cleanup (new account data is in memory)
         if displace_slot:
@@ -5501,6 +5729,7 @@ class ClaudeAccountSwitcher:
         email: str | None = None,
         slot: int | None = None,
         assume_yes: bool = False,
+        shown: dict | None = None,
     ) -> None:
         """Register a raw OAuth setup-token or managed API key as a new account.
 
@@ -5526,6 +5755,9 @@ class ClaudeAccountSwitcher:
                    priority.
             assume_yes: Skip the occupied-slot overwrite prompt (callers with
                    their own confirmation UI, e.g. the TUI, confirm first).
+            shown: Such a caller hands over ``slot``'s row of the account list
+                   as it showed it, ``{}`` for a slot shown as free. A slot
+                   that no longer matches is refused.
         """
         self._refuse_session_shell()
         import getpass
@@ -5553,25 +5785,26 @@ class ClaudeAccountSwitcher:
 
         self._setup_directories()
         self._init_sequence_file()
-        self._migrate_org_fields()
+        with FileLock(self.lock_file):
+            self._migrate_org_fields()
 
         # Synthesize a placeholder email when one isn't provided. These tokens
         # have no real email metadata, so requiring users to invent one is
-        # noise; the slot number gives every default account a unique key.
-        if not email:
-            if slot is None:
-                slot = self._get_next_account_number()
-            label = "api-key" if is_api_key else "setup-token"
-            email = f"{label}-{slot}@token.local"
+        # noise. A swap or move leaves such an address on another slot, and
+        # that does not make the two tokens one account. Without a slot either,
+        # the locked part numbers and names it.
+        made_up = not email and slot is not None
+        if made_up:
+            email = self._placeholder_email(slot, is_api_key)
 
         # Don't silently overwrite/convert an existing account of the other kind:
         # identity is matched on (email, org) only, so an api-key and an OAuth
         # account sharing an email would be indistinguishable at switch time.
-        self._reject_cross_kind_collision(email, is_api_key)
+        if email:
+            self._reject_cross_kind_collision(email, is_api_key)
 
         # Build the credential payload by kind: a managed key is stored raw; an
-        # OAuth setup-token is wrapped in Claude Code's credential JSON. The
-        # synthesized config is identical for both (no real org metadata).
+        # OAuth setup-token is wrapped in Claude Code's credential JSON.
         if is_api_key:
             credentials = token
         else:
@@ -5581,6 +5814,86 @@ class ClaudeAccountSwitcher:
                     "scopes": list(SETUP_TOKEN_SCOPES),
                 }
             })
+        # Ask before anything is written. The locked part reads the list again
+        # and refuses when a slot the question was about has changed.
+        asked = None
+        if slot is not None:
+            if slot < 1:
+                raise ConfigError("Slot number must be >= 1")
+            asked = self._sequence_data_still_there()
+            if made_up:
+                other = self._find_account_slot(asked, email, "")
+                if other not in (None, str(slot)):
+                    raise ClaudeSwitchError(
+                        f"Slot {other} already uses the address {email}; "
+                        "give an email (--email) to name this token."
+                    )
+            existing = asked.get("accounts", {}).get(str(slot))
+            if existing is not None and not (
+                existing.get("email") == email
+                and existing.get("organizationUuid", "") == ""
+            ):
+                existing_email = existing.get("email", "unknown")
+                existing_tag = self._get_display_tag(existing.get("organizationName", ""))
+                warning(f"Slot {slot} already occupied")
+                print(f"{existing_email} {muted(f'[{existing_tag}]')}")
+                if not assume_yes:
+                    try:
+                        answer = input(f"Overwrite slot {slot}? [y/N] ").strip().lower()
+                    except KeyboardInterrupt:
+                        print(f"\n{dimmed('Cancelled')}")
+                        return
+                    except (EOFError, RuntimeError):  # RuntimeError: stdin closed
+                        print()
+                        raise ClaudeSwitchError(
+                            "Nothing was changed: this add needs a yes, and no "
+                            "answer could be read."
+                        ) from None
+                    if answer not in ("y", "yes"):
+                        print(dimmed("Cancelled"))
+                        return
+
+        with FileLock(self.lock_file):
+            self._add_token_locked(
+                credentials, email, slot, is_api_key, asked, shown
+            )
+
+    @staticmethod
+    def _placeholder_email(slot: int, is_api_key: bool) -> str:
+        label = "api-key" if is_api_key else "setup-token"
+        return f"{label}-{slot}{TOKEN_PLACEHOLDER_DOMAIN}"
+
+    def _add_token_locked(
+        self,
+        credentials: str,
+        email: str | None,
+        slot: int | None,
+        is_api_key: bool,
+        asked: dict | None,
+        shown: dict | None,
+    ) -> None:
+        """Rest of :meth:`add_account_from_token`; the caller holds
+        ``self.lock_file``.
+
+        ``asked`` is the account list read for ``--slot``, before any
+        question. Without ``--slot`` the slot is chosen here, and so is the
+        address of an account given neither.
+        """
+        data = self._sequence_data_still_there()
+        if slot is not None and shown is not None:
+            self._reject_changed_slot(
+                str(slot), {"accounts": {str(slot): shown}}, data
+            )
+        if not email:
+            slot = self._get_next_account_number()
+            while self._find_account_slot(
+                data, self._placeholder_email(slot, is_api_key), ""
+            ):
+                slot += 1
+            email = self._placeholder_email(slot, is_api_key)
+        self._reject_cross_kind_collision(email, is_api_key)
+
+        # The same for both kinds (no real org metadata).
         config = json.dumps({
             "oauthAccount": {
                 "emailAddress": email,
@@ -5592,8 +5905,7 @@ class ClaudeAccountSwitcher:
 
         # If the account already exists (same email, personal), refresh in place.
         if slot is None and self._account_exists(email, ""):
-            seq = self._get_sequence_data()
-            account_num = self._find_account_slot(seq, email, "")
+            account_num = self._find_account_slot(data, email, "")
             if account_num is None:
                 raise ConfigError(
                     f"Existing account metadata for {email} is inconsistent"
@@ -5607,8 +5919,8 @@ class ClaudeAccountSwitcher:
             self._usage_store.clear_dead_token(
                 [account_num], {account_num: (email, "")}
             )
-            seq["lastUpdated"] = get_timestamp()
-            self._write_json(self.sequence_file, seq)
+            data["lastUpdated"] = get_timestamp()
+            self._write_json(self.sequence_file, data)
             kind_label = "API key" if is_api_key else "token"
             self._logger.info(f"Updated {kind_label} for account {account_num}: {email}")
             print(
@@ -5621,41 +5933,29 @@ class ClaudeAccountSwitcher:
         migrate_from = None
 
         if slot is not None:
-            if slot < 1:
-                raise ConfigError("Slot number must be >= 1")
             account_num = str(slot)
-            data = self._get_sequence_data()
 
             if self._account_exists(email, ""):
                 old_num = self._find_account_slot(data, email, "")
                 if old_num and old_num != account_num:
                     migrate_from = old_num
 
-            if account_num in data.get("accounts", {}):
-                existing = data["accounts"][account_num]
-                existing_email = existing.get("email", "unknown")
-                is_same = (
-                    existing_email == email
-                    and existing.get("organizationUuid", "") == ""
+            if asked is not None:
+                asked_from = self._find_account_slot(asked, email, "")
+                for num in (asked_from, account_num, migrate_from):
+                    if num:
+                        self._reject_changed_slot(num, asked, data)
+
+            existing = data.get("accounts", {}).get(account_num)
+            if existing is not None and not (
+                existing.get("email") == email
+                and existing.get("organizationUuid", "") == ""
+            ):
+                displace_slot = (
+                    account_num,
+                    existing.get("email", "unknown"),
+                    existing.get("organizationUuid", "") or "",
                 )
-                if not is_same:
-                    existing_tag = self._get_display_tag(existing.get("organizationName", ""))
-                    warning(f"Slot {slot} already occupied")
-                    print(f"{existing_email} {muted(f'[{existing_tag}]')}")
-                    if not assume_yes:
-                        try:
-                            answer = input(f"Overwrite slot {slot}? [y/N] ").strip().lower()
-                        except (EOFError, KeyboardInterrupt):
-                            print(f"\n{dimmed('Cancelled')}")
-                            return
-                        if answer not in ("y", "yes"):
-                            print(dimmed("Cancelled"))
-                            return
-                    displace_slot = (
-                        account_num,
-                        existing_email,
-                        existing.get("organizationUuid", "") or "",
-                    )
         else:
             account_num = str(self._get_next_account_number())
 
@@ -5728,31 +6028,36 @@ class ClaudeAccountSwitcher:
             f"{muted('[personal]')} {muted(f'(from {source_label})')}"
         )
 
-    def remove_account(self, identifier: str, assume_yes: bool = False) -> None:
+    def remove_account(
+        self, identifier: str, assume_yes: bool = False, shown: dict | None = None
+    ) -> None:
         """Remove account from managed accounts.
 
         When ``assume_yes`` is True the confirmation prompt is skipped (used by
         the TUI, which collects confirmation before calling).
+
+        A caller that asked its own question hands over ``shown``, the slot's
+        row of the account list as the question showed it. A slot that no
+        longer holds that account is refused.
         """
         self._refuse_session_shell()
         if not self.sequence_file.exists():
             raise ConfigError("No accounts are managed yet")
 
-        # Ensure org fields are migrated before resolving accounts
-        self._get_sequence_data_migrated()
+        # One read names the account. The slot must still hold it under the lock.
+        data = self._get_sequence_data_migrated() or {}
 
         # Resolve identifier
         if not identifier.isdigit():
-            is_alias = self._find_account_by_alias(identifier) is not None
+            is_alias = self._find_account_by_alias(identifier, data) is not None
             if not is_alias and not self._validate_email(identifier):
                 raise ValidationError(f"Invalid account identifier: {identifier}")
 
             # For email identifiers, handle ambiguous matches interactively.
             # Aliases are unique by construction, so they never hit this.
             if not is_alias:
-                data = self._get_sequence_data()
                 matches = [
-                    num for num, acc in (data or {}).get("accounts", {}).items()
+                    num for num, acc in data.get("accounts", {}).items()
                     if (acc.get("email") or "").lower() == identifier.lower()
                 ]
                 if len(matches) > 1:
@@ -5767,13 +6072,12 @@ class ClaudeAccountSwitcher:
                         return
                     identifier = choice
 
-        account_num = self._resolve_account_identifier(identifier)
+        account_num = self._resolve_account_identifier(identifier, data)
         if not account_num:
             raise AccountNotFoundError(
                 f"No account found with identifier: {identifier}"
             )
 
-        data = self._get_sequence_data()
         account_info = data.get("accounts", {}).get(account_num)
 
         if not account_info:
@@ -5797,6 +6101,27 @@ class ClaudeAccountSwitcher:
             if confirm.lower() != "y":
                 print(dimmed("Cancelled"))
                 return
+
+        with FileLock(self.lock_file):
+            self._remove_account_locked(account_num, data, shown)
+
+    def _remove_account_locked(
+        self, account_num: str, asked: dict, shown: dict | None
+    ) -> None:
+        """Rest of :meth:`remove_account`; the caller holds ``self.lock_file``.
+
+        ``asked`` is the account list the question was asked from, ``shown``
+        the row a caller's own question showed. The slot must still hold that
+        account, and the list written back is the one read here.
+        """
+        data = self._get_sequence_data() or {}
+        if shown is not None:
+            self._reject_changed_slot(
+                account_num, {"accounts": {account_num: shown}}, data
+            )
+        self._reject_changed_slot(account_num, asked, data)
+        account_info = data["accounts"][account_num]
+        email = account_info.get("email")
 
         # Remove backup files
         self._delete_account_files(account_num, email)
@@ -6439,8 +6764,15 @@ class ClaudeAccountSwitcher:
                                 ),
                             )
                         if result.error is not None:
-                            # Transient (network) failure: backoff via store.
-                            return FetchRecord(error="refresh-failed")
+                            # Transient failure: backoff via store. A network
+                            # failure keeps its kind so callers can tell it
+                            # from a dead token.
+                            return FetchRecord(
+                                error=(
+                                    "network" if result.offline
+                                    else "refresh-failed"
+                                )
+                            )
                         working = result.credentials
                         posted = True
                         # Our own POST produced this lineage — self-attributed,
@@ -6497,6 +6829,29 @@ class ClaudeAccountSwitcher:
                             break
                         except Exception:
                             live_ok = False
+                    stashed = False
+                    if posted and not backup_ok and not live_ok:
+                        # The successor is the slot's only working login. Keyed
+                        # to the stored one, so the next refresh or switch
+                        # that reads the slot adopts it.
+                        try:
+                            self._store._write_unclaimed_credential(
+                                working,
+                                {
+                                    "reason": "recovery-persist-failed",
+                                    "configSlot": account_num,
+                                    "consumedFp": backup_fp,
+                                    "fingerprint": oauth.credential_fingerprint(
+                                        working
+                                    ),
+                                },
+                            )
+                            stashed = True
+                        except Exception:
+                            self._logger.warning(
+                                "Could not set aside account %s's renewed "
+                                "login.", account_num, exc_info=True,
+                            )
                     if live_ok:
                         self._ahead_unwritten.pop((account_num, email), None)
                     else:
@@ -6507,6 +6862,9 @@ class ClaudeAccountSwitcher:
                             else "consumed refresh",
                             account_num,
                             "" if backup_ok
+                            else "; its backup could not be written either, "
+                                 "so the renewed login was set aside"
+                            if stashed
                             else "; the rotated credential was NOT persisted "
                                  "anywhere — re-login may be required",
                         )
@@ -7282,7 +7640,8 @@ class ClaudeAccountSwitcher:
         )
         ident = {num: (email, org)}
         entry = self._usage_store.entries(ident).get(num)
-        if entry is None:
+        # No strike: nothing to bind, so no credential is read.
+        if entry is None or not entry.token_dead():
             return False
         is_active = num == self.current_account_number()
         # The backup is a stored source on BOTH paths — directly when idle,
@@ -8191,6 +8550,11 @@ class ClaudeAccountSwitcher:
             "warnings": warnings or [],
         }
 
+    def _struck_from_data(self, data: dict, num: str) -> bool:
+        """Whether the slot's stored login is already struck as rejected."""
+        email = data.get("accounts", {}).get(num, {}).get("email", "")
+        return self._slot_token_dead(num, email)
+
     def switch(
         self,
         strategy: str | None = None,
@@ -8263,14 +8627,17 @@ class ClaudeAccountSwitcher:
 
             target = str(preferred)
             target_disabled = self._disabled_from_data(data, target)
-            if target_disabled or not self._account_is_switchable(target):
+            usable = not target_disabled and self._account_is_switchable(target)
+            if not usable or self._struck_from_data(data, target):
                 if target_disabled:
                     reason = console_reason = "(disabled)"
+                elif usable:
+                    reason = console_reason = "(credential rejected by the API)"
                 else:
                     reason = "(no stored credentials/config)"
                     console_reason = (
-                        "(no stored credentials/config, re-add with "
-                        f"ccswap --add-account --slot {target})"
+                        "(no stored credentials/config, restore it with "
+                        f"{self._restore_command(target)})"
                     )
                 if json_output:
                     warnings.append(f"Skipped Account-{target} {reason}")
@@ -8280,12 +8647,15 @@ class ClaudeAccountSwitcher:
                     (str(num) for num in sequence
                      if str(num) != target
                      and not self._disabled_from_data(data, str(num))
-                     and self._account_is_switchable(str(num))),
+                     and self._account_is_switchable(str(num))
+                     and not self._struck_from_data(data, str(num))),
                     None,
                 )
                 if not fallback:
                     if any(
-                        self._account_is_switchable(str(num)) for num in sequence
+                        self._account_is_switchable(str(num))
+                        and not self._struck_from_data(data, str(num))
+                        for num in sequence
                     ):
                         raise ConfigError(
                             "No accounts remain in rotation. Re-enable one with: "
@@ -8293,7 +8663,7 @@ class ClaudeAccountSwitcher:
                         )
                     raise ConfigError(
                         "No managed accounts have valid stored credentials/config. "
-                        "Re-add a slot with: ccswap --add-account --slot <number>"
+                        "Sign in to a slot again with: ccswap relogin <number>"
                     )
                 target = fallback
             op = self._perform_switch(target, emit_output=not json_output)
@@ -8551,8 +8921,19 @@ class ClaudeAccountSwitcher:
                 else:
                     print(
                         f"{accent('Skipping')} Account-{candidate} "
-                        f"(no stored credentials/config, re-add with "
-                        f"ccswap --add-account --slot {candidate})"
+                        f"(no stored credentials/config, restore it with "
+                        f"{self._restore_command(candidate)})"
+                    )
+                continue
+            if self._struck_from_data(data, candidate):
+                if json_output:
+                    warnings.append(
+                        f"Skipped Account-{candidate} (credential rejected by the API)"
+                    )
+                else:
+                    print(
+                        f"{accent('Skipping')} Account-{candidate} "
+                        "(credential rejected by the API)"
                     )
                 continue
             if strategy == "next-available":
@@ -8625,7 +9006,7 @@ class ClaudeAccountSwitcher:
                 )
             print(dimmed(
                 "No other accounts have valid stored credentials/config.\n"
-                "Re-add a skipped slot with: ccswap --add-account --slot <number>"
+                "Sign in to a skipped slot again with: ccswap relogin <number>"
             ))
             return None
 
@@ -9019,21 +9400,18 @@ class ClaudeAccountSwitcher:
           collect-pass probe in this process already condemned this exact
           lineage (a cached definitive verdict, revalidated against the
           slot's current identity). Routed like ``"alien"``: preserved,
-          never written — a transient probe failure must not let the
-          fail-open backup poison the slot with bytes we have already
-          proven foreign (this switch may BE the repair that verdict
+          never written (this switch may BE the repair that verdict
           triggered).
         - ``"unresolved"``     — mismatch and identity could not be
           established (offline, endpoint failure, malformed response, no
           access token in the blob, bytes moved since the pre-lock read) —
           or was only *partially* established: a response missing email or
           organization matching nothing is indistinguishable from schema
-          drift, and preserve-and-skip on drift would silently recreate the
-          fail-closed behavior this design forbids. Returned only when no
-          other slot's stored backup holds the lineage either. The caller
-          falls back to the exact pre-fix backup: the identity oracle is advisory, and
-          endpoint state must never change switch behavior beyond skipping
-          the extra safety.
+          drift. Returned only when no other slot's stored backup holds the
+          lineage and the dates do not show the slot's own newer login
+          (:meth:`_live_is_own_newer_generation`). Preserved in a safety copy
+          and written into no slot: the live bytes can be another account's,
+          and the slot's backup its only login. The switch still completes.
         """
         kind, foreign_slot = self._attribute_live_credential(
             current_account, current_email, original_creds, provenance, data,
@@ -9042,9 +9420,20 @@ class ClaudeAccountSwitcher:
             kind in ("own-family", "own-rotated", "unresolved")
             and data.get("accounts", {}).get(current_account, {}).get("kind")
             == "api_key"
-            and not looks_like_api_key(original_creds)
         ):
-            return ("api-key-mismatch", None)
+            if not looks_like_api_key(original_creds):
+                return ("api-key-mismatch", None)
+            if kind == "unresolved" and current_account == str(
+                data.get("activeAccountNumber")
+            ) and not any(
+                self._read_account_credentials_ex(num, acct.get("email", ""))[1]
+                for num, acct in data["accounts"].items()
+                if num != current_account
+            ):
+                # A key has nothing to look up. The config and the roster both
+                # name this slot, and every other slot was read and does not
+                # store it, so it is this slot's new key.
+                return ("own-rotated", None)
         return (kind, foreign_slot)
 
     def _ahead_unreadable_message(self) -> str:
@@ -9075,6 +9464,19 @@ class ClaudeAccountSwitcher:
             == oauth.credential_fingerprint(original_creds)
         ):
             return ("own-family", None)
+        live_oauth = oauth.extract_oauth_data(original_creds)
+        if (
+            backup
+            and live_oauth
+            and live_oauth.get("accessToken")
+            and not live_oauth.get("refreshToken")
+            and not (oauth.extract_oauth_data(backup) or {}).get("refreshToken")
+            and oauth.access_token_fingerprint(backup)
+            == oauth.access_token_fingerprint(original_creds)
+        ):
+            # A setup token has no refresh token, so its fingerprint covers
+            # the MCP sign-ins stored beside it, which change on their own.
+            return ("own-family", None)
         if backup and self._ahead_unwritten.matches((current_account, current_email), (
             oauth.credential_fingerprint(original_creds),
             oauth.credential_fingerprint(backup),
@@ -9082,7 +9484,6 @@ class ClaudeAccountSwitcher:
             # Live holds the pair refresh-ahead spent; the backup holds its
             # only saved successor. Keep the backup.
             return ("own-superseded", None)
-        live_oauth = oauth.extract_oauth_data(original_creds)
         if live_oauth is not None and not (
             live_oauth.get("accessToken") or live_oauth.get("refreshToken")
         ):
@@ -9203,20 +9604,22 @@ class ClaudeAccountSwitcher:
         A lineage a collect pass already found not to be this slot's stays
         ``"known-foreign"`` unless the ids name its owner. A login without
         ids, or whose ids settle nothing because this slot records no uuid,
-        stays ``"unresolved"``.
+        is ``"own-rotated"`` when its dates show this slot's newer login
+        (:meth:`_live_is_own_newer_generation`), else ``"unresolved"``.
         """
         ids = oauth.login_account_ids(original_creds)
         owner = self._slot_for_login_ids(data, *ids) if ids else None
         if owner is not None and owner != current_account:
             return self._foreign_verdict(owner, original_creds, data)
-        if self._probe_verdicts.get(
+        verdict = self._probe_verdicts.get(
             self._lineage_key(
                 current_account, current_email,
                 oauth.credential_fingerprint(original_creds) or "",
             )
-        ) is False:
+        )
+        if verdict is False:
             return ("known-foreign", None)
-        if owner is not None:
+        if owner is not None or verdict:  # its ids, or an earlier lookup, name this slot
             if self._slot_supersedes_live(
                 current_account, current_email, backup, original_creds
             ):
@@ -9225,14 +9628,64 @@ class ClaudeAccountSwitcher:
         kind, slot = self._verdict_without_identity(
             current_account, original_creds, data
         )
+        if kind != "unresolved":
+            return (kind, slot)
         own = data.get("accounts", {}).get(current_account, {})
-        if (
-            kind == "unresolved"
-            and ids
-            and self._login_ids_fit_slot(own, *ids) is False
-        ):
+        if ids and self._login_ids_fit_slot(own, *ids) is False:
             return ("alien", None)
+        # Last: dates are weaker evidence than any answer above.
+        if self._live_is_own_newer_generation(
+            current_account, original_creds, backup, data
+        ):
+            return ("own-rotated", None)
         return (kind, slot)
+
+    def _live_is_own_newer_generation(
+        self, current_account: str, live: str, backup: str | None, data: dict
+    ) -> bool:
+        """Whether the dates show ``live`` to be a refresh of this slot's
+        stored login: the same sign-in (``refreshTokenExpiresAt`` within the
+        jitter), a later access token and a full token pair.
+
+        False when another slot's login has that sign-in date too, or cannot
+        be read to rule it out, and when a date is missing or no number.
+        """
+        def dates(credentials: str) -> tuple[float, float]:
+            found = oauth.extract_oauth_data(credentials) or {}
+            # Not float(), which reads a number out of text.
+            return (
+                (found.get("refreshTokenExpiresAt") or 0) + 0.0,
+                (found.get("expiresAt") or 0) + 0.0,
+            )
+
+        pair = oauth.extract_oauth_data(live) or {}
+        if not (backup and pair.get("accessToken") and pair.get("refreshToken")):
+            return False
+        try:
+            signed_in, ends = dates(live)
+            own_signed_in, own_ends = dates(backup)
+            # `not <=` so that NaN, which fails every comparison, refuses.
+            if (
+                not (signed_in and own_signed_in and ends > own_ends > 0)
+                or not abs(signed_in - own_signed_in) <= _SIGN_IN_DATE_JITTER_MS
+            ):
+                return False
+            for num, account in data.get("accounts", {}).items():
+                if num == current_account:
+                    continue
+                other, unreadable = self._read_account_credentials_ex(
+                    num, account.get("email", "")
+                )
+                if unreadable:
+                    return False
+                other_signed_in = dates(other)[0] if other else 0
+                if other_signed_in and not (
+                    abs(signed_in - other_signed_in) > _SIGN_IN_DATE_JITTER_MS
+                ):
+                    return False
+        except (TypeError, OverflowError):
+            return False
+        return True
 
     def _verdict_without_identity(
         self, current_account: str, original_creds: str, data: dict
@@ -9307,11 +9760,12 @@ class ClaudeAccountSwitcher:
                 "credentialsMtime": creds_mtime,
             },
         )
-        # A login set aside as displaced can be the slot's own, older one.
+        # A login set aside as displaced can be the slot's own, older one, and
+        # an unresolved one the slot's own newer one.
         message = (
             "Live credential set aside before it was replaced, under "
             "Account-%s (%s): stashed as %s (credentials mtime %s)."
-            if reason == "displaced-live-login" else
+            if reason in ("displaced-live-login", "unresolved") else
             "Live credential does not belong to Account-%s (%s): stashed as %s "
             "(credentials mtime %s). Something outside ccswap rewrote the live "
             "login after the last switch."
@@ -9400,7 +9854,7 @@ class ClaudeAccountSwitcher:
             return False
 
     def _read_target_credentials(self, account_num: str, email: str) -> str:
-        """The switch target's stored credential, or a SwitchError naming why.
+        """The switch target's stored credential, or a TargetSlotError naming why.
 
         One helper because `_perform_switch` reads the target twice — the
         direct-activation branch (fresh machine, post-import, --force) and
@@ -9420,15 +9874,34 @@ class ClaudeAccountSwitcher:
             # The backup may exist but the Keychain cannot be read right now
             # (locked / non-GUI session) — a re-add would needlessly burn the
             # stored grant.
-            raise SwitchError(
+            raise TargetSlotError(
                 f"Account-{account_num}'s backup is in the macOS Keychain "
                 f"but it is unreadable right now (locked or no GUI "
                 f"session). Retry from a GUI terminal; do not re-add."
             )
-        raise SwitchError(
+        raise TargetSlotError(
             f"Account-{account_num} has no stored credentials. "
-            f"Re-add with: ccswap --add-account --slot {account_num}"
+            f"Restore it with: {self._restore_command(account_num)}"
         )
+
+    def _parsed_target_config(
+        self, account_num: str, email: str
+    ) -> tuple[dict, dict]:
+        """The switch target's config backup, parsed, and its ``oauthAccount``."""
+        try:
+            text = self._read_account_config(account_num, email)
+            if not text:
+                raise TargetSlotError(
+                    f"Account-{account_num} has no stored config backup. "
+                    f"Re-add with: ccswap --add-account --slot {account_num}"
+                )
+            config = json.loads(text)
+        except (OSError, ValueError) as exc:
+            raise TargetSlotError(f"Invalid backup config: {exc}")
+        oauth_section = config.get("oauthAccount") if isinstance(config, dict) else None
+        if not oauth_section:
+            raise TargetSlotError("Invalid oauthAccount in backup")
+        return config, oauth_section
 
     def _refuse_lapsed_login(self, account_num: str, email: str, creds: str) -> None:
         """Refuse to activate a stored login whose ``refreshTokenExpiresAt`` is past.
@@ -9443,7 +9916,7 @@ class ClaudeAccountSwitcher:
         expires_at = oauth.login_expires_at_epoch(creds)
         if expires_at is None or expires_at > time.time():
             return
-        raise SwitchError(
+        raise TargetSlotError(
             f"Account-{account_num} ({email}): its saved login expired "
             f"{oauth.login_expiry_clock(expires_at)}, so switching to it would "
             f"sign Claude Code out. Renew it first with: "
@@ -9505,7 +9978,7 @@ class ClaudeAccountSwitcher:
         The post-switch display runs after the lock releases so that persist
         callbacks inside list_accounts() can re-acquire it.
         """
-        from ccswap.session import scan_live_sessions
+        from ccswap.session import scan_live_sessions, session_details
 
         self._refuse_session_shell()
         self._require_file_backup(target_account)
@@ -9523,13 +9996,19 @@ class ClaudeAccountSwitcher:
         pre_data = self._get_sequence_data() or {}
         pre_account = pre_data.get("accounts", {}).get(target_account, {})
         pre_email = pre_account.get("email", "")
-        if pre_email:
+        # A key has no refresh token to go stale, and its slot adopts no
+        # session login (_session_profile_ahead).
+        if pre_email and self._account_kind(target_account) != "api_key":
             pre_org = pre_account.get("organizationUuid", "") or ""
             sessions, unreadable = scan_live_sessions(
                 self._session_dir(target_account, pre_email)
             )
             pids = [s.pid for s in sessions]
             if pids or unreadable:
+                # Only for a person at the terminal: the auto-switch engine
+                # logs and publishes what a quiet switch raises, and these
+                # lines hold session titles and directories.
+                details = session_details(sessions) if emit_output else ""
                 if self._session_profile_ahead(target_account, pre_email, pre_org):
                     who = (
                         "a live session-mode Claude instance "
@@ -9537,14 +10016,14 @@ class ClaudeAccountSwitcher:
                         if pids
                         else f"{unreadable} session record(s) that could not be read"
                     )
-                    raise SwitchError(
+                    raise TargetSlotError(
                         f"Account-{target_account} ({pre_email}) has {who}, and "
                         "its session profile's credential has rotated past the "
                         "stored backup: the backup is a consumed generation, and "
                         "activating it would fail with invalid_grant on its first "
                         "refresh. Exit the session (its credential is adopted into "
                         "the backup once nothing runs against it), or switch to "
-                        "another account."
+                        f"another account.{details}"
                     )
                 if pids:
                     msg = (
@@ -9554,7 +10033,7 @@ class ClaudeAccountSwitcher:
                         "account as both the default login and a session can make "
                         "one copy's token go stale if the server rotates it. If the "
                         "session later fails to authenticate, exit it and re-run "
-                        f"'ccswap run {target_account}'."
+                        f"'ccswap run {target_account}'.{details}"
                     )
                     if emit_output:
                         warning(msg)
@@ -9573,7 +10052,7 @@ class ClaudeAccountSwitcher:
                     # scan above). Either way the backup is a consumed
                     # generation, and proceeding would activate it silently
                     # -- the very landmine adoption exists to defuse.
-                    raise SwitchError(
+                    raise TargetSlotError(
                         f"Account-{target_account} ({pre_email}) has a session "
                         "profile whose credential has rotated past the stored "
                         "backup, and it could not be adopted into the backup: "
@@ -9641,19 +10120,9 @@ class ClaudeAccountSwitcher:
                 target_creds = self._read_target_credentials(
                     target_account, target_email
                 )
-                target_config = self._read_account_config(target_account, target_email)
-                if not target_config:
-                    raise SwitchError(
-                        f"Account-{target_account} has no stored config backup. "
-                        f"Re-add with: ccswap --add-account --slot {target_account}"
-                    )
-                try:
-                    target_config_data = json.loads(target_config)
-                except json.JSONDecodeError as exc:
-                    raise SwitchError(f"Invalid backup config: {exc}")
-                target_oauth = target_config_data.get("oauthAccount")
-                if not target_oauth:
-                    raise SwitchError("Invalid oauthAccount in backup")
+                target_config_data, target_oauth = self._parsed_target_config(
+                    target_account, target_email
+                )
 
                 # Snapshot live state so a mid-operation failure can be
                 # undone, config identity or not: a wiped or half-written
@@ -9865,13 +10334,40 @@ class ClaudeAccountSwitcher:
                 # says which slot is active; only the classification says who
                 # owns the live bytes (issue #117: an external write here
                 # used to destroy the outgoing slot's refresh token). The
-                # identity oracle is strictly advisory — "unresolved" falls
-                # back to the exact pre-fix backup, so endpoint state never
-                # decides whether a switch completes.
+                # identity oracle is strictly advisory: "unresolved" sets the
+                # live login aside instead of writing it into a slot, so
+                # endpoint state never decides whether a switch completes.
                 kind, foreign_slot = self._classify_outgoing_credential(
                     current_account, current_email, outgoing_creds,
                     provenance, data,
                 )
+                if kind == "unresolved" and target_account == current_account:
+                    # The live login may be this slot's newest one, and the
+                    # stored one already spent, so activating it could cost
+                    # the login. Same no-op as `_self_switch_action`.
+                    self._logger.info(
+                        "Live login of Account-%s could not be verified; "
+                        "self-switch left everything untouched.",
+                        current_account,
+                    )
+                    if emit_output:
+                        print(
+                            f"{accent('Already on')} Account-{target_account} "
+                            f"({target_email})"
+                        )
+                    return {"from": to_ref, "to": to_ref, "warnings": warnings_out}
+                # An unusable target is refused before the outgoing login is
+                # handled, or that login's stash row stays behind. Not on a
+                # switch to the current slot: only some verdicts rewrite its
+                # config in step 1, the others can stash and then fail. The
+                # target's own live login may refill its stored one: read later.
+                target_creds = None
+                if target_account != current_account:
+                    if target_account != foreign_slot:
+                        target_creds = self._read_target_credentials(
+                            target_account, target_email
+                        )
+                    self._parsed_target_config(target_account, target_email)
                 if foreign_slot is not None:
                     # The login being left is that slot's, whichever account
                     # the config names.
@@ -10007,26 +10503,32 @@ class ClaudeAccountSwitcher:
                 elif kind == "unresolved" and self._ahead_unwritten.unreadable():
                     raise SwitchError(self._ahead_unreadable_message())
                 elif kind == "unresolved":
-                    # Ownership could not be established (offline, endpoint
-                    # failure, malformed response, non-OAuth blob). Fail
-                    # open: exact pre-fix backup. Most such divergences are
-                    # the account's own rotation — skipping the backup would
-                    # leave the slot holding a consumed token — and the
-                    # .prev retention inside the write gives even a wrong
-                    # call a best-effort recovery cushion. Log only:
-                    # indistinguishable from a legitimate rotation, so a
-                    # warning would cry wolf.
-                    self._write_account_credentials(
-                        current_account, current_email, outgoing_creds
+                    # The live bytes can be another account's login, and the
+                    # slot's backup the only copy of its own, so keep both.
+                    # Not original_creds: a key slot's live value is the
+                    # managed key, which the switch is about to clear.
+                    self._stash_live_credential(
+                        outgoing_creds, kind, current_account,
+                        provenance.get("resolved"),
                     )
-                    self._write_account_config(
-                        current_account, current_email, original_config
+                    fix = (
+                        "add its key again with: ccswap add-token --slot "
+                        f"{current_account} --email {current_email}"
+                        if data["accounts"][current_account].get("kind")
+                        == "api_key"
+                        else "log in as it and run: ccswap add"
                     )
-                    self._logger.info(
-                        f"Backed up account {current_account} (lineage "
-                        "differs from the stored backup and ownership could "
-                        "not be verified — pre-fix backup)"
+                    msg = (
+                        "The live login differs from Account-"
+                        f"{current_account}'s stored backup, and whose it is "
+                        "could not be checked. It was preserved and not "
+                        f"written into Account-{current_account}. If Account-"
+                        f"{current_account} later cannot authenticate, {fix}"
                     )
+                    if emit_output:
+                        warning(msg)
+                    else:
+                        warnings_out.append(msg)
                 elif kind == "own-superseded":
                     # The slot holds a later copy than the live store, as after
                     # a refresh that reached only the backup. Writing live over
@@ -10069,24 +10571,28 @@ class ClaudeAccountSwitcher:
                     if kind == "own-rotated":
                         # The profile call proved the identity; backfill a
                         # missing slot uuid (add-token placeholder) while the
-                        # sequence file is being rewritten anyway.
-                        resolved = provenance.get("resolved") or {}
+                        # sequence file is being rewritten anyway. An answer
+                        # about other bytes proves nothing about these.
+                        resolved = (
+                            provenance.get("resolved")
+                            if provenance.get("live") == outgoing_creds
+                            else None
+                        ) or {}
                         acct = data.get("accounts", {}).get(current_account, {})
                         if not acct.get("uuid") and resolved.get("uuid"):
                             acct["uuid"] = resolved["uuid"]
                     self._logger.info(f"Backed up account {current_account}")
 
                 # Step 2: Retrieve target account
-                target_creds = self._read_target_credentials(
+                if target_creds is None:
+                    target_creds = self._read_target_credentials(
+                        target_account, target_email
+                    )
+                # Parsed before the live login is written: a torn one costs no
+                # write and no rollback.
+                target_config_data, oauth_section = self._parsed_target_config(
                     target_account, target_email
                 )
-                target_config = self._read_account_config(target_account, target_email)
-
-                if not target_config:
-                    raise SwitchError(
-                        f"Account-{target_account} has no stored config backup. "
-                        f"Re-add with: ccswap --add-account --slot {target_account}"
-                    )
 
                 # Step 3: Activate target account - credentials
                 self._write_credentials(
@@ -10098,12 +10604,6 @@ class ClaudeAccountSwitcher:
                 self._logger.info("Wrote target credentials")
 
                 # Step 4: Update config with target oauthAccount
-                target_config_data = json.loads(target_config)
-                oauth_section = target_config_data.get("oauthAccount")
-
-                if not oauth_section:
-                    raise SwitchError("Invalid oauthAccount in backup")
-
                 # `is not None`, not truthiness — same conflation the direct-
                 # activation branch above (:6148-6165) already guards
                 # against. A torn ~/.claude.json reads as None here too;
@@ -10305,24 +10805,25 @@ class ClaudeAccountSwitcher:
                     f"Session profiles under {sessions_root} could not be read. "
                     "Restore access, then retry --purge."
                 ) from exc
-        from ccswap.session import scan_live_sessions
+        from ccswap.session import scan_live_sessions, session_details
 
         live = {}
         unreadable = {}
         for d in session_dirs:
             sessions, bad = scan_live_sessions(d)
             if sessions:
-                live[d.name] = [s.pid for s in sessions]
+                live[d.name] = sessions
             elif bad:
                 unreadable[d.name] = bad
         if live:
             details = "; ".join(
-                f"{name} (PID {', '.join(map(str, pids))})"
-                for name, pids in live.items()
+                f"{name} (PID {', '.join(str(s.pid) for s in sessions)})"
+                for name, sessions in live.items()
             )
             raise SessionError(
                 f"Live session-mode Claude instance(s) found: {details}. "
                 "Exit them first, then retry --purge."
+                f"{session_details([s for group in live.values() for s in group])}"
             )
         if unreadable:
             details = "; ".join(

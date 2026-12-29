@@ -823,3 +823,33 @@ def test_stale_active_windows_each_count_until_their_own_reset(
     assert [event.trigger for event in events if event.kind == "switch"] == (
         [trigger] if trigger else []
     )
+
+
+@pytest.mark.parametrize("engine_cls", [CodexAutoSwitchEngine, AgyAutoSwitchEngine])
+def test_a_stopped_engine_reads_nothing(tmp_path, engine_cls):
+    switcher = FakeCodexSwitcher(tmp_path, (_account("1", 95, active=True), _account("2", 20)))
+    events = []
+    engine = engine_cls(switcher, AutoSwitchSettings(), events.append, clock=lambda: 1_000)
+    engine.stop()
+
+    assert engine.tick() is TickOutcome.NO_ACTION
+    assert switcher.fetches == []
+    assert [e.reason for e in events] == ["engine-stopped"]
+
+
+def test_a_stop_during_the_usage_read_blocks_the_switch(tmp_path):
+    switcher = FakeCodexSwitcher(tmp_path, (_account("1", 95, active=True), _account("2", 20)))
+    events = []
+    engine = CodexAutoSwitchEngine(
+        switcher, AutoSwitchSettings(), events.append, clock=lambda: 1_000
+    )
+    real = switcher.accounts_snapshot
+
+    def read_then_stop(fetch=None):
+        engine.stop()
+        return real(fetch)
+
+    switcher.accounts_snapshot = read_then_stop
+    assert engine.tick() is TickOutcome.NO_ACTION
+    assert switcher.switched_to == []
+    assert events[-1].reason == "engine-stopped"

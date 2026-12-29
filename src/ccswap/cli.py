@@ -9,9 +9,12 @@ import json
 import logging
 import math
 import os
+import signal
 import sys
 import threading
+import time
 from pathlib import Path
+from typing import NoReturn
 
 import ccswap
 from ccswap import paths, printer
@@ -1660,9 +1663,9 @@ def _codex_command(argv: list[str]) -> None:
         elif args.action == "standby":
             _run_standby(switcher, "Codex", args.account, args.unset)
         elif args.action == "auto":
-            import signal
             import time as _time
 
+            from ccswap.autoswitch import TickOutcome
             from ccswap.codex_autoswitch import CodexAutoSwitchEngine
             from ccswap.printer import accent, yellowed
             from ccswap.settings import load_settings, merged_with_cli
@@ -1685,19 +1688,27 @@ def _codex_command(argv: list[str]) -> None:
             engine = CodexAutoSwitchEngine(
                 switcher, settings, emit, dry_run=args.dry_run
             )
+            stopped_by = _arm_stop_signals(engine.stop)
             _claim_or_exit(engine, args.json)
             if args.once:
-                sys.exit(engine.tick().value)
+                outcome = engine.tick()
+                if outcome is TickOutcome.NO_ACTION and stopped_by:
+                    _exit_auto(128 + stopped_by[0])
+                _exit_auto(outcome.value)
             if not args.json:
-                print(
-                    dimmed(
-                        f"Codex auto-switch running: threshold {settings.threshold:.0f}%, "
-                        f"every {settings.interval_seconds:.0f}s"
-                        f"{' (dry-run)' if args.dry_run else ''} — Ctrl-C to stop"
+                with contextlib.suppress(OSError):
+                    print(
+                        dimmed(
+                            f"Codex auto-switch running: threshold {settings.threshold:.0f}%, "
+                            f"every {settings.interval_seconds:.0f}s"
+                            f"{' (dry-run)' if args.dry_run else ''} — Ctrl-C to stop"
+                        )
                     )
-                )
-            signal.signal(signal.SIGTERM, lambda *_: engine.stop())
-            sys.exit(engine.run_loop())
+            code = engine.run_loop()
+            if signal.SIGINT in stopped_by:
+                _say_auto_stopped(args.json)
+                code = 130
+            _exit_auto(code)
         else:
             if args.account:
                 result = switcher.switch_to(args.account, json_output=args.json)
@@ -1711,6 +1722,11 @@ def _codex_command(argv: list[str]) -> None:
         else:
             error(f"Error: {exc}")
         sys.exit(1)
+    except KeyboardInterrupt:
+        if args.action != "auto":
+            raise
+        _say_auto_stopped(args.json)
+        _exit_auto(130)
     except OSError:
         if args.action != "run":
             raise
@@ -2152,6 +2168,51 @@ def _emit_line(line: str) -> None:
 _SIDE_STOP_GRACE_S = 0.5
 
 
+def _arm_stop_signals(stop) -> list[int]:
+    """Make the first Ctrl-C or SIGTERM call ``stop``; a second Ctrl-C aborts.
+
+    Without a handler KeyboardInterrupt lands anywhere in the check, such as
+    between the switch and the record of it, and the next engine then sees no
+    cooldown. Armed before the first tick, ``--once`` included. Returns the
+    list the signals received are added to.
+    """
+    stopped_by: list[int] = []
+
+    def first(signum: int) -> None:
+        stopped_by.append(signum)
+        stop()
+
+    def interrupt(*_) -> None:
+        signal.signal(signal.SIGINT, signal.default_int_handler)
+        first(signal.SIGINT)
+        # os.write, not print: this can interrupt a print to the same stream.
+        with contextlib.suppress(OSError):
+            os.write(2, b"\nStopping after this check. Ctrl-C again quits now.\n")
+
+    # A repeated SIGTERM only asks again: aborting could cut a switch in half.
+    signal.signal(signal.SIGTERM, lambda *_: first(signal.SIGTERM))
+    signal.signal(signal.SIGINT, interrupt)
+    return stopped_by
+
+
+def _say_auto_stopped(json_output: bool) -> None:
+    with contextlib.suppress(OSError):
+        print(
+            f"\n{dimmed('Auto-switch stopped')}",
+            file=sys.stderr if json_output else sys.stdout,
+        )
+
+
+def _exit_auto(code: int) -> NoReturn:
+    # Text a failed write left buffered would make Python's exit flush exit 120.
+    for stream in filter(None, (sys.stdout, sys.stderr)):
+        try:
+            stream.flush()
+        except OSError:
+            os.dup2(os.open(os.devnull, os.O_WRONLY), stream.fileno())
+    sys.exit(code)
+
+
 def _claim_or_exit(engine, json_output: bool) -> None:
     """Take the engine's lock before announcing a start, or stop here.
 
@@ -2160,22 +2221,23 @@ def _claim_or_exit(engine, json_output: bool) -> None:
     try:
         engine.claim()
     except LockError as e:
-        if json_output:
-            print(json.dumps(error_envelope(e)))
-        else:
-            error(f"Error: {e}")
-        sys.exit(0)
+        with contextlib.suppress(OSError):
+            if json_output:
+                print(json.dumps(error_envelope(e)))
+            else:
+                error(f"Error: {e}")
+        _exit_auto(0)
 
 
 def _claimed(side_engine) -> bool:
     """Whether a side engine (Antigravity, Codex) got its lock; a busy one
     is reported and skipped, so Claude switching keeps running."""
-    from ccswap.autoswitch import ErrorEvent
+    from ccswap.autoswitch import ErrorEvent, _deliver
 
     try:
         side_engine.claim()
     except LockError as e:
-        side_engine.on_event(ErrorEvent(message=str(e), transient=False))
+        _deliver(side_engine, ErrorEvent(message=str(e), transient=False))
         return False
     return True
 
@@ -2204,10 +2266,11 @@ def _stop_side_thread(
     if side_thread.is_alive():
         # A /usage read can take up to a minute; say so instead of looking hung.
         note = dimmed(f"Waiting for the {label} check to finish. Ctrl-C again quits now.")
-        if json_output:
-            print(note, file=sys.stderr, flush=True)
-        else:
-            _emit_line(note)
+        with contextlib.suppress(OSError):
+            if json_output:
+                print(note, file=sys.stderr, flush=True)
+            else:
+                _emit_line(note)
         side_thread.join()
 
 
@@ -2221,7 +2284,6 @@ def _auto_command(argv: list[str]) -> None:
     systemd timers): 0 switched, 1 error, 2 no action needed, 3 blocked
     (no viable target / all accounts exhausted).
     """
-    import signal
     import time as _time
 
     parser = argparse.ArgumentParser(
@@ -2238,6 +2300,7 @@ Exit codes with --once:
   1  error (network trouble, lock contention, ...)
   2  no action needed
   3  blocked: wanted to switch but no viable target / all exhausted
+  130/143  the check was stopped by Ctrl-C/SIGTERM
 
 Examples:
   ccswap auto                       # foreground loop, switch at 90% used
@@ -2407,7 +2470,7 @@ Defaults live in settings.json in the backup root; flags override them.
                 "settings.json, so use 'ccswap config set' for thresholds"
             )
 
-    from ccswap.autoswitch import AutoSwitchEngine, AutoSwitchEvent
+    from ccswap.autoswitch import AutoSwitchEngine, AutoSwitchEvent, TickOutcome
     from ccswap.printer import accent, yellowed
     from ccswap.settings import load_settings, merged_with_cli
 
@@ -2509,44 +2572,50 @@ Defaults live in settings.json in the backup root; flags override them.
             if side is not None
         ]
 
-        _claim_or_exit(engine, args.json)
-        if args.once:
-            outcome = engine.tick()
-            for side, _name, _label in side_engines:
-                if _claimed(side):
-                    side.tick()  # the exit code stays Claude's outcome
-            sys.exit(outcome.value)
-
-        # Loop mode: SIGTERM (systemd stop) exits the loop cleanly.
-        def stop(*_) -> None:
+        def stop() -> None:
             engine.stop()
             for side, _name, _label in side_engines:
                 side.stop()
 
-        signal.signal(signal.SIGTERM, stop)
+        stopped_by = _arm_stop_signals(stop)
+        _claim_or_exit(engine, args.json)
+        if args.once:
+            outcome = engine.tick()
+            for side, _name, _label in side_engines:
+                if not stopped_by and _claimed(side):
+                    side.tick()  # the exit code stays Claude's outcome
+            if outcome is TickOutcome.NO_ACTION and stopped_by:
+                # The check may have been cut short, so report the signal as a
+                # shell does and not "no action needed".
+                _exit_auto(128 + stopped_by[0])
+            _exit_auto(outcome.value)
+
         if not args.json:
-            print(
-                dimmed(
-                    f"Auto-switch running: threshold {settings.threshold:.0f}%, "
-                    f"every {settings.interval_seconds:.0f}s"
-                    f"{_gate_banner(settings)}"
-                    f"{', Antigravity on' if agy_engine is not None else ''}"
-                    f"{', Codex on' if codex_engine is not None else ''}"
-                    f"{', Burn on' if burn_coordinator is not None else ''}"
-                    f"{' (dry-run)' if args.dry_run else ''} — Ctrl-C to stop"
+            # A lost line must not keep the loop from starting.
+            with contextlib.suppress(OSError):
+                print(
+                    dimmed(
+                        f"Auto-switch running: threshold {settings.threshold:.0f}%, "
+                        f"every {settings.interval_seconds:.0f}s"
+                        f"{_gate_banner(settings)}"
+                        f"{', Antigravity on' if agy_engine is not None else ''}"
+                        f"{', Codex on' if codex_engine is not None else ''}"
+                        f"{', Burn on' if burn_coordinator is not None else ''}"
+                        f"{' (dry-run)' if args.dry_run else ''} — Ctrl-C to stop"
+                    )
                 )
-            )
             from ccswap.claude_integration import account_dialog_hint_due
 
             if not args.dry_run and account_dialog_hint_due(switcher.backup_dir):
-                print(
-                    muted(
-                        "Claude Code may pause open sessions after an account "
-                        "switch. To let them carry on, run `ccswap config set "
-                        "claude.disableAccountDialog true` (false hides this note)."
-                    ),
-                    file=sys.stderr,
-                )
+                with contextlib.suppress(OSError):
+                    print(
+                        muted(
+                            "Claude Code may pause open sessions after an account "
+                            "switch. To let them carry on, run `ccswap config set "
+                            "claude.disableAccountDialog true` (false hides this note)."
+                        ),
+                        file=sys.stderr,
+                    )
         side_threads = []
         for side, name, label in side_engines:
             # Its own thread: an Antigravity or Codex usage read can hold its
@@ -2565,19 +2634,21 @@ Defaults live in settings.json in the backup root; flags override them.
                 side.stop()  # stop every loop first so the waits overlap
             for side, thread, label in side_threads:
                 _stop_side_thread(side, thread, args.json, label)
-        sys.exit(code)
+        if signal.SIGINT in stopped_by:
+            # Said here, not in the handler, which may run inside a print.
+            _say_auto_stopped(args.json)
+            code = 130
+        _exit_auto(code)
     except ClaudeSwitchError as e:
-        if args.json:
-            print(json.dumps(error_envelope(e)))
-        else:
-            error(f"Error: {e}")
-        sys.exit(1)
+        with contextlib.suppress(OSError):
+            if args.json:
+                print(json.dumps(error_envelope(e)))
+            else:
+                error(f"Error: {e}")
+        _exit_auto(1)
     except KeyboardInterrupt:
-        print(
-            f"\n{dimmed('Auto-switch stopped')}",
-            file=sys.stderr if args.json else sys.stdout,
-        )
-        sys.exit(130)
+        _say_auto_stopped(args.json)
+        _exit_auto(130)
 
 
 def _burn_command(argv: list[str]) -> None:
@@ -3081,14 +3152,21 @@ def _use_native_tls() -> None:
     with its own bundled roots) is unaffected. ``truststore`` delegates to them.
 
     Best-effort: on any failure fall back to stdlib ``ssl`` rather than block
-    the CLI over a TLS-trust nicety.
+    the CLI over a TLS-trust nicety, but say so: a root an administrator added
+    to the OS store (a corporate proxy's CA) may not be trusted by the fallback.
     """
     try:
         import truststore
 
         truststore.inject_into_ssl()
-    except Exception:
-        pass
+    except Exception as e:
+        logging.getLogger("ccswap").warning(
+            "The system's certificate store cannot be used (%s: %s). Using "
+            "Python's own certificate check instead, which may reject a "
+            "certificate authority trusted only by the system.",
+            type(e).__name__,
+            e,
+        )
 
 
 def _menubar_service(args) -> int:
@@ -3376,7 +3454,7 @@ Commands:
   %(prog)s export <path>              export accounts
   %(prog)s import <path>              import accounts
   %(prog)s import-usage <path>        adopt usage another machine read (list --json)
-  %(prog)s tui                        interactive dashboard (also: bare %(prog)s)
+  %(prog)s tui [--auto]               interactive dashboard (--auto: auto-switch view, LIVE)
   %(prog)s watch                      dashboard, opened on the live watch page
   %(prog)s menubar                    macOS menu bar app
   %(prog)s menubar --install-service  keep the menu bar running via launchd
@@ -3660,6 +3738,13 @@ The original flag spellings (%(prog)s --switch, %(prog)s --list, ...) keep worki
         action="store_true",
         help=argparse.SUPPRESS,
     )
+    # `ccswap tui --auto`. Not in the mutually-exclusive group: it modifies --tui.
+    parser.add_argument(
+        "--auto",
+        action="store_true",
+        dest="tui_auto",
+        help=argparse.SUPPRESS,
+    )
     group.add_argument(
         "--watch",
         action="store_true",
@@ -3740,6 +3825,9 @@ The original flag spellings (%(prog)s --switch, %(prog)s --list, ...) keep worki
 
     if args.sort and not args.list:
         parser.error("--sort can only be used with 'list'")
+
+    if args.tui_auto and not args.tui:
+        parser.error("--auto can only be used with 'tui'")
 
     if args.usable_first:
         if not args.list:
@@ -3904,7 +3992,11 @@ The original flag spellings (%(prog)s --switch, %(prog)s --list, ...) keep worki
         elif args.tui:
             from ccswap.tui import run as tui_run
 
-            sys.exit(tui_run(switcher, mouse=not args.no_mouse))
+            sys.exit(tui_run(
+                switcher,
+                start="auto" if args.tui_auto else "dashboard",
+                mouse=not args.no_mouse,
+            ))
         elif args.watch:
             from ccswap.tui import run as tui_run
 

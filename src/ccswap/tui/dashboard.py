@@ -56,7 +56,8 @@ if TYPE_CHECKING:
 
 FLASH_S = 1.5  # how long a just-refreshed row stays highlighted
 
-MenuEntries = list[tuple[str, str]]  # (label, action_id)
+# (label, action_id), and the account a "remove:" row was drawn from
+MenuEntries = list[tuple[str, str] | tuple[str, str, AccountSnapshot]]
 
 _BACK = ("← back", "back")
 
@@ -209,6 +210,7 @@ class DashboardScreen(ViewTabs, Screen):
                 f"{self._account_label(acc)}"
                 + (f"  [{self._account_tag(acc)}]" if self.app.tag_shown(acc) else ""),
                 f"remove:{provider}:{acc.number}",
+                acc,
             )
             for provider, acc in iter_accounts(self.app.snapshots)
         ]
@@ -271,8 +273,9 @@ class DashboardScreen(ViewTabs, Screen):
                 action_id,
                 muted=(action_id == "back"),
                 help_text=option_help(action_id),
+                account=account[0] if account else None,
             )
-            for label, action_id in entries
+            for label, action_id, *account in entries
         )
         menu.index = 0
         self._cursor = ("menu", 0)
@@ -403,9 +406,9 @@ class DashboardScreen(ViewTabs, Screen):
     async def on_list_view_selected(self, event: ListView.Selected) -> None:
         item = event.item
         if isinstance(item, MenuItem):
-            await self._dispatch(item.action_id)
+            await self._dispatch(item.action_id, item.account)
 
-    async def _dispatch(self, action_id: str) -> None:
+    async def _dispatch(self, action_id: str, account: AccountSnapshot | None = None) -> None:
         app = self.app
         actions: dict[str, Callable[[], None]] = {
             "switch": self.action_open_switch,
@@ -431,18 +434,8 @@ class DashboardScreen(ViewTabs, Screen):
             app.open_auto(action_id.split(":", 1)[1])
         elif action_id == "remove-menu":
             await self._push_menu("remove account", self._remove_entries())
-        elif action_id.startswith("remove:"):
-            _, provider, number = action_id.split(":", 2)
-            snap = app.snapshots[provider]
-            email = next(
-                (
-                    a.email
-                    for a in (snap.accounts if snap else ())
-                    if a.number == number
-                ),
-                "?",
-            )
-            app.confirm_remove(provider, number, email)
+        elif action_id.startswith("remove:") and account is not None:
+            app.confirm_remove(action_id.split(":", 2)[1], account)
         elif action_id == "settings-menu":
             self.action_open_settings()
         elif action_id == "disable-menu":

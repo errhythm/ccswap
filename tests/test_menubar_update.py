@@ -79,7 +79,7 @@ def execs(env, monkeypatch):  # noqa: F811
 
 def test_a_restart_request_waits_for_a_popover_switch(env, execs):  # noqa: F811
     gate = threading.Event()
-    env.sw["claude"].switch_to = lambda number: (gate.wait(5), execs.append("switched"))
+    env.sw["claude"].switch_to = lambda number, **_: (gate.wait(5), execs.append("switched"))
     runner = menubar_popover.ActionRunner(env.ctl, lambda reply: None)
     runner.handle({"action": "switch", "provider": "claude", "number": 2})
     env.ctl.request_restart()
@@ -289,6 +289,6 @@ def test_relaunch_from_a_terminal_spawns_a_new_process_then_exits(exits, monkeyp
     with pytest.raises(_Exited):
         mc.relaunch("python", ["menubar", "--classic"])
     (kind, argv, kw), done = exits
-    assert (kind, argv) == ("spawn", ["python", "-m", "ccswap", "menubar", "--classic"])
+    assert (kind, argv) == ("spawn", ["python", "-P", "-m", "ccswap", "menubar", "--classic"])
     assert kw["start_new_session"] and kw["env"][mc.RELAUNCH_ENV] == "1"
     assert done == ("exit", 0)

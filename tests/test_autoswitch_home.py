@@ -229,3 +229,50 @@ def test_no_return_on_a_frozen_home_reading(temp_home):
     active = UsageEntry(last_good=_usage(30), fetched_at=now, age_s=0.0)
     assert h.tick_with_entries({"1": home, "2": active}) is TickOutcome.NO_ACTION
     assert h.active_number() == 2
+
+
+def test_a_stopped_engine_does_not_return_home(temp_home):
+    h = _harness(temp_home)
+    calls = []
+
+    def freshen_then_stop(number, email):
+        calls.append(number)
+        h.engine.stop()  # lands inside the refresh POST
+        return "ok"
+
+    h.engine._freshen_target = freshen_then_stop
+    assert h.tick_with_usage({"1": _usage(70), "2": _usage(30)}) is TickOutcome.NO_ACTION
+    assert calls == ["1"]
+    assert h.active_number() == 2
+    assert h.events[-1].reason == "engine-stopped"
+
+
+def test_a_home_that_cannot_be_switched_to_does_not_stop_the_engine(temp_home):
+    h = _harness(temp_home)
+    h.seed(3, "c@example.com")
+    h.switcher._write_account_config("1", HOME, "{torn")
+    for _ in range(2):
+        assert h.tick_with_usage(
+            {"1": _usage(10), "2": _usage(30), "3": _usage(20)}
+        ) is TickOutcome.NO_ACTION
+    blocked = [e for e in h.events if getattr(e, "reason", "") == "home-blocked"]
+    assert len(blocked) == 1 and "Invalid backup config" in blocked[0].detail
+    # The active account is still guarded.
+    assert h.tick_with_usage(
+        {"1": _usage(10), "2": _usage(96), "3": _usage(20)}
+    ) is TickOutcome.SWITCHED
+    assert h.active_number() == 3
+
+
+def test_returns_home_on_a_held_reading_past_its_poll_plan(temp_home):
+    h = _harness(temp_home)
+    now = h.clock.now
+    entries = {
+        "1": replace(
+            _entry_for(_usage(10), now),
+            fetched_at=now - 300, age_s=300.0, held_until=now + 300,
+        ),
+        "2": _entry_for(_usage(30), now),
+    }
+    assert h.tick_with_entries(entries) is TickOutcome.SWITCHED
+    assert h.active_number() == 1

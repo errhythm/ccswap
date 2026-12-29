@@ -34,7 +34,7 @@ from ccswap.json_output import (
     usage_row_fields,
 )
 from ccswap.locking import FileLock
-from ccswap.models import AccountSnapshot, AccountsSnapshot
+from ccswap.models import AccountSnapshot, AccountsSnapshot, check_shown
 from ccswap.notify import EventNotifier
 from ccswap.pace import iso_utc
 from ccswap.settings import load_ui_settings
@@ -2209,10 +2209,13 @@ class OpenCodeUltraAccountSwitcher:
             self._write_usage_state(number, state)
             return state
 
-    def remove_account(self, identifier: str, assume_yes: bool = False) -> None:
+    def remove_account(
+        self, identifier: str, assume_yes: bool = False, shown: dict | None = None
+    ) -> None:
         roster = self._roster() if self.sequence_file.exists() else {"accounts": {}}
         key_id = self._credit_key_for(identifier, roster)
         if key_id is not None:
+            check_shown(shown, identifier, f"Gemini API key {key_id}")
             if not assume_yes and input(f"Remove Gemini API credit key {key_id}? [y/N] ").lower() != "y":
                 return
             self.credit_keys.remove(key_id)
@@ -2229,6 +2232,7 @@ class OpenCodeUltraAccountSwitcher:
         with self._lock():
             data = self._roster()
             number = self._resolve(identifier, data)
+            check_shown(shown, number, data["accounts"][number]["email"])
             if confirmed is not None and confirmed != (number, str(data["accounts"][number]["sub"])):
                 raise OpenCodeUltraError(
                     f"OpenCode Ultra accounts changed while confirming; run remove {identifier} again"

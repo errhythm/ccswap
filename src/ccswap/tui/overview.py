@@ -467,6 +467,19 @@ def _sentinel_lines(acc: AccountSnapshot, palette: Palette, mode: QuotaDisplay) 
 _USE_STYLE = {"use-now": "sev_ok", "waiting": "sev_warn", "blocked": "sev_warn", "unused": "sev_warn"}
 
 
+def spend_text(
+    acc: AccountSnapshot, palette: Palette, mode: QuotaDisplay = QuotaDisplay()
+) -> Text | None:
+    """The short ``$$ 95%`` of a spend budget, or None without one."""
+    for window in account_windows(acc.usage.last_good):
+        if window.label == "$$" and window.pct is not None:
+            stale = acc.usage.age_s is not None and acc.usage.age_s > STALE_OK_S
+            return Text.assemble(
+                ("$$ ", palette.dim), _pct_text(window.pct, palette, stale=stale, width=1, mode=mode)
+            )
+    return None
+
+
 def _use_lines(acc: AccountSnapshot, palette: Palette) -> list[Text]:
     """The use-plan line (``ccswap list``'s ``use`` row); nothing for no or odd data."""
     plan = acc.use_plan
@@ -644,7 +657,8 @@ def compact_block(
     mode: QuotaDisplay = QuotaDisplay(),
 ) -> Text:
     """An inactive account on one line (Figma compact rows): its 5h/7d/wk
-    windows as short gauges after the name. Extra lines only for what main's
+    windows as short gauges after the name, then its spend budget as a
+    percentage alone. Extra lines only for what main's
     one-line form also adds: warnings, groups, and per-model windows when
     there is no account-wide one."""
     head = _head(
@@ -692,6 +706,10 @@ def compact_block(
             if window.pct is not None and window.pct >= 100:
                 line.append(" (!)", style=palette.sev_crit)
             sub.append(line)
+    spend = spend_text(acc, palette, mode)
+    if spend:
+        inline.append("   ")
+        inline.append(spend)
     groups = model_groups(last_good)
     if groups:
         sub += _group_lines(groups, width=width, now=now, palette=palette, stale=stale, mode=mode)
@@ -702,7 +720,7 @@ def compact_block(
         head.append(inline)
     elif inline:
         sub.insert(0, Text(" ") + inline)
-    if not main and not sub and not money:
+    if not main and not spend and not sub and not money:
         reset_display = reset_credit_display(last_good, now)
         if not (reset_display and reset_display.urgent):
             head.append("   usage unknown", style=palette.muted)

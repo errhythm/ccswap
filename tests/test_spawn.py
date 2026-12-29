@@ -2,6 +2,7 @@
 
 import os
 import shutil
+import signal
 import subprocess
 import sys
 from pathlib import Path
@@ -126,6 +127,25 @@ class TestDecision:
         assert recorder == [(ARGV, {"capture_output": True})]
 
 
+@pytest.mark.parametrize("sig", [signal.SIGINT, signal.SIGTERM], ids=["sigint", "sigterm"])
+def test_a_helper_killed_by_sigint_or_sigterm_is_run_once_more_only_when_asked(
+    monkeypatch, sig
+):
+    calls = []
+    codes = iter([-sig, -sig, 0])
+
+    def fake(cmd, **kwargs):
+        calls.append((cmd, kwargs))
+        return subprocess.CompletedProcess(cmd, next(codes), "", "")
+
+    monkeypatch.setattr(spawn.subprocess, "run", fake)
+    assert spawn.run(ARGV, capture_output=True).returncode == -sig
+    assert len(calls) == 1
+    assert spawn.run(ARGV, rerun_if_signalled=True, capture_output=True).returncode == 0
+    assert len(calls) == 3 and calls[1] == calls[2]
+    assert not any("rerun_if_signalled" in kwargs for _, kwargs in calls)
+
+
 # ---------------------------------------------------------------------------
 # the descriptor gate
 # ---------------------------------------------------------------------------
@@ -201,7 +221,7 @@ class TestCallSites:
     def test_ps(self, routed, monkeypatch):
         monkeypatch.setattr(sys, "platform", "linux")
         assert process_detection._ps(1234, "lstart") is None
-        assert routed == [["ps", "-o", "lstart=", "-p", "1234"]]
+        assert routed == [["ps", "-ww", "-o", "lstart=", "-p", "1234"]]
 
     @pytest.mark.no_keychain_fake
     def test_security(self, routed):
@@ -223,6 +243,18 @@ class TestCallSites:
             ["/usr/bin/security", "add-generic-password"],
             ["/usr/bin/security", "delete-generic-password"],
         ]
+
+    def test_a_killed_ps_is_run_again(self, monkeypatch):
+        calls = []
+
+        def killed(cmd, **kwargs):
+            calls.append(cmd)
+            return subprocess.CompletedProcess(cmd, -signal.SIGTERM, "", "")
+
+        monkeypatch.setattr(sys, "platform", "linux")
+        monkeypatch.setattr(spawn.subprocess, "run", killed)
+        process_detection._ps(1234, "lstart")
+        assert len(calls) == 2
 
 
 # ---------------------------------------------------------------------------

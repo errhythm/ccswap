@@ -1,5 +1,6 @@
 """Logging configuration for Claude Swap."""
 
+import contextlib
 import logging
 import os
 import re
@@ -7,6 +8,10 @@ from dataclasses import dataclass
 from datetime import datetime
 from logging.handlers import RotatingFileHandler
 from pathlib import Path
+
+
+def _open_owner_only(path: str, flags: int) -> int:
+    return os.open(path, flags, 0o600)
 
 
 class _LazyDirRotatingFileHandler(RotatingFileHandler):
@@ -17,11 +22,26 @@ class _LazyDirRotatingFileHandler(RotatingFileHandler):
     no managed accounts) doesn't lay down ``cache/`` or log files inside the
     XDG path, which would later trip the legacy → XDG migration collision
     check if a legacy directory appeared between runs.
+
+    Log lines can name an account by its email, so the directory is created
+    0700 and the file 0600. A rollover opens its new file here too, and a
+    rotated copy keeps the mode of the file it was.
     """
 
     def _open(self):  # type: ignore[override]
-        Path(self.baseFilename).parent.mkdir(parents=True, exist_ok=True)
-        return super()._open()
+        Path(self.baseFilename).parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+        stream = open(
+            self.baseFilename, self.mode, encoding=self.encoding,
+            errors=self.errors, opener=_open_owner_only,
+        )
+        # Logs an older version created at the umask's mode. Windows has no
+        # owner-only mode bits to set.
+        if os.name == "posix":
+            os.fchmod(stream.fileno(), 0o600)
+            for n in range(1, self.backupCount + 1):
+                with contextlib.suppress(OSError):
+                    os.chmod(f"{self.baseFilename}.{n}", 0o600)
+        return stream
 
 
 def setup_logging(log_dir: Path, debug: bool = False) -> logging.Logger:

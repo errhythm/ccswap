@@ -14,11 +14,14 @@ import json
 import logging
 import os
 import platform
+import re
 import subprocess
 import sys
+import time
 import uuid
+from collections.abc import Sequence
 from dataclasses import dataclass, field
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 
 from ccswap import spawn
 from ccswap.paths import get_claude_config_home
@@ -48,7 +51,19 @@ class ClaudeSession:
     started_at: int  # epoch milliseconds
     kind: str  # "interactive", "bg", "daemon", "daemon-worker"
     entrypoint: str  # "cli", "claude-vscode", "claude-desktop", "sdk-cli", "mcp"
-    status: str | None = None  # "busy", "idle", "waiting"
+    status: str | None = None  # "busy", "idle", "waiting", "shell"
+    # What Claude Code calls the session: the title it generated or the user
+    # set, else a name made from the directory ("workspace-4b"). Present in
+    # every record seen from 2.1.321 to 2.1.353.
+    name: str | None = None
+
+
+@dataclass(frozen=True)
+class SessionHost:
+    """Where a running session can be found, as far as ``ps`` can tell."""
+
+    tty: str | None = None  # "ttys037", "pts/3"
+    remote_control_pid: int | None = None  # the server that started it
 
 
 @dataclass
@@ -112,24 +127,28 @@ def _is_pid_alive_windows(pid: int) -> bool:
         return False
 
 
-def _ps(pid: int, *columns: str) -> str | None:
+def _ps(pid: int, *columns: str, timeout: float = 5) -> str | None:
     """``ps -o`` ``columns`` for ``pid``, or None when unknowable.
 
-    POSIX only, under ``LC_ALL=C TZ=UTC`` like claude's own reading. Windows
-    and every failure answer None: not knowing must never be read as "not
-    the recorded process".
+    POSIX only, under ``LC_ALL=C TZ=UTC`` like claude's own reading. ``-ww``
+    because procps cuts ``args`` at ``$COLUMNS`` when that is exported and
+    stdout is not a terminal (measured with procps-ng 4.0.4). Windows and
+    every failure answer None: not knowing must never be read as "not the
+    recorded process".
     """
     if sys.platform == "win32":
         return None
     try:
         proc = spawn.run(
-            ["ps", "-o", ",".join(f"{c}=" for c in columns), "-p", str(pid)],
+            ["ps", "-ww", "-o", ",".join(f"{c}=" for c in columns), "-p", str(pid)],
             capture_output=True,
             text=True,
-            timeout=5,
+            timeout=timeout,
             env={**os.environ, "LC_ALL": "C", "TZ": "UTC"},
+            rerun_if_signalled=True,
         )
-    except (OSError, subprocess.TimeoutExpired):
+    except (OSError, ValueError, subprocess.TimeoutExpired):
+        # ValueError: output that does not decode (UnicodeDecodeError).
         return None
     text = proc.stdout.strip()
     if proc.returncode != 0 or not text:
@@ -202,6 +221,81 @@ def process_is_claude(pid: int) -> bool | None:
     return "claude" in text.lower()
 
 
+# Spent on ``ps`` for one message, whatever the number of sessions: the
+# message may be built under ccswap's account lock, whose default timeout is
+# 10 seconds (``locking.py``).
+SESSION_HOSTS_BUDGET_S = 2.0
+
+# ``claude rc`` is the short form of ``claude remote-control`` (Claude Code
+# 2.1.333, see ``cli._rc_command``).
+_REMOTE_CONTROL_COMMANDS = ("remote-control", "rc")
+
+
+def session_hosts(
+    sessions: Sequence[ClaudeSession], budget_s: float = SESSION_HOSTS_BUDGET_S
+) -> list[SessionHost]:
+    """Where each of ``sessions`` runs: its terminal and the Remote Control
+    server above it, as far as ``ps`` tells within ``budget_s``.
+
+    A session started by ``claude remote-control`` is a child of that server
+    (measured on macOS and Linux with 2.1.353), and the server is what the
+    user sees in the terminal. Up to two ``ps`` calls per session, one per
+    distinct parent, so this is for messages and not for scans. A session
+    whose ``ps`` fails, or that the budget no longer covers, gets an empty
+    host, as every session does on Windows.
+    """
+    deadline = time.monotonic() + budget_s
+    servers: dict[int, bool] = {}
+    return [_session_host(s.pid, deadline, servers) for s in sessions]
+
+
+def _session_host(pid: int, deadline: float, servers: dict[int, bool]) -> SessionHost:
+    """``session_hosts`` for one pid. ``servers`` caches, per parent pid,
+    whether it is a Remote Control server."""
+    left = deadline - time.monotonic()
+    if left <= 0:
+        return SessionHost()
+    fields = (_ps(pid, "tty", "ppid", timeout=left) or "").split()
+    if len(fields) != 2 or not (fields[1].isascii() and fields[1].isdecimal()):
+        return SessionHost()
+    tty = None if fields[0] in ("?", "??", "-") else fields[0]
+    parent = int(fields[1])
+    if parent not in servers:
+        left = deadline - time.monotonic()
+        args = _ps(parent, "args", timeout=left) if parent > 0 and left > 0 else None
+        servers[parent] = _is_remote_control_server(args or "")
+    return SessionHost(tty=tty, remote_control_pid=parent if servers[parent] else None)
+
+
+def _is_remote_control_server(args: str) -> bool:
+    """Is ``args``, a ``ps -o args`` line, a claude running Remote Control?
+
+    True when a claude executable is followed by ``remote-control`` or
+    ``rc`` as its first non-option argument. The line is only tested, never
+    returned, because arguments can hold secrets. Arguments are split on
+    whitespace, so an executable path with a space in it is not recognised,
+    which leaves the label out.
+    """
+    words = args.split()
+    for i, word in enumerate(words):
+        if _is_claude_executable(word):
+            rest = [w for w in words[i + 1:] if not w.startswith("-")]
+            return bool(rest) and rest[0] in _REMOTE_CONTROL_COMMANDS
+    return False
+
+
+def _is_claude_executable(word: str) -> bool:
+    """The native binary or its ``claude`` link, a versioned binary under
+    ``.../claude/versions/``, or the ``cli.js`` of an npm install."""
+    path = PurePosixPath(word)
+    parts = path.parts
+    if path.name == "claude":
+        return True
+    if any(a == "claude" and b == "versions" for a, b in zip(parts, parts[1:])):
+        return True
+    return path.name == "cli.js" and any(p.startswith("claude-code") for p in parts)
+
+
 def pid_matches_record(pid: int, proc_start: str | None) -> bool:
     """Is the live process at ``pid`` the one that wrote a record stamped
     ``proc_start``, claude's reading of its own start?
@@ -256,6 +350,9 @@ def scan_sessions(claude_dir: Path | None = None) -> tuple[list[ClaudeSession], 
       ``.credentials.json``) and account removal, so reading "could not tell"
       as "nobody there" runs them underneath a live instance.
 
+    A cut-off record whose file name gives a dead pid is not counted: nothing
+    is live there, and nothing would ever rewrite the file.
+
     So the count is returned rather than swallowed, and ``list_sessions``
     below is the scan-shaped view that drops it.
 
@@ -302,6 +399,7 @@ def scan_sessions(claude_dir: Path | None = None) -> tuple[list[ClaudeSession], 
                 kind=data.get("kind", ""),
                 entrypoint=data.get("entrypoint", ""),
                 status=data.get("status"),
+                name=data.get("name"),
             ))
         except (
             json.JSONDecodeError,   # malformed JSON
@@ -318,9 +416,27 @@ def scan_sessions(claude_dir: Path | None = None) -> tuple[list[ClaudeSession], 
             RecursionError,         # pathologically nested JSON in json.loads
             OSError,
         ) as exc:
-            unreadable += 1
+            if not _torn_record_of_dead_process(path, exc):
+                unreadable += 1
             logger.debug("Skipping session file %s: %s", path, exc)
     return sessions, unreadable
+
+
+def _torn_record_of_dead_process(path: Path, exc: Exception) -> bool:
+    """Whether an unparseable record belongs to a process that is gone.
+
+    Claude Code names each record ``<pid>.json``, so a file cut off by a crash
+    still says whose it was. Only for text that is not JSON: a file that could
+    not be read, or JSON of another shape, stays unknown.
+    """
+    if not isinstance(exc, (json.JSONDecodeError, UnicodeDecodeError)):
+        return False
+    if not re.fullmatch(r"[1-9][0-9]{0,9}", path.stem):
+        return False
+    try:
+        return not is_pid_alive(int(path.stem))
+    except (OSError, OverflowError):
+        return False
 
 
 def list_sessions(claude_dir: Path | None = None) -> list[ClaudeSession]:

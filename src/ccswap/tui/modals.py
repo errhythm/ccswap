@@ -48,7 +48,7 @@ class ConfirmModal(LocalizedModal):
         )
         with Vertical(classes="modal-box"):
             yield Label(title, classes="modal-title")
-            yield Static(self._message, classes="modal-body")
+            yield Static(self._message, classes="modal-body", markup=False)
             with Horizontal(classes="modal-buttons"):
                 yield Button(yes_label, id="yes")
                 yield Button(self.app.gettext("Cancel"), id="no")

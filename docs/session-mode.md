@@ -17,16 +17,26 @@ Sessions use your normal `~/.claude` setup (settings, CLAUDE.md, skills, MCP ser
 
 Running the account that is already your default login launches plain `claude` on that login instead of a session (a second copy of the active credential would go stale). Scripts that need the isolation guaranteed can pass `--require-session`, which refuses in that case instead.
 
+**API-key accounts.** `ccswap run N` starts an API-key account too, and always in a session profile, also when it is your default login. The profile holds no login, only the onboarding state and the key's approval, so Claude Code does not ask about the key. ccswap hands the key to claude as `ANTHROPIC_API_KEY` and drops, with a warning, any other auth variable of your shell and `ANTHROPIC_BASE_URL`. Claude Code's own configuration still decides where the key goes: a base URL set under `env` in `settings.json` or in a project's `.claude/settings.json` receives it (the [extra-usage guard](guard.md) forwards it unchanged), and a provider such as Vertex selected in your shell can too. The key is also in the environment of the processes claude starts, hooks for example. API usage is billed by use, so auto-pick never chooses such an account, and in a directory mapping it runs only when the list holds no other kind of account.
+
 ccswap writes its own launch notices to stderr, so stdout carries only what claude prints: `ccswap run 2 -- -p "…" --output-format json | jq` works.
   
 A session refreshes its own copy of the account's token, so once it exits, the credential it rotated is captured back into the account's stored backup before a switch or usage check uses that backup. While a session is still running, `ccswap switch` refuses to move the default login onto its account if the stored backup has already fallen behind (activating it could only fail); exit the session first, or pick another account. While a session runs, its account's usage is read with the session's own credential and never refreshed by ccswap; a read the server refuses shows as token expired, and is not requested again, until the session renews the credential on its next call.
+
+When the stored login of an account is refused (`invalid_grant`), `ccswap run`
+starts nothing, leaves the session profile as it is and says to sign in again
+with `ccswap relogin N`. Auto-switch passes over that account until then.
+
+`ccswap run` joins a running session's profile, but refuses when a `/login`
+inside that session signed it in to another account.
 
 ## Profile safety when session records cannot be read
 
 If session records or profile folders can't be read, ccswap can't tell whether
 Claude is running. It refuses profile removal and defers token refresh;
 backup updates preserve the profile's credentials until it is safe to replace
-them. Restore access and retry.
+them. Restore access and retry. A record cut off by a crash doesn't count once
+the process it is named after is gone.
 
 ## Sharing details — MCP servers & chat history
 

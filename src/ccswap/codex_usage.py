@@ -12,7 +12,7 @@ from datetime import datetime, timezone
 from typing import Any
 
 import ccswap
-from ccswap import exit_guard
+from ccswap import exit_guard, oauth
 from ccswap.pace import iso_utc
 
 DEFAULT_CHATGPT_BASE_URL = "https://chatgpt.com/backend-api"
@@ -378,7 +378,7 @@ def fetch_codex_usage(
     """Fetch normalized Codex quota windows and earned-reset availability."""
     request = authorized_request(usage_url(base_url), auth)
     try:
-        with urllib.request.urlopen(request, timeout=timeout) as response:
+        with oauth.open_no_redirect(request, timeout=timeout) as response:
             payload = json.loads(response.read().decode("utf-8"))
     except urllib.error.HTTPError as exc:
         if exc.code in (401, 403):
@@ -407,7 +407,7 @@ def fetch_codex_usage(
             reset_credits_url(base_url), auth, headers={"OpenAI-Beta": "codex-1"}
         )
         try:
-            with urllib.request.urlopen(detail_request, timeout=timeout) as response:
+            with oauth.open_no_redirect(detail_request, timeout=timeout) as response:
                 details_payload = json.loads(response.read().decode("utf-8"))
             _merge_reset_credit_details(usage, details_payload)
         except (
@@ -429,7 +429,7 @@ def list_reset_credits(
         reset_credits_url(base_url), auth, headers={"OpenAI-Beta": "codex-1"}
     )
     try:
-        with urllib.request.urlopen(request, timeout=timeout) as response:
+        with oauth.open_no_redirect(request, timeout=timeout) as response:
             payload = json.loads(response.read().decode("utf-8"))
     except (
         http.client.HTTPException, urllib.error.URLError, OSError,
@@ -463,7 +463,7 @@ def consume_reset_credit(
         method="POST",
     )
     try:
-        with urllib.request.urlopen(request, timeout=timeout) as response:
+        with oauth.open_no_redirect(request, timeout=timeout) as response:
             payload = json.loads(response.read().decode("utf-8"))
     except urllib.error.HTTPError as exc:
         raise CodexUsageError(
@@ -526,7 +526,7 @@ def refresh_codex_auth(
         method="POST",
     )
     try:
-        with urllib.request.urlopen(request, timeout=timeout) as response:
+        with oauth.open_no_redirect(request, timeout=timeout) as response:
             payload = json.loads(response.read().decode("utf-8"))
     except urllib.error.HTTPError as exc:
         if exc.code in (400, 401, 403):

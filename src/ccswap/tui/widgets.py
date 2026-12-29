@@ -313,13 +313,15 @@ class MenuItem(ListItem):
     """One menu row: a label plus an action id the screen dispatches on."""
 
     def __init__(
-        self, label: str, action_id: str, *, muted: bool = False, help_text: str | None = None
+        self, label: str, action_id: str, *, muted: bool = False, help_text: str | None = None,
+        account: AccountSnapshot | None = None,
     ) -> None:
         item = Static(label, markup=False)
         if muted:
             item.add_class("menu-item-muted")
         super().__init__(item)
         self.action_id = action_id
+        self.account = account  # the one this row was drawn from
         self.tooltip = Text(help_text) if help_text else None
 
 

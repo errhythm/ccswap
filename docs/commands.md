@@ -103,7 +103,7 @@ ccswap list --token-status       # Add source-labelled OAuth token diagnostics
 ccswap list --sort reset         # Soonest reset first; 5h or 7d sorts by that window only
 ccswap list --usable-first       # Usable accounts first, then those at a limit by when they free up
 ccswap status                    # Show current account
-ccswap add --slot 3              # Add account to a specific slot (prompts before overwrite)
+ccswap add --slot 3              # Add account to a specific slot (asks before it overwrites or moves)
 ccswap add --alias dev           # Add account and give it a short alias
 ccswap remove 2                  # Remove an account
 ccswap relogin 2                 # Renew a saved account's login without switching
@@ -121,6 +121,7 @@ ccswap history --days 14 --provider codex --json  # Longer look-back, one provid
 ccswap unclaimed                 # List stashed credential entries (slot + why they were stashed)
 ccswap unclaimed --purge ID      # Drop one (deletes its bytes; recover with /login + `ccswap add`)
 ccswap tui                       # Interactive dashboard (also: bare `ccswap`)
+ccswap tui --auto                # Dashboard, opened on the Claude Code auto-switch view, LIVE
 ccswap watch                     # Dashboard, opened on the live watch page
 ccswap upgrade                   # Upgrade ccswap to the latest version, and the Claude Code mod if it's on
 ccswap purge                     # Remove all ccswap data

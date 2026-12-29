@@ -958,3 +958,12 @@ class TestRunSelfUpgradeWindows:
         assert "uv tool upgrade ccswap" in err
         assert "pipx upgrade ccswap" in err
         assert "pip install --upgrade ccswap" in err
+
+
+def test_upgrade_metadata_probe_runs_with_safe_path():
+    from ccswap import update_check
+
+    with patch("ccswap.update_check.subprocess.run") as run:
+        run.return_value.stdout = "1.6.0"
+        assert update_check._installed_version_on_disk() == "1.6.0"
+    assert run.call_args.args[0][1:3] == ["-P", "-c"]
