@@ -54,6 +54,8 @@ classifiers = [
 ]
 
 [project.optional-dependencies]
+# Uses Freehand's native Store and refresh lock. Review the storage API before updating.
+freehand = ["freehand-ai==0.2.2"]
 menubar = [
     "pyobjc-framework-Cocoa>=12",
     "pyobjc-framework-ServiceManagement>=12",

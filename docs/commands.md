@@ -26,6 +26,45 @@ Or ccswap auto-picks by remaining quota — `ccswap switch --strategy best` (mos
 
 **Note:** You usually don't need to restart — on Linux/Windows the new account is picked up automatically, and on macOS after the Keychain cache expires. To apply it instantly, restart Claude Code or reopen the VS Code extension tab. See [Restarts and session behavior](how-it-works.md#restarts-and-session-behavior) for the per-platform details.
 
+## Freehand ChatGPT accounts
+
+Freehand 0.2.2 saves multiple ChatGPT sign-ins but has no command to select a saved
+one. Install `uv tool install "ccswap[freehand]"` or try the extension without
+changing your installed tools: `uvx --from "ccswap[freehand]" ccswap freehand list`.
+The extra pins the `freehand-ai` library because the store and its refresh lock
+are internal APIs. Use it only with a matching Freehand 0.2.2 profile.
+
+**Check what will be shared before switching.** Freehand chooses an account for
+each model request, not per conversation. `login` and `switch` affect **every**
+ChatGPT session in the same `FREEHAND_HOME` (default `~/.freehand`). This includes
+open terminals and background tasks. Wait until they are idle and avoid concurrent
+sign-ins or sign-outs. The next request uses the selected account's plan and can
+send earlier messages, code, attachments and tool results under that identity.
+Only switch if that is appropriate for all those conversations. Use separate
+Freehand profiles instead if the accounts need different data boundaries.
+
+```bash
+ccswap freehand list                 # * marks the active account
+ccswap freehand login                # Freehand's browser flow; adds and activates a sign-in
+ccswap freehand switch 2             # asks before changing the profile
+ccswap freehand switch me@example.org
+ccswap freehand status --json
+```
+
+`login` (alias `add`) runs Freehand's `login --new-account` and accepts
+`--no-browser`. A switch selects a saved sign-in by number or exact email. Use a
+number for duplicate emails. Signed-out registrations keep their numbers but
+cannot be selected. `list`, `status` and `switch` accept `--json`; switching with
+`--json` or without a terminal requires `--yes` to acknowledge the profile-wide
+change. Listing and switching are local and do not check with OpenAI whether a
+saved sign-in is still valid.
+
+No restart or session copy is needed. This does not synchronize history with
+ChatGPT.com. Freehand owns sign-in, storage, refresh and logout. ccswap uses its
+store to change only the active selection and keeps no backup of these accounts.
+This is a manual CLI integration only: no dashboard, quota polling, automatic
+rotation or failover.
+
 ## Refresh expired tokens
 
 If a saved account's login expires, renew it without switching to it. A switch to an account whose saved login has expired is refused, `--force` included, because it would sign Claude Code out:
