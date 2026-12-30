@@ -72,20 +72,7 @@ the persistent guard still prevents retries.
 
 ### Codex accounts
 
-An account's **weekly** window has its own setting. It sends one request when
-an account's weekly window has not started, so the seven days begin counting
-now rather than at first use, and works on weekly-only plans too:
-
-```bash
-ccswap config set autoswitch.codexWarmupWeekly true
-```
-
-It is off by default and follows the rules below, except that it looks at the
-weekly window (0% with a reset a full seven days away, or read after its reset)
-and doesn't need the 5h one to be idle, only below 100%. One request starts
-both windows. It works with or without `codexWarmup`.
-
-For the 5h window, Codex has its own switch, so turning on Claude warming never spends Codex
+Codex has its own switch, so turning on Claude warming never spends Codex
 quota:
 
 ```bash
@@ -118,6 +105,21 @@ without Codex). Only a 401, which spends nothing, releases it. A response
 stream is read for about one minute in total (each wait for data gives up after 10 seconds).
 A corrupt guard file stops warming rather than allowing a send. Response
 bodies are never logged.
+
+The **weekly** window has a separate setting. It sends the same request when
+an account's weekly window has not started, so its seven days begin now rather
+than at first use:
+
+```bash
+ccswap config set autoswitch.codexWarmupWeekly true
+```
+
+It is also off by default, works with or without `codexWarmup`, and covers
+weekly-only plans. The rules above apply, except for which window must be idle:
+the weekly one must be at 0% with a reset a full seven days away, or read after
+its reset, and the 5h one only has to be under 100%. One request starts both
+windows, and the two settings share the guard, so an account gets at most one
+request per five hours.
 
 ## Optional refresh ahead of expiry
 

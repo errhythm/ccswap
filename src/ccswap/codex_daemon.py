@@ -520,7 +520,10 @@ def remember_server_login(
     Call with the account being switched away from. The server read that login
     when it started, unless a record for this same server already names an
     earlier one. A restarted server has a new pid, which voids the record, so
-    nothing has to clear it. Never raises: the switch is already written.
+    nothing has to clear it. Nothing is noted when an earlier switch already
+    skipped this server's reload without leaving a record (an older ccswap):
+    which account it holds is then unknown. Never raises: the switch is
+    already written.
     """
     from ccswap.settings import atomic_write_json
 
@@ -531,6 +534,9 @@ def remember_server_login(
         path = Path(state_dir) / SERVER_LOGIN_FILENAME
         record = read_json_dict(path)
         if record.get("codexHome") == _home_key(codex_home) and record.get("daemonPid") == pid:
+            return
+        pending = read_pending(state_dir, codex_home)
+        if pending is not None and pending.get("daemonPid") in (None, pid):
             return
         atomic_write_json(path, {
             "codexHome": _home_key(codex_home), "daemonPid": pid,

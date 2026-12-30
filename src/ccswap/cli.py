@@ -1678,7 +1678,7 @@ def _codex_command(argv: list[str]) -> None:
                 line = event.human(load_ui_settings(switcher.backup_dir).effective_quota_display)
                 if event.kind == "switch":
                     line = accent(line)
-                elif event.kind == "error":
+                elif event.kind in ("error", "codex-restart-needed"):
                     line = yellowed(line)
                 else:
                     line = dimmed(line)

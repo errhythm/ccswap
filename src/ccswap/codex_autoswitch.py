@@ -306,10 +306,10 @@ class CodexAutoSwitchEngine:
     def _confirmed(self, active, target, seen: tuple | None) -> bool:
         """Whether a consume-first move may go ahead on this reading.
 
-        A weekly window at 0% can report a different start from one reading to
-        the next (seen when Codex reset everyone's quota), and one such reading
-        would move accounts for nothing. So when either window is at 0%, both
-        accounts must be read again and still agree.
+        A weekly window at 0% can report a different reset on one reading and
+        then go back, and one such reading would move accounts for nothing.
+        So when either window is at 0%, both accounts must be read again and
+        still agree.
         """
         def unused(account) -> bool:
             weekly = (account.usage.last_good or {}).get("weekly")
@@ -339,10 +339,15 @@ class CodexAutoSwitchEngine:
         account = accounts.get(number)
         return number if account is not None and account.email == email else None
 
-    def _still_on_previous(self, running, selected, pct: float | None) -> TickOutcome:
+    def _still_on_previous(
+        self, running, selected, usage: dict | None, at_line: bool,
+        overrides: dict[str, float], now: float,
+    ) -> TickOutcome:
         """Codex is on ``running`` until its server restarts: only the user can
         do that safely, so say so once that account reaches its line."""
-        if pct is not None and pct >= self.settings.threshold:
+        window = self._closest_window(usage, overrides, now)
+        pct = window[1] if window is not None else None
+        if at_line and pct is not None:
             self._emit(CodexRestartNeededEvent(
                 account=_ref(running.number, running.email),
                 selected=_ref(selected.number, selected.email), used_pct=pct,
@@ -504,7 +509,12 @@ class CodexAutoSwitchEngine:
         if running != current and (
             policy[current] is None or policy[current] < self.settings.threshold
         ):
-            return self._still_on_previous(accounts[running], active, policy[running])
+            running_pct = policy[running]
+            return self._still_on_previous(
+                accounts[running], active, usage[running],
+                running_pct is not None and running_pct >= self.settings.threshold,
+                overrides, now,
+            )
 
         if active.kind == "api_key":
             self._emit(
@@ -612,6 +622,24 @@ class CodexAutoSwitchEngine:
             return self._below_threshold(usage[current], active_headroom, overrides, now)
         return self._perform(current, active.email, target.number, target.email, trigger)
 
+    def _closest_window(
+        self, usage: dict | None, overrides: dict[str, float], now: float
+    ) -> tuple[str, float, float] | None:
+        """The window nearest its own line, as (label, real pct, that line).
+
+        For messages: ``_binding_pct`` with gates is shifted onto the shared
+        threshold, so it isn't the percentage the user sees elsewhere.
+        """
+        windows = self._gate_windows(usage, now)
+        if not windows:
+            return None
+
+        def line(window) -> float:
+            return overrides.get(window[0].lower(), self.settings.threshold)
+
+        closest = min(windows, key=lambda w: (line(w) - w[1], -w[1]))
+        return closest[0], closest[1], line(closest)
+
     def _below_threshold(
         self,
         usage: dict,
@@ -620,14 +648,8 @@ class CodexAutoSwitchEngine:
         now: float,
     ) -> TickOutcome:
         label, pct, threshold = "", 100.0 - active_headroom, self.settings.threshold
-        if overrides:
-            label, pct, _ = min(
-                self._gate_windows(usage, now),
-                key=lambda w: (
-                    overrides.get(w[0].lower(), self.settings.threshold) - w[1], -w[1]
-                ),
-            )
-            threshold = overrides.get(label.lower(), self.settings.threshold)
+        if overrides and (window := self._closest_window(usage, overrides, now)):
+            label, pct, threshold = window
         self._emit(NoSwitchEvent.below_threshold(label, pct, threshold, number_format=".0f"))
         return TickOutcome.NO_ACTION
 

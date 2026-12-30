@@ -931,6 +931,17 @@ def test_server_login_follows_the_server_not_the_switches(monkeypatch, tmp_path)
     assert cd.server_login(state, home) is None
 
 
+@pytest.mark.parametrize("pending_pid,noted", [(4242, False), (None, False), (4141, True)])
+def test_server_login_is_not_guessed_after_an_unrecorded_switch(
+    monkeypatch, tmp_path, pending_pid, noted,
+):
+    """An older ccswap skipped this server's reload and left no record."""
+    home, state = _pending_setup(monkeypatch, tmp_path)
+    cd._write_pending(state, home, pending_pid)
+    cd.remember_server_login(state, home, "2", "two@example.com")
+    assert (cd.server_login(state, home) is not None) is noted
+
+
 def test_switch_records_the_account_it_left(two_accounts, monkeypatch):
     instance, home = two_accounts
     monkeypatch.setattr(cd, "daemon_pid", lambda codex_home: 4242)

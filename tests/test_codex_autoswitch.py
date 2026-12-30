@@ -10,7 +10,7 @@ from pathlib import Path
 import pytest
 
 from ccswap.agy_autoswitch import AgyAutoSwitchEngine
-from ccswap.autoswitch import ErrorEvent, TickOutcome
+from ccswap.autoswitch import ErrorEvent, SwitchEvent, TickOutcome
 from ccswap.codex_autoswitch import CodexAutoSwitchEngine
 from ccswap.models import AccountSnapshot, AccountsSnapshot
 from ccswap.quota_display import QuotaDirection, QuotaDisplay, QuotaLabels
@@ -885,6 +885,18 @@ def test_warns_when_codex_runs_out_on_the_previous_account(tmp_path, monkeypatch
     assert event.to_json()["usedPct"] == 97
 
 
+@pytest.mark.parametrize("weekly,kind", [(81, "codex-restart-needed"), (70, "no-switch")])
+def test_previous_account_shows_its_real_usage_under_a_codex_threshold(
+    tmp_path, monkeypatch, weekly, kind,
+):
+    _on_previous(monkeypatch)
+    _, _, events, _ = _tick_with(
+        tmp_path, (_week("1", 5, WEEK - 7200, active=True), _week("2", weekly, WEEK - 7200)),
+        threshold=95.0, codex_threshold=80.0)
+    assert events[-1].kind == kind
+    assert f"{weekly}%" in events[-1].human()
+
+
 def test_reports_the_previous_account_while_it_has_room(tmp_path, monkeypatch):
     _on_previous(monkeypatch)
     outcome, switcher, events, _ = _tick_with(
@@ -914,7 +926,13 @@ def test_ignores_a_server_login_that_changes_nothing(tmp_path, monkeypatch, logi
 def test_switch_line_carries_its_warnings(tmp_path):
     _, _, events, _ = _tick_with(tmp_path, (_account("1", 95, active=True), _account("2", 20)))
     assert events[-1].human().startswith("Switched Account-1 -> Account-2")
-    assert events[-1].warnings[0] in events[-1].human()
+    assert events[-1].warnings[0].rstrip(".") in events[-1].human()
+
+
+def test_switch_line_joins_several_warnings():
+    event = SwitchEvent(trigger="proactive", from_ref=None, to_ref=None,
+                        warnings=["First thing.", "Second thing"])
+    assert event.human().endswith("(proactive). First thing. Second thing")
 
 
 def test_accounts_in_use_near_the_line_are_read_sooner(tmp_path, monkeypatch):
@@ -959,7 +977,7 @@ def test_consume_first_ignores_unstarted_weekly_windows(tmp_path, active, other,
 
 
 def test_consume_first_ignores_one_odd_reading_of_an_unused_window(tmp_path):
-    """28 Dec: one reading showed account 1's window as not started."""
+    """A started window at 0% can briefly read as not started."""
     pinned = (_week("1", 0, WEEK - 9000, active=True), _week("2", 0, WEEK - 7200))
     _, switcher, _, engine = _tick_with(tmp_path, pinned, strategy="consume-first")
     for at, resets_in in ((1_200, WEEK), (1_400, WEEK - 9000), (1_600, WEEK), (1_800, WEEK - 9000)):
