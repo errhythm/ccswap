@@ -134,7 +134,7 @@ class CswapApp(App):
             provider: given[provider]
             if given.get(provider) is not None
             else spec.factory()
-            for provider, spec in registry.PROVIDERS.items()
+            for provider, spec in registry.dashboard_providers().items()
         }
         # Both sources live for the app's lifetime. In particular, Codex keeps
         # its usage cache in memory, so rebuilding it on a view change would
@@ -645,11 +645,33 @@ class CswapApp(App):
     def do_switch(self, provider: str, number: str) -> None:
         if not capabilities(provider).switch:
             return
+        if provider == "freehand":
+            self._confirm_freehand_switch(number)
+            return
         self._start_action(
             self.gettext("Switch {provider} to account {number}").format(
                 provider=PROVIDER_LABELS[provider], number=number
             ),
             partial(self.switcher_for(provider).switch_to, number, json_output=True),
+        )
+
+    def _confirm_freehand_switch(self, number: str) -> None:
+        from ccswap.freehand import SWITCH_SCOPE
+
+        snap = self.snapshots.get("freehand")
+        target = next((a for a in snap.accounts if a.number == number), None) if snap else None
+        if target is None or target.is_active:
+            return
+        if not target.switchable:
+            self.notify("Sign in with `ccswap freehand login` first.", severity="warning")
+            return
+        email = mask_email(target.email) if self.mask_accounts else target.email
+        label = f"Switch Freehand to #{number}" + (f" ({email})" if email else "")
+        self.push_screen(
+            ConfirmModal(f"{label}?\n\n{SWITCH_SCOPE}", title="Switch Freehand account", yes_label="Switch"),
+            lambda yes: self._start_action(
+                f"Switch Freehand to #{number}", partial(self.switcher_for("freehand").switch_to, number, shown=snap),
+            ) if yes else None,
         )
 
     def do_switch_best(self, provider: str) -> None:

@@ -62,8 +62,19 @@ saved sign-in is still valid.
 No restart or session copy is needed. This does not synchronize history with
 ChatGPT.com. Freehand owns sign-in, storage, refresh and logout. ccswap uses its
 store to change only the active selection and keeps no backup of these accounts.
-This is a manual CLI integration only: no dashboard, quota polling, automatic
-rotation or failover.
+The optional Freehand tab appears in `ccswap` (Overview, Switch and Watch). Select
+an inactive account and confirm to switch. Sign-in stays in the CLI. There is
+no remove, disable, automatic rotation, failover or quota polling for Freehand.
+
+**No Codex installation or sign-in is needed.** The dashboard shows local model
+calls and input/output tokens for the profile, summed across sessions active
+in the last seven days. As with `freehand stats --days 7`, these are the full
+counters for those sessions, not just calls inside that window. The dashboard
+reads only session metadata, not transcripts or other tools' logs. Sessions may
+span sign-ins and include other connections. The numbers are not attributed to
+the currently active account. They are not a subscription balance: see
+[ChatGPT Settings → Usage](https://chatgpt.com/settings/usage) for plan and
+app limits. A Codex quota is not a Freehand quota, even for the same email.
 
 ## Refresh expired tokens
 

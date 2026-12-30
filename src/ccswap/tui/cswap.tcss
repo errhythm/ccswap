@@ -60,6 +60,7 @@ Screen {
 
 #panel-codex { border-title-color: $codex; }
 #panel-agy { border-title-color: $antigravity; }
+#panel-freehand { border-title-color: $mark; }
 
 .panel-empty {
     height: auto;
@@ -147,6 +148,7 @@ DashboardScreen.-wide #sidebar {
 #accounts ProviderDivider:first-child { margin-top: 0; }
 #accounts ProviderDivider.-provider-codex { border-title-color: $codex; }
 #accounts ProviderDivider.-provider-agy { border-title-color: $antigravity; }
+#accounts ProviderDivider.-provider-freehand { border-title-color: $mark; }
 
 #accounts ListItem.flash {
     background: $panel;

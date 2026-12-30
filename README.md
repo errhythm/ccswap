@@ -79,7 +79,7 @@ Optional [five-hour window warming](docs/auto-switching.md#optional-five-hour-wi
 
 **Codex.** `ccswap codex list`, `codex switch` and `codex auto` mirror the Claude commands. Codex must use its file credential store. [Codex accounts](https://github.com/errhythm/ccswap/blob/main/docs/codex.md)
 
-**Freehand (optional).** With `ccswap[freehand]`, `ccswap freehand list` shows ChatGPT accounts saved by Freehand 0.2.2. `ccswap freehand switch 2` changes the account for **all ChatGPT sessions in this profile**, including open conversations. Wait for running tasks to finish first. [Scope and setup](docs/commands.md#freehand-chatgpt-accounts)
+**Freehand (optional).** With `ccswap[freehand]`, the dashboard and `ccswap freehand list` show ChatGPT accounts saved by Freehand 0.2.2. No Codex setup required. `ccswap freehand switch 2` changes the account for **all ChatGPT sessions in this profile**, including open conversations. Wait for running tasks to finish first. [Scope and setup](docs/commands.md#freehand-chatgpt-accounts)
 
 **Dashboard.** Run `ccswap` for the dashboard above, or `ccswap watch` for a live usage monitor. In Settings, **Quota display** chooses whether percentages count up or down. **Quota labels** chooses when to append “used” or “left”. To count down with plain percentages, set `ui.quotaDisplay` to `remaining` and `ui.quotaLabels` to `none` with `ccswap config set`. [Dashboard and menu bar](https://github.com/errhythm/ccswap/blob/main/docs/dashboard.md)
 

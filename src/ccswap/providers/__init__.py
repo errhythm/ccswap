@@ -7,6 +7,7 @@ Importing this module must stay cheap and cycle-free, so it never imports
 from __future__ import annotations
 
 from dataclasses import dataclass
+from functools import cache
 from typing import Callable, Protocol
 
 from ccswap.models import AccountsSnapshot
@@ -59,6 +60,7 @@ class Capabilities:
     # Adding an account runs an interactive sign-in instead of saving the current login, so
     # it needs a real terminal: the dashboard and menu bar point to the CLI command instead.
     interactive_add: bool = False
+    remove: bool = True  # False for registrations owned by the native client
 
 
 @dataclass(frozen=True)
@@ -157,3 +159,31 @@ PROVIDERS: dict[str, ProviderSpec] = {
 
 def get(provider_id: str) -> ProviderSpec:
     return PROVIDERS[provider_id]
+
+
+@cache
+def _has_freehand() -> bool:
+    from importlib.metadata import PackageNotFoundError, version
+
+    try:
+        return version("freehand-ai") == "0.2.2"
+    except PackageNotFoundError:
+        return False
+
+
+def _freehand(debug: bool = False):
+    from ccswap.freehand import FreehandAccounts
+
+    return FreehandAccounts()
+
+
+_FREEHAND = ProviderSpec(
+    "freehand", "Freehand", Capabilities(interactive_add=True, remove=False), _freehand,
+)
+
+
+def dashboard_providers() -> dict[str, ProviderSpec]:
+    """The optional native store is for the TUI, not generic CLI verbs or auto-switch."""
+    if _has_freehand():
+        return {**PROVIDERS, "freehand": _FREEHAND}
+    return PROVIDERS

@@ -65,6 +65,7 @@ _LOGIN_LABELS = {
     "claude": mark("Claude Code — current login"),
     "codex": mark("Codex — current login"),
     "agy": mark("Antigravity — current login"),
+    "freehand": mark("Freehand — sign in with ChatGPT"),
 }
 
 
@@ -213,6 +214,7 @@ class DashboardScreen(ViewTabs, Screen):
                 acc,
             )
             for provider, acc in iter_accounts(self.app.snapshots)
+            if capabilities(provider).remove
         ]
         entries.append(_BACK)
         return entries
