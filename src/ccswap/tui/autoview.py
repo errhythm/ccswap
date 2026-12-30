@@ -64,6 +64,7 @@ _EVENT_ROLES = {
     "account-quarantined": "sev_warn",
     "relogin-required": "sev_warn",
     "waste-warning": "sev_warn",
+    "codex-restart-needed": "sev_warn",
     "all-exhausted": "sev_crit",
 }
 _QUIET_KINDS = {"poll", "no-switch", "sleep", "account-unquarantined"}

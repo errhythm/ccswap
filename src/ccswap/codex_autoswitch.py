@@ -36,10 +36,12 @@ from ccswap.autoswitch import (
     hold_engine_lock,
 )
 from ccswap.codex import CodexAccountSwitcher, _codex_restart_hint
+from ccswap.codex_daemon import RESTART_COMMAND, server_login
+from ccswap.codex_warmup import WEEK_S, window_idle
 from ccswap.fsutil import read_json_dict
 from ccswap.locking import FileLock
 from ccswap.notify import EventNotifier
-from ccswap.poll_policy import parse_reset_ts
+from ccswap.poll_policy import ESCALATION_MARGIN_PCT, parse_reset_ts
 from ccswap.settings import AutoSwitchSettings, atomic_write_json, gate_thresholds
 
 STATE_FILENAME = "codex_autoswitch_state.json"
@@ -72,6 +74,39 @@ class CodexCreditsSpentEvent(AutoSwitchEvent):
             f"Account-{self.account.get('number')} ({self.account.get('email')}): "
             f"Codex spent {self.previous - self.balance:,.2f} credits "
             f"({self.previous:,.2f} -> {self.balance:,.2f} left)"
+        )
+
+
+@dataclass(frozen=True)
+class CodexRestartNeededEvent(AutoSwitchEvent):
+    """Codex is still on an account at its switch line, though another one is
+    selected: its background server keeps the login it started with.
+
+    Sent on every tick while it lasts; notify repeats it at most hourly.
+    """
+
+    kind: ClassVar[str] = "codex-restart-needed"
+    account: dict  # the one Codex is using, account_ref shape
+    selected: dict
+    used_pct: float
+
+    @property
+    def dedup_key(self) -> str | None:
+        return f"{self.account.get('number')}|{self.account.get('email')}"
+
+    @property
+    def message(self) -> str:
+        return self.human()
+
+    def _fields(self) -> dict:
+        return {"account": self.account, "selected": self.selected, "usedPct": self.used_pct}
+
+    def human(self, mode: QuotaDisplay = QuotaDisplay()) -> str:
+        return (
+            f"Codex is still using Account-{self.account.get('number')} "
+            f"({self.account.get('email')}), at {mode.label(self.used_pct)}. To move it to "
+            f"Account-{self.selected.get('number')}, quit Codex, run "
+            f"'{RESTART_COMMAND}', then 'codex resume'"
         )
 
 
@@ -139,6 +174,8 @@ class CodexAutoSwitchEngine:
         self._stop = threading.Event()
         self._wake = threading.Event()
         self._warmup = None
+        self._urgent: frozenset[str] = frozenset()  # accounts to re-read next tick
+        self._unconfirmed: tuple[str, str, float, float] | None = None  # see _confirmed
 
     def _settings_root(self) -> Path:
         """The folder that holds settings.json."""
@@ -251,6 +288,73 @@ class CodexAutoSwitchEngine:
     def _weekly_reset(self, usage: dict | None, now: float) -> float | None:
         return _weekly_reset(usage, now)
 
+    def _weekly_deadline(self, account, usage: dict | None, now: float) -> float | None:
+        """When this account's weekly quota expires, for consume-first's order.
+
+        A window nobody has started reports a reset one week from each reading.
+        It isn't running out, and comparing two of those would flip between the
+        accounts, so it counts as later than any real reset.
+        """
+        weekly = usage.get("weekly") if isinstance(usage, dict) else None
+        fetched_at = account.usage.fetched_at
+        if (self.PROVIDER == "codex" and isinstance(weekly, dict) and fetched_at is not None
+                and weekly.get("resets_at") is not None
+                and window_idle(weekly, fetched_at, WEEK_S)):
+            return float("inf")
+        return self._weekly_reset(usage, now)
+
+    def _confirmed(self, active, target, seen: tuple | None) -> bool:
+        """Whether a consume-first move may go ahead on this reading.
+
+        A weekly window at 0% can report a different start from one reading to
+        the next (seen when Codex reset everyone's quota), and one such reading
+        would move accounts for nothing. So when either window is at 0%, both
+        accounts must be read again and still agree.
+        """
+        def unused(account) -> bool:
+            weekly = (account.usage.last_good or {}).get("weekly")
+            return isinstance(weekly, dict) and weekly.get("pct") == 0
+
+        read = (active.usage.fetched_at, target.usage.fetched_at)
+        if (self.PROVIDER != "codex" or None in read
+                or not (unused(active) or unused(target))):
+            return True
+        if seen is None or seen[:2] != (active.number, target.number):
+            seen = (active.number, target.number, *read)
+        if read[0] > seen[2] and read[1] > seen[3]:
+            return True
+        self._unconfirmed = seen
+        return False
+
+    def _running_account(self, accounts: dict) -> str | None:
+        """The account Codex's background server still holds after a switch it
+        was not restarted for, or ``None`` when that isn't known to differ."""
+        codex_home = getattr(self.switcher, "codex_home", None)
+        if self.PROVIDER != "codex" or codex_home is None:
+            return None
+        login = server_login(self.switcher.backup_dir, codex_home)
+        if login is None:
+            return None
+        number, email = login
+        account = accounts.get(number)
+        return number if account is not None and account.email == email else None
+
+    def _still_on_previous(self, running, selected, pct: float | None) -> TickOutcome:
+        """Codex is on ``running`` until its server restarts: only the user can
+        do that safely, so say so once that account reaches its line."""
+        if pct is not None and pct >= self.settings.threshold:
+            self._emit(CodexRestartNeededEvent(
+                account=_ref(running.number, running.email),
+                selected=_ref(selected.number, selected.email), used_pct=pct,
+            ))
+            return TickOutcome.BLOCKED
+        reading = "usage unknown" if pct is None else f"{pct:.0f}%"
+        self._emit(NoSwitchEvent(
+            reason="codex-not-restarted",
+            detail=f"Codex is still using Account-{running.number}, {reading}",
+        ))
+        return TickOutcome.NO_ACTION
+
     def _gate_windows(
         self, usage: dict | None, now: float
     ) -> list[tuple[str, float, str | None]]:
@@ -298,10 +402,13 @@ class CodexAutoSwitchEngine:
             self._emit(ErrorEvent(message=f"{type(exc).__name__}: {exc}"))
             return TickOutcome.ERROR
 
+    def _warming(self) -> bool:
+        return ((self.settings.codex_warmup or self.settings.codex_warmup_weekly)
+                and not self._stop.is_set())
+
     def _warm(self) -> None:
         # Codex only: subclasses such as Antigravity read other credentials.
-        if (self.PROVIDER != "codex" or not self.settings.codex_warmup
-                or self._stop.is_set()):
+        if self.PROVIDER != "codex" or not self._warming():
             return
         from ccswap.codex_warmup import CodexWarmupEngine
 
@@ -309,7 +416,9 @@ class CodexAutoSwitchEngine:
             self._warmup = CodexWarmupEngine(
                 self.switcher, self.clock,
                 lambda message: self._emit(WarmupEvent(message=message)),
-                lambda: self.settings.codex_warmup and not self._stop.is_set(),
+                self._warming,
+                five_hour=lambda: self.settings.codex_warmup,
+                weekly=lambda: self.settings.codex_warmup_weekly,
             )
         try:
             self._warmup.tick(dry_run=self.dry_run)
@@ -321,8 +430,16 @@ class CodexAutoSwitchEngine:
             raise _EngineStopped()
 
     def _tick(self) -> TickOutcome:
+        waiting, self._unconfirmed = self._unconfirmed, None
+        return self._decide(waiting)
+
+    def _decide(self, waiting) -> TickOutcome:
         self._check_stop()
-        snapshot = self.switcher.accounts_snapshot(fetch=None)
+        # Usage is normally served for three minutes, long enough to run from
+        # just under the line to 100%, so accounts close to it are read sooner.
+        urgent = {"urgent": self._urgent} if self._urgent else {}
+        self._urgent = frozenset()
+        snapshot = self.switcher.accounts_snapshot(fetch=None, **urgent)
         self._observe_snapshot(snapshot)
         accounts = {account.number: account for account in snapshot.accounts}
         current = snapshot.active_number
@@ -342,8 +459,10 @@ class CodexAutoSwitchEngine:
             for number, account in accounts.items()
         }
         overrides = _codex_gates(self.settings, self.PROVIDER)
-        if usage[current] is None:
-            usage[current] = self._stale_over_line(accounts[current], now, overrides)
+        running = self._running_account(accounts) or current
+        for number in {current, running}:
+            if usage[number] is None:
+                usage[number] = self._stale_over_line(accounts[number], now, overrides)
         headroom = {
             number: (100.0 - pct)
             if (pct := self._binding_pct(value, now)) is not None
@@ -369,6 +488,24 @@ class CodexAutoSwitchEngine:
             )
         )
 
+        policy = {
+            number: self._binding_pct(value, now, overrides)
+            for number, value in usage.items()
+        }
+        if self.PROVIDER == "codex":
+            line = self.settings.threshold
+            self._urgent = frozenset(
+                number for number in {current, running}
+                if (pct := policy[number]) is not None
+                and line - ESCALATION_MARGIN_PCT <= pct < line
+            )
+        # Codex isn't spending the selected account, so there is nothing to
+        # leave unless that one is itself at the line.
+        if running != current and (
+            policy[current] is None or policy[current] < self.settings.threshold
+        ):
+            return self._still_on_previous(accounts[running], active, policy[running])
+
         if active.kind == "api_key":
             self._emit(
                 NoSwitchEvent(
@@ -387,14 +524,11 @@ class CodexAutoSwitchEngine:
                 )
             )
             return TickOutcome.NO_ACTION
-        policy = {
-            number: self._binding_pct(value, now, overrides)
-            for number, value in usage.items()
-        }
         active_pct = policy[current]
         below_threshold = active_pct < self.settings.threshold
         resets = {
-            number: self._weekly_reset(value, now) for number, value in usage.items()
+            number: self._weekly_deadline(accounts[number], value, now)
+            for number, value in usage.items()
         }
         active_reset = resets[current]
 
@@ -474,6 +608,8 @@ class CodexAutoSwitchEngine:
             return TickOutcome.BLOCKED
 
         target = accounts[qualifying[0][1]]
+        if trigger == "consume-first" and not self._confirmed(active, target, waiting):
+            return self._below_threshold(usage[current], active_headroom, overrides, now)
         return self._perform(current, active.email, target.number, target.email, trigger)
 
     def _below_threshold(

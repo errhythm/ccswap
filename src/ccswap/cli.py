@@ -2485,7 +2485,8 @@ Defaults live in settings.json in the backup root; flags override them.
         line = prefix + event.human(load_ui_settings(switcher.backup_dir).effective_quota_display)
         if event.kind in ("switch", "burn-switch"):
             line = accent(line)
-        elif event.kind in ("error", "account-quarantined", "relogin-required", "waste-warning"):
+        elif event.kind in ("error", "account-quarantined", "relogin-required", "waste-warning",
+                            "codex-restart-needed"):
             line = yellowed(line)
         elif event.kind in ("poll", "no-switch", "sleep"):
             line = dimmed(line)

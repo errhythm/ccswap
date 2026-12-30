@@ -481,7 +481,7 @@ class SwitchEvent(AutoSwitchEvent):
             else "?"
         )
         prefix = "[dry-run] would switch" if self.dry_run else "Switched"
-        return f"{prefix} {src} -> {dst} ({self.trigger})"
+        return ". ".join([f"{prefix} {src} -> {dst} ({self.trigger})", *self.warnings])
 
 
 @dataclass(frozen=True)
