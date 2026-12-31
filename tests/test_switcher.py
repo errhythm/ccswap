@@ -2779,6 +2779,57 @@ class TestActiveAccountRefresh:
         assert result.sentinel is None
         write_live.assert_called_once_with(self._REFRESHED)
 
+    @pytest.mark.parametrize("backup_fails", [False, True])
+    def test_a_sign_in_during_the_refresh_is_kept(
+        self, temp_home: Path, mock_claude_config: Path,
+        sample_sequence_data: dict, backup_fails,
+    ):
+        """A sign-in doesn't wait for the locks held across the POST. The
+        renewed old login goes to its slot, never over the new live one."""
+        switcher = self._switcher(sample_sequence_data)
+        store = {"live": self._EXPIRED}
+        signed_in = json.dumps({"claudeAiOauth": {
+            "accessToken": "sk-new", "refreshToken": "rt-new",
+            "expiresAt": 9999999999999,
+        }})
+
+        def refresh(*args, **kwargs):
+            store["live"] = signed_in
+            return self._refresh_ok(*args, **kwargs)
+
+        with patch.object(
+                 switcher, "_read_credentials", side_effect=lambda: store["live"]
+             ), \
+             patch.object(
+                 switcher._store, "_read_active_credentials",
+                 side_effect=lambda: ActiveCredentials(store["live"], False),
+             ), \
+             patch.object(
+                 switcher, "_read_account_credentials", return_value=self._EXPIRED
+             ), \
+             patch.object(switcher, "_write_credentials") as write_live, \
+             patch.object(
+                 switcher, "_write_account_credentials",
+                 side_effect=OSError("full") if backup_fails else None,
+             ) as write_backup, \
+             patch.object(
+                 switcher._store, "_write_unclaimed_credential"
+             ) as set_aside, \
+             patch("ccswap.oauth.try_refresh_oauth_credentials",
+                   side_effect=refresh), \
+             patch("ccswap.oauth.try_fetch_usage_for_account") as fetch:
+            result = switcher._fetch_active_usage(
+                "1", "test@example.com", self._EXPIRED
+            )
+
+        write_live.assert_not_called()
+        write_backup.assert_called_once_with(
+            "1", "test@example.com", self._REFRESHED
+        )
+        assert set_aside.called is backup_fails
+        assert result.sentinel == USAGE_TOKEN_EXPIRED
+        fetch.assert_not_called()
+
     def test_lock_reread_adopts_a_fresher_live_credential(
         self, temp_home: Path, mock_claude_config: Path, sample_sequence_data: dict
     ):
@@ -3806,7 +3857,8 @@ class TestActiveAccountRefresh:
         ]
 
         with patch.object(switcher, "_read_credentials",
-                          side_effect=[self._EXPIRED, live_s]), \
+                          side_effect=[self._EXPIRED, self._EXPIRED,
+                                       live_s, live_s]), \
              patch.object(
                  switcher, "_read_account_credentials",
                  return_value=self._EXPIRED,   # backup never advances

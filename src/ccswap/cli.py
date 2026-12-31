@@ -2107,6 +2107,18 @@ def _opencode_ultra_keys(switcher, args) -> None:
         print(f"Removed Gemini API credit key {key_id} (spend ledger kept)")
 
 
+@contextlib.contextmanager
+def _sigterm_saves_renewals():
+    """Exit on SIGTERM the way Ctrl-C does, so a Claude renewal out in a worker
+    thread is still saved. Claude only: Antigravity recovers a rotated login
+    after the process dies, and unwinding its call would discard it."""
+    previous = signal.signal(signal.SIGTERM, lambda *_: sys.exit(143))
+    try:
+        yield
+    finally:
+        signal.signal(signal.SIGTERM, previous)
+
+
 def _list_dispatch(claude_switcher: "ClaudeAccountSwitcher", args) -> dict | None:
     """Run ``list`` across providers, honoring ``--provider`` and ``--json``.
 
@@ -2120,9 +2132,10 @@ def _list_dispatch(claude_switcher: "ClaudeAccountSwitcher", args) -> dict | Non
 
     provider = args.provider
     if provider == "claude":
-        return claude_switcher.list_accounts(
-            show_token_status=args.token_status, json_output=args.json, sort=args.sort
-        )
+        with _sigterm_saves_renewals():
+            return claude_switcher.list_accounts(
+                show_token_status=args.token_status, json_output=args.json, sort=args.sort
+            )
     if provider != "all":
         switcher = _new_provider(registry.get(provider), args.debug)
         if args.json:
@@ -2140,9 +2153,10 @@ def _list_dispatch(claude_switcher: "ClaudeAccountSwitcher", args) -> dict | Non
         if spec.id != "claude":
             _print_provider_list(_new_provider(spec, args.debug), sort=args.sort)
         elif claude_switcher.sequence_file.exists():
-            claude_switcher.list_accounts(
-                show_token_status=args.token_status, json_output=False, sort=args.sort
-            )
+            with _sigterm_saves_renewals():
+                claude_switcher.list_accounts(
+                    show_token_status=args.token_status, json_output=False, sort=args.sort
+                )
         else:
             print(dimmed("  No Claude Code accounts."))
     return None
@@ -2156,9 +2170,10 @@ def _list_all_json(claude_switcher, args) -> dict:
 
     def section(spec):
         if spec.id == "claude":  # needs show_token_status
-            return claude_switcher.list_accounts(
-                show_token_status=args.token_status, json_output=True, sort=args.sort
-            )
+            with _sigterm_saves_renewals():
+                return claude_switcher.list_accounts(
+                    show_token_status=args.token_status, json_output=True, sort=args.sort
+                )
         return _new_provider(spec, args.debug).list_payload(args.sort)
 
     out: dict = {}
@@ -4024,7 +4039,8 @@ The original flag spellings (%(prog)s --switch, %(prog)s --list, ...) keep worki
                 args.switch_to, json_output=args.json, force=args.force
             )
         elif args.status:
-            payload = switcher.status(json_output=args.json)
+            with _sigterm_saves_renewals():
+                payload = switcher.status(json_output=args.json)
         elif args.purge:
             switcher.purge()
         elif args.export:

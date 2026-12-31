@@ -5,10 +5,12 @@ from __future__ import annotations
 import contextlib
 import json
 import os
+import signal
 import subprocess
 import sys
 import textwrap
 import time
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from unittest.mock import MagicMock, patch
 
@@ -3773,3 +3775,56 @@ class TestNativeTlsFallback:
         cli._use_native_tls()
 
         assert "certificate store cannot be used" in caplog.text
+
+
+@pytest.mark.skipif(os.name == "nt", reason="os.kill ends the process on Windows")
+@pytest.mark.parametrize("verb", ["list", "status"])
+def test_sigterm_lets_a_renewal_in_a_worker_finish(verb, temp_home, monkeypatch):
+    """The old refresh token is spent once the server answers, so the renewed
+    login has to be saved before the process goes."""
+    saved = []
+
+    def renew(*_args):
+        time.sleep(0.1)  # the main thread is waiting on the pool by now
+        os.kill(os.getpid(), signal.SIGTERM)
+        time.sleep(0.3)
+        saved.append(True)
+
+    def collect(self, *_args, **_kwargs):
+        with ThreadPoolExecutor() as pool:
+            list(pool.map(renew, [1]))
+
+    monkeypatch.setattr(ClaudeAccountSwitcher, "list_accounts", collect)
+    monkeypatch.setattr(ClaudeAccountSwitcher, "status", collect)
+    argv = ["ccswap", verb, "--json"] + (["--provider", "claude"] if verb == "list" else [])
+    monkeypatch.setattr(sys, "argv", argv)
+
+    with pytest.raises(SystemExit) as exc:
+        cli.main()
+
+    assert exc.value.code == 143
+    assert saved == [True]
+
+
+def test_list_keeps_the_default_sigterm_for_other_providers(temp_home, monkeypatch):
+    """Antigravity restores a rotated login after the process dies; exiting
+    through its call would drop the login instead."""
+    before = signal.getsignal(signal.SIGTERM)
+    seen = {}
+
+    class Other:
+        def list_payload(self, *_args):
+            seen["other"] = signal.getsignal(signal.SIGTERM)
+            return {"accounts": []}
+
+    def claude(self, *_args, **_kwargs):
+        seen["claude"] = signal.getsignal(signal.SIGTERM)
+        return {"accounts": []}
+
+    monkeypatch.setattr(cli, "_new_provider", lambda *_: Other())
+    monkeypatch.setattr(ClaudeAccountSwitcher, "list_accounts", claude)
+    monkeypatch.setattr(sys, "argv", ["ccswap", "list", "--json"])
+    cli.main()
+
+    assert seen["claude"] is not before
+    assert seen["other"] is before

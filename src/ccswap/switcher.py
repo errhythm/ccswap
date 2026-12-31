@@ -6807,6 +6807,7 @@ class ClaudeAccountSwitcher:
                                 "active store.",
                                 account_num,
                             )
+                    replaced = False
                     # Ahead mode retries under the same locks: a spent pair
                     # left live 401s every session into an invalid_grant.
                     for _ in range(1 if lead_ms is None else 3):
@@ -6818,12 +6819,30 @@ class ClaudeAccountSwitcher:
                             # A successor built from the backup (or the
                             # collector's read) carries that snapshot's shared
                             # fields (mcpOAuth, ...); the live store's are current.
-                            live_write = working
-                            if refresh_input != live:
-                                live_write = self._prepare_credentials_for_activation(
-                                    working, live
-                                )
                             with claude_config_lock():
+                                # A Claude Code sign-in doesn't wait for the
+                                # locks held here, so one can land during the
+                                # POST. A failed read can't rule that out:
+                                # leave the store alone, as a failed write.
+                                seen = self._read_active_credentials()
+                                now_live = seen.value
+                                if (now_live is None or seen.degraded
+                                        or seen.keychain_unavailable):
+                                    raise CredentialReadError(
+                                        "live login unreadable before the write"
+                                    )
+                                replaced = (
+                                    oauth.credential_fingerprint(now_live)
+                                    != oauth.credential_fingerprint(live)
+                                )
+                                if replaced:
+                                    live_ok = False
+                                    break
+                                live_write = working
+                                if refresh_input != now_live:
+                                    live_write = self._prepare_credentials_for_activation(
+                                        working, now_live
+                                    )
                                 self._write_credentials(live_write)  # active store — CC reads this
                             live_ok = True
                             break
@@ -6854,6 +6873,11 @@ class ClaudeAccountSwitcher:
                             )
                     if live_ok:
                         self._ahead_unwritten.pop((account_num, email), None)
+                    elif replaced:
+                        self._logger.info(
+                            "The live login was replaced during account %s's "
+                            "refresh; the new one was kept.", account_num,
+                        )
                     else:
                         self._logger.warning(
                             "Active-store write failed after a %s for "
@@ -6878,6 +6902,9 @@ class ClaudeAccountSwitcher:
                                 oauth.credential_fingerprint(working)
                             ),
                         )
+                    if replaced:
+                        # The next pass reads the new login.
+                        return _defer(force_refresh)
                     if not live_ok:
                         if lead_ms is not None:
                             if posted and backup_ok:
