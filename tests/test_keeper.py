@@ -373,14 +373,27 @@ def test_claude_sync_keeps_mcp_logins(ssh):
     assert got["mcpOAuth"] == {"x": 1} and got["claudeAiOauth"]["accessToken"] == SETUP_TOKEN
 
 
-def test_claude_sync_refuses_behind_a_keychain_login(ssh, monkeypatch):
+@pytest.mark.parametrize("entry,refusal", [
+    ('{"claudeAiOauth": {"accessToken": "mine"}}', "signed in through this Mac's Keychain"),
+    (macos_keychain.KeychainError("locked"), "cannot be read here"),
+    ('{"mcpOAuth": {"x": 1}}', None),
+])
+def test_claude_sync_refuses_behind_a_keychain_login(ssh, monkeypatch, entry, refusal):
     _claude()
     laptop = ssh("laptop")
     keeper.connect("mini", ["claude"], {}, [])
+
+    def read(service, account):
+        if isinstance(entry, Exception):
+            raise entry
+        return entry
+
     monkeypatch.setattr(keeper.sys, "platform", "darwin")
     monkeypatch.setattr(macos_keychain, "item_exists", lambda service, account: True)
-    assert "Keychain" in keeper.sync()[1][0]
-    assert not (laptop / ".claude/.credentials.json").exists()
+    monkeypatch.setattr(macos_keychain, "get_password", read)
+    done, problems = keeper.sync()
+    assert (laptop / ".claude/.credentials.json").exists() == (refusal is None)
+    assert (refusal in problems[0]) if refusal else (done == ["claude: work installed"])
 
 
 def test_agy_keeps_the_access_token_it_renewed_itself(ssh):

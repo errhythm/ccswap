@@ -447,16 +447,24 @@ def _mark(provider: str, document: object) -> str | None:
 
 
 def _refuse_keychain_login() -> None:
-    """Claude Code reads the Keychain first, so a file beside an item does nothing."""
+    """Claude Code reads the Keychain first, so a file beside a login there does nothing."""
     if sys.platform != "darwin":
         return
     from ccswap import credentials, macos_keychain
 
     account = macos_keychain.keychain_account_name()
-    if any(macos_keychain.item_exists(service, account)
-           for service in credentials._active_oauth_keychain_services()):
-        raise KeeperError("Claude Code is signed in through this Mac's Keychain, which it reads "
-                          "before a borrowed login; sign it out here first")
+    for service in credentials._active_oauth_keychain_services():
+        if not macos_keychain.item_exists(service, account):
+            continue
+        try:
+            document = json.loads(macos_keychain.get_password(service, account) or "")
+        except (macos_keychain.KeychainError, ValueError):
+            raise KeeperError("this Mac's Keychain has a Claude Code entry that cannot be read here (it is "
+                              "locked over SSH); run this in a terminal on that Mac") from None
+        # An entry can hold only MCP server logins, and then the file is used.
+        if _mark("claude", document) is not None:
+            raise KeeperError("Claude Code is signed in through this Mac's Keychain, which it reads "
+                              "before a borrowed login; run /logout in Claude Code here to borrow instead")
 
 
 def _install(provider: str, login_document: dict[str, Any], mark: str | None, replace: bool) -> bool:
