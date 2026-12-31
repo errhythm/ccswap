@@ -34,6 +34,33 @@ def read_json_dict(path: Path) -> dict:
     return data if isinstance(data, dict) else {}
 
 
+def top_level_values(raw: bytes, keys: Iterable[str]) -> tuple | None:
+    """The values of ``keys`` (None for one that is absent) in a JSON object
+    written with an indent of two, found without parsing the rest of it. None
+    when a key cannot be told apart that way."""
+    values: list = []
+    for key in keys:
+        name = b'"%s"' % key.encode()
+        count = raw.count(name)
+        if not count:
+            values.append(None)
+            continue
+        # A raw line break is never inside a JSON string, so this is a key.
+        line = b"\n  " + name + b": "
+        start = raw.find(line) + len(line)
+        if count > 1 or start < len(line):
+            return None
+        if raw[start:start + 1] == b"{":
+            end = raw.find(b"\n  }", start) + 4
+        else:
+            end = raw.find(b"\n", start)
+        try:
+            values.append(json.loads(raw[start:end].rstrip(b",\r")))
+        except ValueError:
+            return None
+    return tuple(values)
+
+
 def stat_stamp(paths: Iterable[os.PathLike | str]) -> tuple:
     """A token that changes when any of ``paths`` is written, replaced, added or
     removed. A directory stands for the files directly in it."""

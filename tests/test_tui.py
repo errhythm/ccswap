@@ -700,6 +700,57 @@ class TestSnapshotSource:
         source.take()
         assert source.due()
 
+    def test_claude_config_is_parsed_once_per_change(self, temp_home, monkeypatch):
+        from ccswap import switcher as module
+
+        switcher = ClaudeAccountSwitcher()
+        config = switcher._get_claude_config_path()
+        read = switcher._read_json
+        parsed = []
+        monkeypatch.setattr(
+            switcher, "_read_json", lambda path, **k: parsed.append(path) or read(path, **k))
+
+        def write(email):
+            config.write_text(json.dumps({"oauthAccount": {"emailAddress": email}}))
+
+        write("a@example.com")
+        # A file written just now is read every time: the next write may leave
+        # its times, size and inode as they are.
+        assert switcher._get_current_account() == switcher._get_current_account() == ("a@example.com", "")
+        assert parsed == [config] * 2
+        monkeypatch.setattr(module, "CONFIG_AT_REST_NS", -10**12)
+        parsed.clear()
+        for _ in range(3):
+            assert switcher._get_current_account() == ("a@example.com", "")
+        assert parsed == [config]
+        write("someone-else@example.com")
+        assert switcher._get_current_account() == ("someone-else@example.com", "")
+        config.write_text("{")
+        assert switcher._get_current_account() is None
+        config.unlink()
+        assert switcher._get_current_account() is None
+
+    def test_the_login_is_found_without_parsing_the_file(self):
+        from ccswap.fsutil import top_level_values
+
+        keys = ("oauthAccount", "primaryApiKey")
+        login = {"emailAddress": "a@example.com", "nested": {"x": [1, "}"]}}
+        doc = {"numStartups": 3, "oauthAccount": login, "projects": {"/p": {"history": ["a\n  \"b\": 1"]}}}
+
+        def values(doc, **kwargs):
+            return top_level_values(json.dumps(doc, **{"indent": 2, **kwargs}).encode(), keys)
+
+        assert values(doc) == (login, None)
+        assert values({**doc, "primaryApiKey": "key"}) == (login, "key")
+        assert values({"oauthAccount": None}) == (None, None)
+        assert values({}) == (None, None)
+        # Left to a full parse: other layouts, a second key of that name, a cut-off value.
+        assert values(doc, indent=None) is None
+        assert values({"oauthAccount": {}, "projects": {}}) is None
+        assert values({"projects": {"oauthAccount": login}}) is None
+        assert values({**doc, "projects": {"oauthAccount": login}}) is None
+        assert top_level_values(json.dumps(doc, indent=2).encode()[:60], keys) is None
+
     def test_claude_is_read_again_for_its_own_files_only(self, temp_home):
         switcher = ClaudeAccountSwitcher()
         switcher._setup_directories()
