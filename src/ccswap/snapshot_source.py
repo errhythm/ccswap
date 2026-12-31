@@ -32,6 +32,9 @@ from ccswap.usage_store import UsageEntry
 
 _logger = logging.getLogger("ccswap")
 
+#: How often accounts that no view shows are read.
+BACKGROUND_REFRESH_S = 1800.0
+
 
 class SnapshotSource:
     """Takes one coherent snapshot per call; the store paces the network.
@@ -66,16 +69,21 @@ class SnapshotSource:
             self._last_store_only = store_only
             return snap
 
-    def due(self, *, store_only: bool = False) -> bool:
+    def due(self, *, store_only: bool = False, background: bool = False) -> bool:
         """Whether a pass could show anything the last one did not.
 
         Yes when a file it reads changed, when ``snapshot_due_at`` has come,
         and whenever that cannot be told. A pass that may fetch is due after one
         that could not. Reads file metadata only, so a UI loop may call it on
         every poll.
+
+        ``background`` is for accounts no view shows: they are due every
+        ``BACKGROUND_REFRESH_S``, whatever changed.
         """
         with self._lock:
             last, stamp, no_fetch = self._last, self._stamp, self._last_store_only
+        if background and last is not None:
+            return time.time() >= last.taken_at + BACKGROUND_REFRESH_S
         if last is None or stamp is None or (no_fetch and not store_only):
             return True
         if self._read_stamp() != stamp:

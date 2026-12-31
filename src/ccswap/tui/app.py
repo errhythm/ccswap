@@ -20,6 +20,7 @@ from functools import partial
 from textual.app import App, SystemCommand
 from textual.binding import Binding
 from textual.reactive import reactive
+from textual.screen import ModalScreen, Screen
 from textual.system_commands import SystemCommandsProvider
 from textual.worker import WorkerState
 
@@ -308,16 +309,26 @@ class CswapApp(App):
 
     # -- snapshot poll loop ---------------------------------------------------
 
+    @property
+    def shown_screen(self) -> Screen:
+        """The screen on view; one under a dialog still is."""
+        return next(
+            (s for s in reversed(self.screen_stack) if not isinstance(s, ModalScreen)), self.screen
+        )
+
     def _poll(self) -> None:
         """The periodic tick: refresh the providers with something new to read."""
         self._tick([p for p in PROVIDERS if self._refresh_due(p)])
 
     def _refresh_due(self, provider: str) -> bool:
         store_only = self._store_only[provider] or self._normal_refreshing[provider]
+        # The auto-switch view shows its own provider only.
+        screen = self.shown_screen
+        hidden = isinstance(screen, AutoScreen) and screen.provider != provider
         if (
             self._full_next[provider]
-            or self._last_refresh_error[provider]
-            or self.sources[provider].due(store_only=store_only)
+            or (self._last_refresh_error[provider] and not hidden)
+            or self.sources[provider].due(store_only=store_only, background=hidden)
         ):
             return True
         self._checked_at[provider] = time.time()

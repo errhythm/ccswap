@@ -684,6 +684,23 @@ class TestSnapshotSource:
         fake.due_at = time.time() - 1
         assert source.due()
 
+    def test_in_the_background_only_half_an_hour_counts(self, tmp_path, monkeypatch):
+        from ccswap import snapshot_source
+
+        fake, source = self._source(tmp_path)
+        assert source.due(background=True)  # never read yet
+        fake.stamp = 1
+        fake.snapshot_stamp = lambda: fake.stamp
+        fake.snapshot_due_at = lambda snapshot, *, store_only: 0.0
+        source.take()
+        assert source.due() and not source.due(background=True)
+        fake.stamp = 2
+        assert source.due() and not source.due(background=True)
+        real = time.time
+        monkeypatch.setattr(
+            time, "time", lambda: real() + snapshot_source.BACKGROUND_REFRESH_S + 1)
+        assert source.due(background=True)
+
     def test_a_write_during_the_pass_makes_the_next_one_due(self, tmp_path):
         fake, source = self._source(tmp_path)
         fake.stamp = 1
@@ -2660,6 +2677,36 @@ def fake_engine(monkeypatch):
 
 @pytest.mark.asyncio
 class TestAutoScreen:
+    async def test_providers_it_does_not_show_wait_until_it_closes(
+        self, tmp_path, fake_engine
+    ):
+        def polled(accounts):
+            fake = FakeSwitcher(accounts, tmp_path)
+            fake.stamp = 1
+            fake.snapshot_stamp = lambda: fake.stamp
+            fake.snapshot_due_at = lambda snapshot, *, store_only: 0.0  # always due
+            return fake
+
+        claude, codex = polled([make_account(1, active=True)]), polled([make_account(1, active=True)])
+        app = make_app(claude, codex, manual_poll=True)
+        async with app.run_test(size=(100, 40)) as pilot:
+            await settle(pilot)
+            app.open_auto("claude")
+            await settle(pilot)
+            shown, hidden = len(claude.fetch_sets), len(codex.fetch_sets)
+            app._poll()
+            await settle(pilot)
+            assert len(claude.fetch_sets) == shown + 1
+            assert len(codex.fetch_sets) == hidden
+            assert codex.fetch_sets  # read once at the start all the same
+            codex.stamp = 2
+            app._poll()
+            await settle(pilot)
+            assert len(codex.fetch_sets) == hidden
+            await pilot.press("escape")
+            await settle(pilot)
+            assert len(codex.fetch_sets) == hidden + 1
+
     async def _open(self, pilot):
         await settle(pilot)
         await pilot.press("g")
