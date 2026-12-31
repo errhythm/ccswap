@@ -67,6 +67,7 @@ from ccswap.fsutil import (
     read_json_dict,
     read_text_with_retry,
     stat_stamp,
+    top_level_values,
 )
 from ccswap.locking import FileLock
 from ccswap.logging_config import setup_logging
@@ -148,6 +149,10 @@ _FETCH_STAGGER_S = 0.25
 # How long a poller goes without a pass while no file changed (see
 # snapshot_due_at). Only clock-driven states can be this late on screen.
 SNAPSHOT_RECHECK_S = 30.0
+
+# How long ``.claude.json`` has to be unchanged before what was read from it
+# may stand in for reading it again.
+CONFIG_AT_REST_NS = 2_000_000_000
 
 # Slack allowed between two slots' reset instants before the lockstep
 # heuristic stops calling them the same window. The two slots are read by two
@@ -2694,10 +2699,16 @@ class ClaudeAccountSwitcher:
         stamp = stat_stamp([path])
         cached = getattr(self, "_config_login_cache", None)
         if cached is None or cached[0] != stamp:
-            data = read_json_dict(path)
-            login = (data.get("oauthAccount"), data.get("primaryApiKey"))
-            # An unreadable file has no login to compare: any change to it counts.
-            cached = self._config_login_cache = (stamp, login if data else stamp)
+            keys = ("oauthAccount", "primaryApiKey")
+            try:
+                login = top_level_values(path.read_bytes(), keys)
+            except OSError:
+                login = None
+            if login is None:
+                data = read_json_dict(path)
+                # An unreadable file has no login to compare: any change to it counts.
+                login = tuple(data.get(key) for key in keys) if data else stamp
+            cached = self._config_login_cache = (stamp, login)
         return cached[1]
 
     def snapshot_due_at(self, snapshot: AccountsSnapshot, *, store_only: bool = False) -> float:
@@ -4283,6 +4294,17 @@ class ClaudeAccountSwitcher:
         must not widen it.
         """
         config_path = self._get_claude_config_path()
+        try:
+            info = os.stat(config_path)
+        except OSError:
+            info = None
+        else:
+            version = (
+                str(config_path), info.st_mtime_ns, info.st_ctime_ns, info.st_size, info.st_ino, info.st_dev
+            )
+            cached = getattr(self, "_identity_cache", None)
+            if cached is not None and cached[0] == version:
+                return cached[1]
         if not config_path.exists():
             return None
         data = self._read_json(config_path)
@@ -4290,13 +4312,16 @@ class ClaudeAccountSwitcher:
             return None
         oauth_account = data.get("oauthAccount", {})
         email = oauth_account.get("emailAddress", "")
-        if not email:
-            return None
-        return (
+        identity = (
             email,
             oauth_account.get("organizationUuid", "") or "",
             oauth_account.get("accountUuid", "") or "",
-        )
+        ) if email else None
+        # A file written a moment ago could be written again without its times
+        # showing it, so only one at rest is remembered.
+        if info is not None and time.time_ns() - max(info.st_mtime_ns, info.st_ctime_ns) > CONFIG_AT_REST_NS:
+            self._identity_cache = (version, identity)
+        return identity
 
     def _account_in_use(self) -> tuple[str, str] | None:
         """(email, org) of the account whose login is live: the live login

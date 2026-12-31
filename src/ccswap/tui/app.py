@@ -323,10 +323,13 @@ class CswapApp(App):
 
     def _refresh_due(self, provider: str) -> bool:
         store_only = self._store_only[provider] or self._normal_refreshing[provider]
+        # The auto-switch view shows its own provider only.
+        screen = self.shown_screen
+        hidden = isinstance(screen, AutoScreen) and screen.provider != provider
         if (
             self._full_next[provider]
-            or self._last_refresh_error[provider]
-            or self.sources[provider].due(store_only=store_only)
+            or (self._last_refresh_error[provider] and not hidden)
+            or self.sources[provider].due(store_only=store_only, background=hidden)
         ):
             return True
         self._checked_at[provider] = time.time()
