@@ -20,6 +20,7 @@ from functools import partial
 from textual.app import App, SystemCommand
 from textual.binding import Binding
 from textual.reactive import reactive
+from textual.screen import ModalScreen, Screen
 from textual.system_commands import SystemCommandsProvider
 from textual.worker import WorkerState
 
@@ -45,7 +46,7 @@ from ccswap.settings import (
     with_model_threshold,
 )
 from ccswap import providers as registry
-from ccswap.snapshot_source import account_identity
+from ccswap.snapshot_source import account_identity, unstamped
 from ccswap.switcher import ClaudeAccountSwitcher
 from ccswap.tui.autoview import AutoScreen
 from ccswap.tui.commands import AccountCommands, static_commands
@@ -104,10 +105,11 @@ class CswapApp(App):
     # Errors live beside snapshots, so an error-only publication can carry an
     # equal snapshot mapping. Always update ensures its fresh-dict assignment
     # still wakes mounted panels to replace "loading…" with the error line.
+    # Watchers draw it: a repaint of the app would be the whole screen again.
     snapshots: reactive[dict[str, AccountsSnapshot | None]] = reactive(
-        dict, always_update=True
+        dict, always_update=True, repaint=False
     )
-    refresh_status: reactive[str] = reactive("")
+    refresh_status: reactive[str] = reactive("", repaint=False)
     # Deliberately global: both provider switchers acquire the same lock file.
     # Separate busy flags could start two same-process actions whose distinct
     # file descriptors contend, recreating the lock-timeout/deadlock class the
@@ -308,6 +310,13 @@ class CswapApp(App):
 
     # -- snapshot poll loop ---------------------------------------------------
 
+    @property
+    def shown_screen(self) -> Screen:
+        """The screen on view; one under a dialog still is."""
+        return next(
+            (s for s in reversed(self.screen_stack) if not isinstance(s, ModalScreen)), self.screen
+        )
+
     def _poll(self) -> None:
         """The periodic tick: refresh the providers with something new to read."""
         self._tick([p for p in PROVIDERS if self._refresh_due(p)])
@@ -472,6 +481,7 @@ class CswapApp(App):
             self._normal_started_at[provider] = None
         else:
             self._store_refreshing[provider] = False
+        had_error = bool(self._last_refresh_error[provider])
         self._last_refresh_error[provider] = ""
         current = self.snapshots[provider]
         updated = snap
@@ -498,9 +508,13 @@ class CswapApp(App):
                 accounts=accounts,
                 taken_at=max(current.taken_at, snap.taken_at),
             )
-        # Textual cannot observe an in-place dict mutation. Always publish a
-        # fresh mapping so every panel/list watcher fires.
-        self.snapshots = {**self.snapshots, provider: updated}
+        if current is not None and not had_error and unstamped(updated) == unstamped(current):
+            # Nothing a view shows: note the pass, wake no watcher.
+            self.snapshots[provider] = replace(current, taken_at=updated.taken_at)
+        else:
+            # Textual cannot observe an in-place dict mutation. Publish a
+            # fresh mapping so every panel/list watcher fires.
+            self.snapshots = {**self.snapshots, provider: updated}
         self._update_refresh_status()
 
     def _update_refresh_status(self) -> None:

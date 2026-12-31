@@ -603,6 +603,37 @@ async def test_sidebar_shows_at_120_cols_and_hides_below_live(tmp_path):
         assert not any(c[0] in ("switch", "switch_to") for c in claude.calls)  # read-only
 
 
+@pytest.mark.asyncio
+async def test_a_covered_sidebar_waits_until_its_screen_is_back(tmp_path, monkeypatch):
+    from ccswap.tui.modals import ConfirmModal
+    from ccswap.tui.sidebar import Sidebar
+
+    fake = FakeSwitcher([make_account(1, active=True)], tmp_path)
+    app = make_app(fake, manual_poll=True)
+    async with app.run_test(size=(140, 40)) as pilot:
+        await settle(pilot)
+        sidebar = app.screen.query_one(Sidebar)
+        computed = []
+        compute = sidebar._compute_once
+        monkeypatch.setattr(
+            sidebar, "_compute_once", lambda *a: computed.append(1) or compute(*a))
+        app.push_screen(ConfirmModal("sure?"))
+        await pilot.pause()
+        sidebar.update_panels()
+        await settle(pilot)
+        assert len(computed) == 1  # still on view around the dialog
+        app.pop_screen()
+        app.action_open_watch()
+        await settle(pilot)
+        computed.clear()
+        sidebar.update_panels()
+        await settle(pilot)
+        assert computed == []
+        app.pop_screen()
+        await settle(pilot)
+        assert computed
+
+
 def test_sidebar_compute_failure_does_not_freeze_it(monkeypatch):
     from ccswap.tui import sidebar
 
