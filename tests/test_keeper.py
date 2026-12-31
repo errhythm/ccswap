@@ -9,6 +9,7 @@ import subprocess
 import sys
 import time
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 
@@ -388,7 +389,8 @@ def test_claude_sync_refuses_behind_a_keychain_login(ssh, monkeypatch, entry, re
             raise entry
         return entry
 
-    monkeypatch.setattr(keeper.sys, "platform", "darwin")
+    # Only the keeper's view: sys.platform itself also decides the data directory and the lock API.
+    monkeypatch.setattr(keeper, "sys", SimpleNamespace(platform="darwin"))
     monkeypatch.setattr(macos_keychain, "item_exists", lambda service, account: True)
     monkeypatch.setattr(macos_keychain, "get_password", read)
     done, problems = keeper.sync()
