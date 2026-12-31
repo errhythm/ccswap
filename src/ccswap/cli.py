@@ -1124,7 +1124,7 @@ def _keeper_action(args) -> int:
         unknown = [p for p in args.providers if p not in keeper.PROVIDERS]
         if unknown:
             raise keeper.KeeperError(f"unknown provider {unknown[0]}; use {', '.join(keeper.PROVIDERS)}")
-        files = [keeper_files.check_path(p) for p in (args.files or keeper_files.DEFAULT_FILES)]
+        files = [keeper_files.from_argument(p) for p in (args.files or keeper_files.DEFAULT_FILES)]
         if args.files is None:
             files = []
         if not args.providers and not files:

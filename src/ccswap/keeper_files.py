@@ -32,12 +32,18 @@ def check_path(path: str) -> str:
     Markdown only: a shared shell profile or SSH config would let one machine
     run code on every other.
     """
-    if path.startswith("~/"):
-        path = path[2:]
     parts = path.split("/")
     if not path.endswith(".md") or any(p in (".", "..") or not _PART.match(p) for p in parts):
         raise KeeperError(f"{path!r} is not a Markdown file under your home directory")
     return path
+
+
+def from_argument(argument: str) -> str:
+    """A path as typed, where the shell has usually expanded ``~`` already."""
+    path = Path(argument).expanduser()
+    if path.is_absolute() and path.is_relative_to(Path.home()):
+        path = path.relative_to(Path.home())
+    return check_path(path.as_posix())
 
 
 def _digest(text: str | None) -> str | None:

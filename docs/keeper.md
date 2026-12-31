@@ -57,7 +57,7 @@ Running sessions keep the account they started with. A borrowed login stays vali
 Things to know:
 
 - A Claude setup-token can only run prompts. claude.ai connectors and Remote Control need a normal login on that machine. `ccswap keeper` starts warning 14 days before a setup-token ends.
-- On a Mac, Claude Code reads the Keychain first. If Claude Code is signed in there, ccswap says so and leaves it alone.
+- On a Mac, Claude Code reads the Keychain first. If Claude Code is signed in there, ccswap says so and borrows nothing until you run `/logout` in Claude Code there. Run the first `sync` in a terminal on that Mac, because macOS locks the Keychain over SSH.
 - On a Mac, `agy` normally keeps its login in the Keychain. It reads the borrowed file only in an SSH session.
 - Codex running without a refresh token is not something OpenAI documents. A future Codex release could reject it.
 

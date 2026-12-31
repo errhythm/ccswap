@@ -529,6 +529,14 @@ def test_only_markdown_under_home_can_be_shared(on, bad):
         keeper_files.exchange({bad: {"text": "x"}})
 
 
+def test_a_shared_file_can_be_named_as_the_shell_expands_it(on):
+    home = on("mac")
+    for typed in (str(home / CLAUDE_MD), f"~/{CLAUDE_MD}", CLAUDE_MD):
+        assert keeper_files.from_argument(typed) == CLAUDE_MD
+    with pytest.raises(KeeperError):
+        keeper_files.from_argument("/etc/x.md")
+
+
 # --- the command and the service ------------------------------------------
 
 
