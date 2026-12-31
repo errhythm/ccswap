@@ -1048,6 +1048,136 @@ def _hub_command(argv: list[str]) -> None:
         pass
 
 
+def _keeper_command(argv: list[str]) -> None:
+    from ccswap import keeper, keeper_files
+
+    parser = argparse.ArgumentParser(
+        prog=f"{_prog_name()} keeper",
+        description=(
+            "Sign in once on one always-on machine and lend the logins to your others "
+            "over SSH. Only the keeper renews them. It can also keep CLAUDE.md and "
+            "AGENTS.md the same on every machine."
+        ),
+    )
+    commands = parser.add_subparsers(dest="action", required=True)
+    for action, text in (("login", "sign an account in on this keeper"),
+                         ("remove", "forget an account on this keeper")):
+        sub = commands.add_parser(action, help=text)
+        sub.add_argument("provider", choices=keeper.PROVIDERS)
+        sub.add_argument("name", help="a short name for the account, such as work")
+    lease = commands.add_parser("lease", help="print a login for a borrowing machine (used over SSH)")
+    lease.add_argument("provider", choices=keeper.PROVIDERS)
+    lease.add_argument("--current", metavar="NAME")
+    lease.add_argument("--prefer", metavar="NAME")
+    commands.add_parser("exchange-files", help="reconcile shared files from stdin (used over SSH)")
+    connect = commands.add_parser("connect", help="choose what this machine gets from a keeper")
+    connect.add_argument("host", help="the keeper's SSH host name, or 'local' on the keeper itself")
+    connect.add_argument("providers", nargs="*", metavar="PROVIDER", help=", ".join(keeper.PROVIDERS))
+    connect.add_argument("--prefer", action="append", default=[], metavar="PROVIDER=NAME",
+                         help="account to use while it has quota left")
+    connect.add_argument("--files", nargs="*", metavar="PATH",
+                         help=f"share these files (default: {', '.join(keeper_files.DEFAULT_FILES)})")
+    sync = commands.add_parser("sync", help="borrow logins and exchange shared files now")
+    sync.add_argument("--replace", action="store_true",
+                      help="back up this machine's own login and borrow instead")
+    sync.add_argument("--use", choices=("mine", "keeper"), help="settle files changed on both sides")
+    commands.add_parser("run", help="renew and sync every 30 minutes, in this terminal")
+    commands.add_parser("install", help="do that at login as a launchd service (macOS)")
+    commands.add_parser("uninstall", help="stop and remove the service")
+    commands.add_parser("status", help="show the kept logins, what is borrowed, and the service")
+    args = parser.parse_args(argv)
+    try:
+        sys.exit(_keeper_action(args))
+    except (ClaudeSwitchError, OSError) as exc:
+        error(f"Error: {exc}")
+        sys.exit(1)
+    except KeyboardInterrupt:
+        sys.exit(130)
+
+
+def _keeper_action(args) -> int:
+    from ccswap import keeper, keeper_files, launch_agent
+
+    if args.action == "login":
+        keeper.login(args.provider, args.name)
+        print(f"Signed in {args.provider}/{args.name} on this keeper.")
+    elif args.action == "remove":
+        keeper.remove(args.provider, args.name)
+        print(f"Removed {args.provider}/{args.name}. Machines that borrowed it keep their copy until it expires.")
+    elif args.action == "lease":
+        if sys.stdout.isatty():
+            raise keeper.KeeperError("a lease is a working login; it is not printed to a terminal")
+        print(json.dumps(keeper.lease(args.provider, args.current, args.prefer)))
+    elif args.action == "exchange-files":
+        try:
+            request = json.loads(sys.stdin.buffer.read())
+        except ValueError as exc:
+            raise keeper.KeeperError("the request was not JSON") from exc
+        print(json.dumps(keeper_files.exchange(request)))
+    elif args.action == "connect":
+        prefer = {}
+        for item in args.prefer:
+            provider, _, name = item.partition("=")
+            if provider not in args.providers or not name:
+                raise keeper.KeeperError(f"--prefer {item}: use PROVIDER=NAME with a provider you listed")
+            prefer[provider] = name
+        unknown = [p for p in args.providers if p not in keeper.PROVIDERS]
+        if unknown:
+            raise keeper.KeeperError(f"unknown provider {unknown[0]}; use {', '.join(keeper.PROVIDERS)}")
+        files = [keeper_files.check_path(p) for p in (args.files or keeper_files.DEFAULT_FILES)]
+        if args.files is None:
+            files = []
+        if not args.providers and not files:
+            raise keeper.KeeperError("name a provider to borrow, or pass --files")
+        keeper.connect(args.host, args.providers, prefer, files)
+        print(f"Connected to {args.host}. Next: `{_prog_name()} keeper sync`.")
+    elif args.action == "sync":
+        done, problems = keeper.sync(replace=args.replace)
+        try:
+            more, failed = keeper_files.sync_files(args.use)
+        except ClaudeSwitchError as exc:
+            more, failed = [], [str(exc)]
+        for line in done + more:
+            print(line)
+        for line in problems + failed:
+            error(f"Error: {line}")
+        return 1 if problems or failed else 0
+    elif args.action == "run":
+        while True:
+            done, problems = keeper.run_once()
+            for line in done:
+                print(time.strftime("%F %T"), line, flush=True)
+            for line in problems:
+                print(time.strftime("%F %T"), line, file=sys.stderr, flush=True)
+            time.sleep(keeper.INTERVAL_S)
+    elif args.action == "install":
+        result = launch_agent.install(label=launch_agent.KEEPER_LABEL)
+        print(f"Keeper service installed ({result['label']}).")
+        print(f"  plist: {result['plist']}")
+        print(f"  logs:  {result['stderr_log']}")
+    elif args.action == "uninstall":
+        result = launch_agent.uninstall(label=launch_agent.KEEPER_LABEL)
+        removed = result["was_loaded"] or result["removed_plist"]
+        print("Keeper service removed." if removed else "Keeper service was not installed.")
+    else:
+        for row in keeper.status_rows():
+            left = row["expires_at"]
+            life = "no end date" if left is None else f"token good for {(left - time.time()) / 86400:.1f} days"
+            used = "usage unknown" if row["used"] is None else f"{row['used']:.0f}% used"
+            print(f"{row['provider']}/{row['account']}: {life}, {used}")
+        config = keeper.client_config()
+        if config:
+            print(f"Keeper: {config['host']}")
+            for provider, entry in config["providers"].items():
+                print(f"  {provider}: {entry.get('account') or 'not synced yet'}")
+            for path in config.get("files") or {}:
+                print(f"  ~/{path}")
+        if sys.platform == "darwin":
+            return _print_service_status(
+                launch_agent.status(label=launch_agent.KEEPER_LABEL), "Keeper", "keeper install")
+    return 0
+
+
 def _hub_service(args) -> int:
     """Handle ``hub install|uninstall|status``, like ``auto --install-service``."""
     from ccswap import hub, launch_agent
@@ -3346,7 +3476,7 @@ def main() -> None:
 # Commands that finish a pending Codex reload themselves (switch, the auto
 # engines, the TUI), or that run often enough (hooks) to stay lean.
 _NO_CODEX_RELOAD_RETRY = frozenset(
-    {"auto", "guard", "hub", "tui", "--tui", "watch", "--watch", "--no-mouse"}
+    {"auto", "guard", "hub", "keeper", "tui", "--tui", "watch", "--watch", "--no-mouse"}
 )
 
 
@@ -3444,6 +3574,7 @@ def _main(argv: list[str]) -> None:
         "run": _run_command,
         "auto": _auto_command,
         "hub": _hub_command,
+        "keeper": _keeper_command,
         "guard": _guard_command,
         "burn": _burn_command,
         "config": _config_command,

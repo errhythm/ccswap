@@ -33,7 +33,7 @@ Every event carries `distinct_id`, `version`, `os` and `python`. A `command` eve
 
 - At most one `command` event per command per hour. Cron jobs and the Raycast extension call ccswap often.
 - At most one `daily` event per day, sent on the first command after a day has passed.
-- Never for `--json` output, `ccswap run`, `ccswap statusline` or `ccswap hub`.
+- Never for `--json` output, `ccswap run`, `ccswap statusline`, `ccswap hub` or `ccswap keeper`.
 - The send runs in the background with a 2-second timeout. A failed send is dropped, never retried, and never affects the command.
 
 ### Where they go
