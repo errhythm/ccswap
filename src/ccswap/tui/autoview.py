@@ -45,7 +45,8 @@ from ccswap.settings import (
     parse_window_selection,
     weekly_cap_map,
 )
-from ccswap.tui import data
+from ccswap.snapshot_source import aged
+from ccswap.tui import data, overview
 from ccswap.tui.modals import ConfirmModal
 from ccswap.tui.overview import HeaderBar, spend_text, update_static
 from ccswap.quota_display import QuotaDirection, QuotaDisplay
@@ -182,6 +183,8 @@ class AutoScreen(Screen):
         self.watch(self.app, "theme", self._on_theme_change)
         self.watch(self.app, "mask_accounts", self._on_display_change)
         self.watch(self.app, "quota_display", self._on_display_change, init=False)
+        # A limit resets and a reading ages without a new snapshot.
+        self.set_interval(30.0, lambda: self._on_snapshots(self.app.snapshots))
         # LIVE only for `ccswap tui --auto`: the flag is the consent, for that
         # launch alone. Every later visit from the menu asks again.
         self._start_engine(dry_run=not self._start_live)
@@ -652,7 +655,7 @@ class AutoScreen(Screen):
                 )
                 key = 998.0
             elif pct is None:
-                spend = spend_text(acc, palette, self.app.quota_display)
+                spend = spend_text(aged(acc, overview.clock()), palette, self.app.quota_display)
                 if spend:
                     entry.append("  ").append(spend)
                 else:
