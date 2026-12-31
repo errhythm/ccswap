@@ -15,6 +15,7 @@ from textual.widgets import Footer, ListItem, ListView, Static
 from textual.widgets._footer import FooterKey
 
 from ccswap.models import AccountSnapshot
+from ccswap.snapshot_source import aged
 from ccswap.tui import data
 from ccswap.tui.data import PROVIDER_LABELS, PROVIDERS
 from ccswap.tui.overview import ProviderPanel, account_block
@@ -235,11 +236,12 @@ class AccountCard(Static):
     def render(self) -> Text:
         item = self.parent
         highlighted = isinstance(item, ListItem) and item.highlighted
+        now = overview_clock()
         return account_block(
-            self._acc,
+            aged(self._acc, now),
             self._provider,
             width=max(20, self.content_size.width or 80),
-            now=overview_clock(),
+            now=now,
             palette=Palette.from_theme(self.app.current_theme),
             mask=bool(getattr(self.app, "mask_accounts", False)),
             show_tag=self.app.tag_shown(self._acc),

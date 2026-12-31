@@ -64,7 +64,9 @@ from ccswap.credentials import (  # noqa: F401  (constants re-exported for migra
 from ccswap.fsutil import (
     atomic_write_bytes,
     atomic_write_text,
+    read_json_dict,
     read_text_with_retry,
+    stat_stamp,
 )
 from ccswap.locking import FileLock
 from ccswap.logging_config import setup_logging
@@ -115,6 +117,7 @@ from ccswap.settings import (
     weekly_cap_map,
 )
 from ccswap.usage_store import (
+    SERVE_TTL_S,
     FetchRecord,
     UsageEntry,
     UsageStore,
@@ -141,6 +144,10 @@ SETUP_TOKEN_SCOPES = oauth.SETUP_TOKEN_SCOPES
 # accounts never burst the shared usage endpoint from one IP in the same
 # instant (request hygiene; see issue #85).
 _FETCH_STAGGER_S = 0.25
+
+# How long a poller goes without a pass while no file changed (see
+# snapshot_due_at). Only clock-driven states can be this late on screen.
+SNAPSHOT_RECHECK_S = 30.0
 
 # Slack allowed between two slots' reset instants before the lockstep
 # heuristic stops calling them the same window. The two slots are read by two
@@ -2654,6 +2661,63 @@ class ClaudeAccountSwitcher:
             accounts=tuple(accounts),
             taken_at=self._usage_store.clock(),
         )
+
+    def snapshot_stamp(self) -> tuple | None:
+        """Change token for the files :meth:`accounts_snapshot` reads, None on
+        macOS, where logins live in the Keychain and leave no file to watch.
+
+        ``.claude.json`` counts by the login it names: every Claude Code
+        session rewrites that file, many times a minute between them.
+        """
+        if self.platform is Platform.MACOS:
+            return None
+        sessions = self.backup_dir / "sessions"
+        try:
+            profiles = sorted(p / ".credentials.json" for p in sessions.iterdir())
+        except OSError:
+            profiles = []
+        return (
+            self._config_login_stamp(),
+            stat_stamp([
+                self.sequence_file,
+                self.credentials_dir,
+                get_credentials_path(),
+                self._usage_store.path,
+                self._subscription_store().path,
+                *profiles,
+            ]),
+            settings_stamp(self.backup_dir),
+        )
+
+    def _config_login_stamp(self) -> object:
+        path = self._get_claude_config_path()
+        stamp = stat_stamp([path])
+        cached = getattr(self, "_config_login_cache", None)
+        if cached is None or cached[0] != stamp:
+            data = read_json_dict(path)
+            login = (data.get("oauthAccount"), data.get("primaryApiKey"))
+            # An unreadable file has no login to compare: any change to it counts.
+            cached = self._config_login_cache = (stamp, login if data else stamp)
+        return cached[1]
+
+    def snapshot_due_at(self, snapshot: AccountsSnapshot, *, store_only: bool = False) -> float:
+        """When :meth:`accounts_snapshot` is worth another pass although no file
+        changed: ``SNAPSHOT_RECHECK_S`` on, for what moves with the clock (an
+        expired token, a due plan), or once a usage reading may be fetched."""
+        due = snapshot.taken_at + SNAPSHOT_RECHECK_S
+        if store_only:
+            return due
+        for acc in snapshot.accounts:
+            usage = acc.usage
+            if usage.sentinel is None:
+                due = min(due, max(
+                    usage.fetched_at + SERVE_TTL_S if usage.fetched_at is not None else 0.0,
+                    usage.next_poll_at or 0.0,
+                    usage.backoff_until or 0.0,
+                    usage.held_until or 0.0,
+                    usage.claim_until or 0.0,
+                ))
+        return due
 
     def set_poll_policy_inputs(
         self,

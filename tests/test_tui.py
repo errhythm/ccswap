@@ -23,7 +23,7 @@ from textual.widgets import ListView
 
 from ccswap.autoswitch import NoSwitchEvent, SwitchEvent
 from ccswap.json_output import USAGE_API_KEY, USAGE_TOKEN_EXPIRED
-from ccswap.models import AccountSnapshot, AccountsSnapshot
+from ccswap.models import AccountSnapshot, AccountsSnapshot, Platform
 from ccswap.codex import CodexAccountSwitcher
 from ccswap.switcher import ClaudeAccountSwitcher
 from ccswap.tui import data as tui_data
@@ -664,6 +664,69 @@ class TestSnapshotSource:
         acc = source.take().accounts[0]
         assert acc.usage.fetched_at == 200.0 and acc.use_plan["state"] == "waiting"
         assert ranked and ranked[0][0].usage.fetched_at == 200.0
+
+    def test_a_pass_is_due_only_for_something_new(self, tmp_path):
+        fake, source = self._source(tmp_path)
+        source.take()
+        assert source.due()  # a switcher that cannot tell is asked every time
+        fake.stamp, fake.due_at = 1, time.time() + 3600
+        fake.snapshot_stamp = lambda: fake.stamp
+        fake.snapshot_due_at = lambda snapshot, *, store_only: fake.due_at
+        source.take(store_only=True)
+        assert not source.due(store_only=True)
+        assert source.due()  # that pass was not allowed to fetch
+        source.take()
+        assert not source.due()
+        fake.stamp = 2
+        assert source.due()
+        source.take()
+        assert not source.due()
+        fake.due_at = time.time() - 1
+        assert source.due()
+
+    def test_a_write_during_the_pass_makes_the_next_one_due(self, tmp_path):
+        fake, source = self._source(tmp_path)
+        fake.stamp = 1
+        fake.snapshot_stamp = lambda: fake.stamp
+        fake.snapshot_due_at = lambda snapshot, *, store_only: time.time() + 3600
+        read = fake.accounts_snapshot
+
+        def written_meanwhile(fetch=None):
+            snap = read(fetch)
+            fake.stamp = 2
+            return snap
+
+        fake.accounts_snapshot = written_meanwhile
+        source.take()
+        assert source.due()
+
+    def test_claude_is_read_again_for_its_own_files_only(self, temp_home):
+        switcher = ClaudeAccountSwitcher()
+        switcher._setup_directories()
+        switcher.platform = Platform.LINUX
+        switcher._write_json(switcher.sequence_file, {
+            "activeAccountNumber": None, "sequence": [], "accounts": {}})
+        config = switcher._get_claude_config_path()
+        config.write_text(json.dumps({"oauthAccount": {"emailAddress": "a@example.com"}}))
+        source = tui_data.SnapshotSource(switcher)
+        source.take()
+        source.take()  # the first one may write its own files
+        assert not source.due()
+        # Claude Code counts its starts, projects and tips in the same file.
+        config.write_text(json.dumps(
+            {"oauthAccount": {"emailAddress": "a@example.com"}, "numStartups": 12}))
+        assert not source.due()
+        config.write_text(json.dumps(
+            {"oauthAccount": {"emailAddress": "b@example.com"}, "numStartups": 12}))
+        assert source.due()
+        source.take()
+        assert not source.due()
+        switcher._write_json(switcher.sequence_file, {
+            "activeAccountNumber": None, "sequence": [], "accounts": {}, "lastUpdated": "now"})
+        assert source.due()
+        source.take()
+        switcher.platform = Platform.MACOS  # Keychain logins leave no file to watch
+        assert source.due()
 
     def test_store_only_never_fetches(self, tmp_path):
         fake, source = self._source(tmp_path)
@@ -2501,6 +2564,45 @@ class TestWatchScreen:
             app._update_refresh_status()
             await pilot.pause()
             assert "refreshing" in title.render().plain
+
+    async def test_polls_leave_an_unchanged_provider_alone(self, tmp_path, monkeypatch):
+        fake = self._fake(tmp_path)
+        fake.stamp = 1
+        fake.snapshot_stamp = lambda: fake.stamp
+        fake.snapshot_due_at = lambda snapshot, *, store_only: time.time() + 3600
+        app = make_app(fake, manual_poll=True)
+        async with app.run_test(size=(100, 40)) as pilot:
+            await settle(pilot)
+            passes = len(fake.fetch_sets)
+            for _ in range(3):
+                app._poll()
+                await settle(pilot)
+            assert len(fake.fetch_sets) == passes
+            # Nothing new to read is not an old snapshot: no staleness alarm.
+            real = time.time
+            monkeypatch.setattr(time, "time", lambda: real() + 2 * app.SNAPSHOT_AGE_NOTE_S)
+            app._poll()
+            app._update_refresh_status()
+            assert "Claude snapshot" not in app.refresh_status
+            fake.stamp = 2
+            app._poll()
+            await settle(pilot)
+            assert len(fake.fetch_sets) == passes + 1
+
+    async def test_reading_age_moves_without_a_new_snapshot(self, tmp_path, monkeypatch):
+        from ccswap.tui import overview
+
+        now = time.time()
+        fake = FakeSwitcher(
+            [make_account(1, active=True, entry=make_usage_at(now - 300.0))], tmp_path)
+        app = make_app(fake, manual_poll=True)
+        async with app.run_test(size=(100, 40)) as pilot:
+            await settle(pilot)
+            panel = app.screen.query(overview.ProviderPanel).first()
+            monkeypatch.setattr(overview, "clock", lambda: now)
+            assert "5m ago" in panel.render().plain
+            monkeypatch.setattr(overview, "clock", lambda: now + 120.0)
+            assert "7m ago" in panel.render().plain
 
 
 def fake_calls(app) -> list[tuple]:

@@ -13,6 +13,7 @@ from __future__ import annotations
 import asyncio
 import threading
 import time
+from collections.abc import Iterable
 from dataclasses import replace
 from functools import partial
 
@@ -158,6 +159,9 @@ class CswapApp(App):
         self._refresh_generation = dict.fromkeys(PROVIDERS, 0)
         self._applied_generation = dict.fromkeys(PROVIDERS, 0)
         self._last_refresh_error = dict.fromkeys(PROVIDERS, "")
+        # When a poll last found nothing for a pass to read (SnapshotSource.due):
+        # the snapshot shown is as good as one taken then.
+        self._checked_at = dict.fromkeys(PROVIDERS, 0.0)
         # Refresh passes run on daemon threads, so quitting does not wait out
         # a slow usage fetch; this tracks the ones renewing a login, which it
         # must (see finish_exit).
@@ -243,7 +247,7 @@ class CswapApp(App):
         elif self._start == "auto":
             # Only `ccswap tui --auto` goes LIVE; the menu route stays dry-run.
             self.push_screen(AutoScreen("claude", start_live=True))
-        self.set_interval(self.POLL_INTERVAL_S, self._tick)
+        self.set_interval(self.POLL_INTERVAL_S, self._poll)
         self.set_interval(1.0, self._update_refresh_status)
         self.set_interval(self.CODEX_RELOAD_RETRY_S, self._retry_codex_reload)
         self._tick()
@@ -304,7 +308,22 @@ class CswapApp(App):
 
     # -- snapshot poll loop ---------------------------------------------------
 
-    def _tick(self) -> None:
+    def _poll(self) -> None:
+        """The periodic tick: refresh the providers with something new to read."""
+        self._tick([p for p in PROVIDERS if self._refresh_due(p)])
+
+    def _refresh_due(self, provider: str) -> bool:
+        store_only = self._store_only[provider] or self._normal_refreshing[provider]
+        if (
+            self._full_next[provider]
+            or self._last_refresh_error[provider]
+            or self.sources[provider].due(store_only=store_only)
+        ):
+            return True
+        self._checked_at[provider] = time.time()
+        return False
+
+    def _tick(self, providers: Iterable[str] = PROVIDERS) -> None:
         """Start one eligible refresh lane per provider.
 
         Normal mode prefers the fetch-enabled lane. When that lane is blocked,
@@ -317,7 +336,7 @@ class CswapApp(App):
         if stamp != self._quota_stamp:
             self._quota_stamp = stamp
             self.quota_display = load_ui_settings(root).effective_quota_display
-        for provider in PROVIDERS:
+        for provider in providers:
             if self._store_only[provider]:
                 self._start_store_refresh(provider)
             elif not self._normal_refreshing[provider]:
@@ -491,7 +510,7 @@ class CswapApp(App):
             snapshot = self.snapshots[provider]
             label = PROVIDER_LABELS[provider]
             if snapshot is not None:
-                age = max(0.0, now - snapshot.taken_at)
+                age = max(0.0, now - max(snapshot.taken_at, self._checked_at[provider]))
             else:
                 age = 0.0
             if age >= self.SNAPSHOT_AGE_NOTE_S:

@@ -26,7 +26,7 @@ from typing import Any
 
 from ccswap import paths
 from ccswap.exceptions import ClaudeSwitchError, LockError
-from ccswap.fsutil import atomic_write_text
+from ccswap.fsutil import atomic_write_text, stat_stamp
 from ccswap.json_output import (
     SCHEMA_VERSION,
     USAGE_PILOT_EXPIRED,
@@ -1967,6 +1967,17 @@ class OpenCodeUltraAccountSwitcher:
         for row in credit_rows:
             snaps.append(self._credit_snapshot(row, now))
         return AccountsSnapshot(None, tuple(snaps), now)
+
+    def snapshot_stamp(self) -> tuple | None:
+        """Change token for :meth:`accounts_snapshot` while there is no account
+        or credit key. None once there is one: a pass then reads OpenCode's own
+        databases, which every session writes to."""
+        files = (self.sequence_file, self.credit_keys.registry_file)
+        return None if any(os.path.lexists(path) for path in files) else stat_stamp(files)
+
+    def snapshot_due_at(self, snapshot: AccountsSnapshot, *, store_only: bool = False) -> float:
+        """Without accounts nothing moves with the clock."""
+        return math.inf
 
     @staticmethod
     def _credit_usage_dict(row: Mapping[str, Any]) -> dict[str, Any]:

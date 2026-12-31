@@ -40,6 +40,7 @@ from ccswap.exceptions import (
     AccountNotFoundError, ClaudeSwitchError, ConfigError, LockError, SessionError,
     SwitchError, ValidationError,
 )
+from ccswap.fsutil import stat_stamp
 from ccswap.json_output import SCHEMA_VERSION, USAGE_API_KEY, usage_row_fields
 from ccswap.locking import FileLock
 from ccswap.models import AccountSnapshot, AccountsSnapshot, check_shown, get_timestamp
@@ -59,6 +60,10 @@ if TYPE_CHECKING:
 # Freshness for an account close to its switch line. Under the default
 # 60-second auto interval, so every tick there gets a new reading.
 URGENT_TTL_S = 45.0
+
+# A poller's pause between passes over a slot that a session holds or whose
+# reading could not be fetched (snapshot_due_at).
+SLOT_RECHECK_S = 30.0
 
 
 def _codex_restart_hint(daemon: str | None = None) -> str:
@@ -1726,6 +1731,48 @@ class CodexAccountSwitcher:
             for number, account in sorted(data["accounts"].items(), key=lambda item: int(item[0]))
         )
         return AccountsSnapshot(active_number=active, accounts=accounts, taken_at=time.time())
+
+    def snapshot_stamp(self) -> tuple:
+        """Change token for the files :meth:`accounts_snapshot` reads, session
+        homes and their run records included."""
+        try:
+            homes = sorted((self.provider_dir / "sessions").iterdir())
+        except OSError:
+            homes = []
+        return stat_stamp([
+            self.auth_file,
+            self.codex_home / "config.toml",
+            self.sequence_file,
+            self.credentials_dir,
+            self.provider_dir / "sessions",
+            *(path for home in homes
+              for path in (home / "auth.json", home / "config.toml",
+                           home / ".ccswap-session.json", home / "runs")),
+        ])
+
+    def snapshot_due_at(self, snapshot: AccountsSnapshot, *, store_only: bool = False) -> float:
+        """When :meth:`accounts_snapshot` is worth another pass although no file
+        changed: once a usage reading may be fetched or an engine sharing this
+        switcher fetched one, and after ``SLOT_RECHECK_S`` for a reading that
+        failed or a slot that can't be switched to, whose session may have
+        ended unrecorded.
+
+        A pass scans every process for each slot with a session home, so
+        nothing else asks for one."""
+        due = snapshot.taken_at + SERVE_TTL_S
+        recheck = snapshot.taken_at + SLOT_RECHECK_S
+        for acc in snapshot.accounts:
+            cached = self._usage_cache.get(acc.number)
+            if cached is not None and (cached.fetched_at, cached.last_error) != (
+                acc.usage.fetched_at, acc.usage.last_error
+            ):
+                return snapshot.taken_at
+            if not acc.switchable:
+                due = min(due, recheck)
+            if not store_only and acc.usage.sentinel is None:
+                expires = (acc.usage.fetched_at or 0.0) + SERVE_TTL_S
+                due = min(due, expires if expires > snapshot.taken_at else recheck)
+        return due
 
     def _usage_entry(
         self,
