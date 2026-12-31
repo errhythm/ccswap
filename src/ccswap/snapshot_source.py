@@ -9,6 +9,11 @@ list`` (``fetch=None``) each take — the store decides which accounts, if
 any, may actually be fetched — and offers ``store_only`` for shells that
 host an auto engine (which already collects on its own schedule).
 
+A shell that polls asks ``due()`` first: it says whether a pass could show
+anything new, at the cost of a few ``stat`` calls. It needs two optional methods
+on the switcher, ``snapshot_stamp()`` (a change token for the files a pass
+reads) and ``snapshot_due_at()`` (when the clock alone calls for a pass).
+
 ``take()`` is blocking (file locks, keychain subprocesses, network): call it
 from a background thread, never a UI event loop.
 """
@@ -17,6 +22,7 @@ from __future__ import annotations
 
 import logging
 import threading
+import time
 from dataclasses import replace
 
 from ccswap.json_output import USAGE_TOKEN_EXPIRED
@@ -39,6 +45,8 @@ class SnapshotSource:
     def __init__(self, switcher: ClaudeAccountSwitcher) -> None:
         self.switcher = switcher
         self._last: AccountsSnapshot | None = None
+        self._stamp: tuple | None = None  # as it was before ``_last`` was read
+        self._last_store_only = True
         self._lock = threading.Lock()
         self._plans_lock = threading.Lock()
 
@@ -47,11 +55,36 @@ class SnapshotSource:
     ) -> AccountsSnapshot:
         """Blocking snapshot pass; call from a thread worker."""
         fetch: set[str] | None = set() if store_only else None
+        # Before the pass reads: a write that lands during it changes the
+        # token, so the next poll takes another look.
+        stamp = self._read_stamp()
         snap = self.switcher.accounts_snapshot(fetch=fetch)
         with self._lock:
             snap = self._reconcile(snap)
             self._last = snap
+            self._stamp = stamp
+            self._last_store_only = store_only
             return snap
+
+    def due(self, *, store_only: bool = False) -> bool:
+        """Whether a pass could show anything the last one did not.
+
+        Yes when a file it reads changed, when ``snapshot_due_at`` has come,
+        and whenever that cannot be told. A pass that may fetch is due after one
+        that could not. Reads file metadata only, so a UI loop may call it on
+        every poll.
+        """
+        with self._lock:
+            last, stamp, no_fetch = self._last, self._stamp, self._last_store_only
+        if last is None or stamp is None or (no_fetch and not store_only):
+            return True
+        if self._read_stamp() != stamp:
+            return True
+        return time.time() >= self.switcher.snapshot_due_at(last, store_only=store_only)
+
+    def _read_stamp(self) -> tuple | None:
+        read = getattr(self.switcher, "snapshot_stamp", None)
+        return None if read is None else read()
 
     def refresh_plans(self) -> None:
         """Refresh due subscription plans; blocking, so call it from a worker.
@@ -121,6 +154,12 @@ def account_identity(acc: AccountSnapshot) -> tuple[str, str, str]:
     re-used by another login) is detected by one and missed by the other.
     """
     return (acc.email, acc.org_uuid, acc.kind)
+
+
+def aged(acc: AccountSnapshot, now: float) -> AccountSnapshot:
+    """``acc`` with its reading's age as of ``now``, for a view drawn after the
+    snapshot was taken."""
+    return replace(acc, usage=_with_current_age(acc.usage, now))
 
 
 def _with_current_age(usage: UsageEntry, taken_at: float) -> UsageEntry:

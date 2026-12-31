@@ -22,6 +22,7 @@ from ccswap.json_output import USAGE_API_KEY
 from ccswap.models import AccountSnapshot
 from ccswap.quota_display import QuotaDisplay
 from ccswap.reset_credit_display import reset_credit_display
+from ccswap.snapshot_source import aged
 from ccswap.subscription import plan_label
 from ccswap.switcher import ERROR_NOTES, _use_row
 from ccswap.tui import data
@@ -930,9 +931,9 @@ class ProviderPanel(Static):
             )
             if acc.is_active:
                 common["cols"] = Columns()
-                blocks.append(account_block(acc, self.provider, threshold_for=app.bar_threshold, **common))
+                blocks.append(account_block(aged(acc, now), self.provider, threshold_for=app.bar_threshold, **common))
             else:
-                blocks.append(compact_block(acc, self.provider, **common))
+                blocks.append(compact_block(aged(acc, now), self.provider, **common))
         if not blocks:
             self.rows = []
             return Text(app.gettext("no active managed login"), style=palette.muted)

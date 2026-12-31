@@ -10,9 +10,11 @@ from __future__ import annotations
 import errno
 import json
 import os
+import stat
 import sys
 import tempfile
 import time
+from collections.abc import Iterable
 from pathlib import Path
 
 # Windows error codes that usually mean "someone else has the file open right
@@ -30,6 +32,24 @@ def read_json_dict(path: Path) -> dict:
     except (OSError, ValueError):
         return {}
     return data if isinstance(data, dict) else {}
+
+
+def stat_stamp(paths: Iterable[os.PathLike | str]) -> tuple:
+    """A token that changes when any of ``paths`` is written, replaced, added or
+    removed. A directory stands for the files directly in it."""
+    stamp: list = []
+    for path in paths:
+        try:
+            info = os.stat(path)
+            if stat.S_ISDIR(info.st_mode):
+                with os.scandir(path) as entries:
+                    files = sorted((entry.name, entry.stat()) for entry in entries if entry.is_file())
+                stamp.append(tuple((name, s.st_mtime_ns, s.st_size, s.st_ino) for name, s in files))
+            else:
+                stamp.append((info.st_mtime_ns, info.st_size, info.st_ino))
+        except OSError as exc:
+            stamp.append(exc.errno)
+    return tuple(stamp)
 
 
 def read_text_with_retry(

@@ -21,7 +21,7 @@ from pathlib import Path
 from ccswap import exit_guard, macos_keychain, paths, spawn, usage_history
 from ccswap.settings import load_ui_settings
 from ccswap.exceptions import ClaudeSwitchError, LockError
-from ccswap.fsutil import atomic_write_text
+from ccswap.fsutil import atomic_write_text, stat_stamp
 from ccswap.json_output import SCHEMA_VERSION, usage_row_fields
 from ccswap.locking import FileLock
 from ccswap.models import AccountSnapshot, AccountsSnapshot, check_shown
@@ -1074,6 +1074,31 @@ class AgyAccountSwitcher:
                                                 standby=bool(account.get("standby"))))
             self._reap_orphan_tempdirs()
             return AccountsSnapshot(active, tuple(sorted(accounts, key=lambda account: int(account.number))), time.time())
+
+    def snapshot_stamp(self) -> tuple | None:
+        """Change token for the files :meth:`accounts_snapshot` reads, None when
+        the native login is in the macOS Keychain, which leaves none to watch."""
+        roster = stat_stamp([self.sequence_file])
+        if sys.platform == "darwin" and (self.sequence_file.exists() or self.sequence_file.is_symlink()):
+            return None
+        native = Path.home() / _RELATIVE_AUTH
+        try:
+            saved = sorted(p for p in self.backup_dir.iterdir() if p.suffix == ".json")
+        except OSError:
+            saved = []
+        return roster, stat_stamp([native, native.parent / "settings.json", *saved])
+
+    def snapshot_due_at(self, snapshot: AccountsSnapshot, *, store_only: bool = False) -> float:
+        """When :meth:`accounts_snapshot` is worth another pass although no file
+        changed: once an account may be polled, and right away for one with an
+        interrupted refresh to finish."""
+        due = snapshot.taken_at + _ORPHAN_TEMPDIR_GRACE_S
+        for acc in snapshot.accounts:
+            if acc.usage.recovery is not None:
+                return snapshot.taken_at
+            if not store_only:
+                due = min(due, (acc.usage.last_attempt_at or 0.0) + _POLL_SECONDS)
+        return due
 
     def _reap_orphan_tempdirs(self, *, grace_s: float = _ORPHAN_TEMPDIR_GRACE_S) -> int:
         """Remove stale ``ccswap-agy-*`` temp directories left by detached updaters.

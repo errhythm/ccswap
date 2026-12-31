@@ -3291,3 +3291,18 @@ def test_parse_usage_skips_full_bucket_with_reset_time_absent():
     del bucket["reset_time"]
     names = [window["name"] for window in agy.parse_usage(data)["scoped"]]
     assert "Claude and GPT models · 5h" not in names
+
+
+def test_a_pass_is_due_for_changed_files_or_the_next_usage_poll(provider, monkeypatch):
+    two_accounts(provider)
+    snapshot = provider.accounts_snapshot()
+    assert provider.snapshot_stamp() is None  # the Keychain leaves no file to watch
+    oldest = min(acc.usage.last_attempt_at for acc in snapshot.accounts)
+    assert provider.snapshot_due_at(snapshot) == oldest + agy._POLL_SECONDS
+    assert provider.snapshot_due_at(snapshot, store_only=True) > oldest + agy._POLL_SECONDS
+    monkeypatch.setattr(agy, "sys", SimpleNamespace(platform="linux"))
+    before = provider.snapshot_stamp()
+    assert provider.snapshot_stamp() == before
+    usage = provider.backup_dir / "usage-1.json"
+    usage.write_text(usage.read_text() + " ")
+    assert provider.snapshot_stamp() != before

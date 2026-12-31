@@ -1275,3 +1275,57 @@ def test_a_disabled_current_account_does_not_hold_back_the_reserve(strategy_acco
 def test_strategy_lands_on_standby_when_current_and_regulars_are_spent(strategy_accounts, strategy):
     instance = strategy_accounts([100, 100, 10, 100], standby=("3",))
     assert instance.switch(strategy=strategy, json_output=True)["to"]["number"] == 3
+
+
+def test_an_unchanged_store_is_not_scanned_again(switcher, monkeypatch):
+    from types import SimpleNamespace
+
+    from ccswap import codex_session, snapshot_source
+
+    instance, home = switcher
+    _write_live(home, _auth("one@example.com", "account-one"))
+    instance.add_account(assume_yes=True)
+    session = instance.provider_dir / "sessions" / "account-1"
+    (session / "runs").mkdir(parents=True)
+    monkeypatch.setattr(
+        codex_session, "slot_custody", lambda *_: codex_session.Custody("none", "no_session_home"))
+    usage = {"five_hour": {"pct": 10}}
+    monkeypatch.setattr(codex, "fetch_codex_usage", lambda *_a, **_k: usage)
+    now = [1_800_000_000.0]
+    clock = SimpleNamespace(time=lambda: now[0], monotonic=lambda: now[0])
+    monkeypatch.setattr(codex, "time", clock)
+    monkeypatch.setattr(snapshot_source, "time", clock)
+
+    source = snapshot_source.SnapshotSource(instance)
+    source.take()
+    now[0] += codex.SERVE_TTL_S - 1
+    assert not source.due()
+    (session / "runs" / "record.json").write_text("{}")  # a session starts
+    assert source.due()
+    source.take()
+    assert not source.due()
+    _write_live(home, _auth("one@example.com", "account-one") | {"last_refresh": "now"})
+    assert source.due()
+    source.take()
+    now[0] += codex.SERVE_TTL_S  # the reading may be fetched again
+    assert source.due()
+
+
+def test_a_failed_reading_or_a_held_slot_is_looked_at_again_soon(switcher, monkeypatch):
+    from ccswap import snapshot_source
+    from ccswap.models import AccountsSnapshot
+
+    instance, home = switcher
+    _write_live(home, _auth("one@example.com", "account-one"))
+    instance.add_account(assume_yes=True)
+
+    def unreachable(*_a, **_k):
+        raise CodexUsageError("unreachable")
+
+    monkeypatch.setattr(codex, "fetch_codex_usage", unreachable)
+    snapshot = snapshot_source.SnapshotSource(instance).take()
+    soon = snapshot.taken_at + codex.SLOT_RECHECK_S
+    assert instance.snapshot_due_at(snapshot) == soon
+    assert instance.snapshot_due_at(snapshot, store_only=True) > soon
+    held = AccountsSnapshot("1", (codex.replace(snapshot.accounts[0], switchable=False),), snapshot.taken_at)
+    assert instance.snapshot_due_at(held, store_only=True) == soon
