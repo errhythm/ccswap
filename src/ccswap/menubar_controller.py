@@ -635,6 +635,11 @@ class MenuBarController:
                 self.notify(APP, "Configuration warning", ev.human())
             elif kind == "daemon-reload":
                 self.notify(APP, f"{own}background server", ev.human())
+            elif kind == "codex-restart-needed":
+                # Sent on every check while it lasts; say it once in a while.
+                if should_surface_engine_error(
+                        ev, self._errors_surfaced.setdefault(pid, {}), time.monotonic()):
+                    self.notify(APP, notify.event_title(kind, pid), ev.human())
             elif kind in ("spend-active", "spend-increase"):
                 self.notify(APP, notify.event_title(kind, pid), ev.human())
             elif kind == "error":

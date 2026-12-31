@@ -105,6 +105,8 @@ class AutoSwitchSettings:
     # Real, quota-consuming Codex requests; separate so Claude-only users
     # never spend Codex quota.
     codex_warmup: bool = False
+    # Same request, sent only when an account's weekly window has not started.
+    codex_warmup_weekly: bool = False
     # Refresh the active Claude login this many minutes before its access
     # token expires, so parallel Claude Code sessions never reach their own
     # refresh window together. None = off (Claude Code refreshes as before).
@@ -265,7 +267,7 @@ class HistorySettings:
 # Event kinds ``notify.events`` selects by default: the ones a person away
 # from the terminal would act on. ``poll``, ``sleep`` and ``no-switch`` fire
 # every tick and are never sent unless named.
-NOTIFY_DEFAULT_EVENTS = "switch,account-quarantined,account-exhausted,all-exhausted,switch-blocked,agy-recovery-required,relogin-required,error,spend-active,spend-increase,codex-credits-spent,codex-credit-override"
+NOTIFY_DEFAULT_EVENTS = "switch,account-quarantined,account-exhausted,all-exhausted,switch-blocked,agy-recovery-required,relogin-required,error,spend-active,spend-increase,codex-credits-spent,codex-credit-override,codex-restart-needed"
 
 
 @dataclass(frozen=True)
@@ -455,6 +457,10 @@ SETTING_SPECS: dict[str, SettingSpec] = {
         SettingSpec(
             "autoswitch", "codexWarmup", "codex_warmup", "bool",
             help="Start idle Codex 5h windows with a minimal request (uses quota)",
+        ),
+        SettingSpec(
+            "autoswitch", "codexWarmupWeekly", "codex_warmup_weekly", "bool",
+            help="Start unstarted Codex weekly windows with a minimal request (uses quota)",
         ),
         SettingSpec(
             "autoswitch", "refreshAheadMinutes", "refresh_ahead_minutes",
@@ -1114,6 +1120,7 @@ def _clamped(settings: AutoSwitchSettings) -> AutoSwitchSettings:
                     if spec.field in (
                         "warmup_five_hour",
                         "codex_warmup",
+                        "codex_warmup_weekly",
                         "antigravity",
                         "codex_auto",
                         "antigravity_warmup",

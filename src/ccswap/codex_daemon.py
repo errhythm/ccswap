@@ -47,6 +47,7 @@ import time
 from pathlib import Path
 
 from ccswap import spawn
+from ccswap.fsutil import read_json_dict
 
 logger = logging.getLogger(__name__)
 
@@ -74,6 +75,8 @@ _SCAN_TIMEOUT_S = 3
 # sessions are gone. The marker lives in ccswap's own folder, not Codex's.
 PENDING_FILENAME = "codex-daemon-reload.json"
 _LOCK_FILENAME = ".codex-daemon-reload.lock"
+# Which account the running server holds, kept for as long as that server runs.
+SERVER_LOGIN_FILENAME = "codex-server-login.json"
 _SWITCH_LOCK_WAIT_S = 10
 _PENDING_MAX_AGE_S = 24 * 3600  # give up on a retry nobody could finish
 
@@ -507,6 +510,57 @@ def _record_pending(state_dir: Path, codex_home: Path, outcome: str,
             path.unlink(missing_ok=True)
     except OSError as exc:
         logger.debug("Codex reload marker not updated: %s", exc)
+
+
+def remember_server_login(
+    state_dir: Path, codex_home: Path, number: str, email: str,
+) -> None:
+    """Note which account the running server holds, as a switch replaces its login.
+
+    Call with the account being switched away from. The server read that login
+    when it started, unless a record for this same server already names an
+    earlier one. A restarted server has a new pid, which voids the record, so
+    nothing has to clear it. Nothing is noted when an earlier switch already
+    skipped this server's reload without leaving a record (an older ccswap):
+    which account it holds is then unknown. Never raises: the switch is
+    already written.
+    """
+    from ccswap.settings import atomic_write_json
+
+    try:
+        pid = daemon_pid(codex_home)
+        if pid is None:
+            return
+        path = Path(state_dir) / SERVER_LOGIN_FILENAME
+        record = read_json_dict(path)
+        if record.get("codexHome") == _home_key(codex_home) and record.get("daemonPid") == pid:
+            return
+        pending = read_pending(state_dir, codex_home)
+        if pending is not None and pending.get("daemonPid") in (None, pid):
+            return
+        atomic_write_json(path, {
+            "codexHome": _home_key(codex_home), "daemonPid": pid,
+            "number": str(number), "email": email,
+        })
+    except Exception:
+        logger.debug("Codex server login not recorded", exc_info=True)
+
+
+def server_login(state_dir: Path, codex_home: Path) -> tuple[str, str] | None:
+    """``(number, email)`` of the account the running server started with, when
+    a switch has happened since. ``None``: no such server, or nothing noted.
+    Cheap in that case: one file read."""
+    try:
+        record = read_json_dict(Path(state_dir) / SERVER_LOGIN_FILENAME)
+        number, email = record.get("number"), record.get("email")
+        if (not isinstance(number, str) or not isinstance(email, str)
+                or record.get("codexHome") != _home_key(codex_home)
+                or record.get("daemonPid") != daemon_pid(codex_home)):
+            return None
+        return number, email
+    except Exception:
+        logger.debug("Codex server login not read", exc_info=True)
+        return None
 
 
 def _reload_lock(state_dir: Path):

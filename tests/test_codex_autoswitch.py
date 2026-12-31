@@ -10,7 +10,7 @@ from pathlib import Path
 import pytest
 
 from ccswap.agy_autoswitch import AgyAutoSwitchEngine
-from ccswap.autoswitch import ErrorEvent, TickOutcome
+from ccswap.autoswitch import ErrorEvent, SwitchEvent, TickOutcome
 from ccswap.codex_autoswitch import CodexAutoSwitchEngine
 from ccswap.models import AccountSnapshot, AccountsSnapshot
 from ccswap.quota_display import QuotaDirection, QuotaDisplay, QuotaLabels
@@ -853,3 +853,135 @@ def test_a_stop_during_the_usage_read_blocks_the_switch(tmp_path):
     assert engine.tick() is TickOutcome.NO_ACTION
     assert switcher.switched_to == []
     assert events[-1].reason == "engine-stopped"
+
+
+# --- a background server that still holds the previous account ----------------
+
+
+def _on_previous(monkeypatch, number="2"):
+    monkeypatch.setattr("ccswap.codex_autoswitch.server_login",
+                        lambda state, home: (number, f"{number}@example.com"))
+
+
+def _tick_with(tmp_path, accounts, **settings):
+    switcher = FakeCodexSwitcher(tmp_path, accounts)
+    events = []
+    engine = CodexAutoSwitchEngine(
+        switcher, AutoSwitchSettings(**settings), events.append, clock=lambda: 1_000)
+    return engine.tick(), switcher, events, engine
+
+
+def test_warns_when_codex_runs_out_on_the_previous_account(tmp_path, monkeypatch):
+    _on_previous(monkeypatch)
+    outcome, switcher, events, _ = _tick_with(
+        tmp_path, (_account("1", 23, active=True), _account("2", 97)))
+    assert outcome is TickOutcome.BLOCKED
+    assert switcher.switched_to == []
+    event = events[-1]
+    assert event.kind == "codex-restart-needed"
+    assert event.account["number"] == 2 and event.selected["number"] == 1
+    assert "still using Account-2" in event.human()
+    assert "codex app-server daemon restart" in event.human()
+    assert event.to_json()["usedPct"] == 97
+
+
+@pytest.mark.parametrize("weekly,kind", [(81, "codex-restart-needed"), (70, "no-switch")])
+def test_previous_account_shows_its_real_usage_under_a_codex_threshold(
+    tmp_path, monkeypatch, weekly, kind,
+):
+    _on_previous(monkeypatch)
+    _, _, events, _ = _tick_with(
+        tmp_path, (_week("1", 5, WEEK - 7200, active=True), _week("2", weekly, WEEK - 7200)),
+        threshold=95.0, codex_threshold=80.0)
+    assert events[-1].kind == kind
+    assert f"{weekly}%" in events[-1].human()
+
+
+def test_reports_the_previous_account_while_it_has_room(tmp_path, monkeypatch):
+    _on_previous(monkeypatch)
+    outcome, switcher, events, _ = _tick_with(
+        tmp_path, (_account("1", 0, active=True), _account("2", 40)))
+    assert outcome is TickOutcome.NO_ACTION
+    assert events[-1].reason == "codex-not-restarted"
+    assert "Account-2, 40%" in events[-1].detail
+
+
+def test_still_leaves_a_spent_selected_account(tmp_path, monkeypatch):
+    _on_previous(monkeypatch)
+    outcome, switcher, _, _ = _tick_with(
+        tmp_path, (_account("1", 97, active=True), _account("2", 97), _account("3", 5)))
+    assert outcome is TickOutcome.SWITCHED
+    assert switcher.switched_to == ["3"]
+
+
+@pytest.mark.parametrize("login", [("1", "1@example.com"), ("2", "replaced@example.com"),
+                                   ("9", "9@example.com")])
+def test_ignores_a_server_login_that_changes_nothing(tmp_path, monkeypatch, login):
+    monkeypatch.setattr("ccswap.codex_autoswitch.server_login", lambda state, home: login)
+    _, _, events, _ = _tick_with(
+        tmp_path, (_account("1", 23, active=True), _account("2", 97)))
+    assert events[-1].reason == "below-threshold"
+
+
+def test_switch_line_carries_its_warnings(tmp_path):
+    _, _, events, _ = _tick_with(tmp_path, (_account("1", 95, active=True), _account("2", 20)))
+    assert events[-1].human().startswith("Switched Account-1 -> Account-2")
+    assert events[-1].warnings[0].rstrip(".") in events[-1].human()
+
+
+def test_switch_line_joins_several_warnings():
+    event = SwitchEvent(trigger="proactive", from_ref=None, to_ref=None,
+                        warnings=["First thing.", "Second thing"])
+    assert event.human().endswith("(proactive). First thing. Second thing")
+
+
+def test_accounts_in_use_near_the_line_are_read_sooner(tmp_path, monkeypatch):
+    _on_previous(monkeypatch)
+    _, _, _, engine = _tick_with(
+        tmp_path, (_account("1", 20, active=True), _account("2", 85), _account("3", 85)),
+        threshold=95.0)
+    assert engine._urgent == {"2"}  # not 3, which nothing is spending
+    seen = []
+    snapshot = engine.switcher.accounts_snapshot
+    engine.switcher.accounts_snapshot = (
+        lambda fetch=None, *, urgent=frozenset(): seen.append(urgent) or snapshot(fetch))
+    engine.tick()
+    assert seen == [{"2"}]
+
+
+def _week(number, pct, resets_in, *, active=False, at=1_000):
+    reset = datetime.fromtimestamp(at + resets_in, timezone.utc).isoformat()
+    base = _account(number, pct, active=active)
+    return replace(base, usage=UsageEntry(
+        last_good={"weekly": {"pct": pct, "resets_at": reset}}, fetched_at=at, age_s=0.0))
+
+
+WEEK = 7 * 24 * 3600
+
+
+@pytest.mark.parametrize("active,other,moves", [
+    ((0, WEEK), (0, WEEK - 30), False),       # both unstarted: seconds apart mean nothing
+    ((10, WEEK - 7200), (0, WEEK - 30), False),
+    ((0, WEEK - 30), (10, WEEK - 7200), True),  # the started one is the one running out
+    ((0, WEEK - 7200), (0, WEEK - 9000), True),  # started, though still at 0%
+])
+def test_consume_first_ignores_unstarted_weekly_windows(tmp_path, active, other, moves):
+    _, switcher, _, engine = _tick_with(
+        tmp_path, (_week("1", *active, active=True), _week("2", *other)),
+        strategy="consume-first")
+    engine.tick()  # the same reading again confirms nothing
+    assert switcher.switched_to == []
+    switcher.accounts = (_week("1", *active, active=True, at=1_200), _week("2", *other, at=1_200))
+    engine.tick()
+    assert switcher.switched_to == (["2"] if moves else [])
+
+
+def test_consume_first_ignores_one_odd_reading_of_an_unused_window(tmp_path):
+    """A started window at 0% can briefly read as not started."""
+    pinned = (_week("1", 0, WEEK - 9000, active=True), _week("2", 0, WEEK - 7200))
+    _, switcher, _, engine = _tick_with(tmp_path, pinned, strategy="consume-first")
+    for at, resets_in in ((1_200, WEEK), (1_400, WEEK - 9000), (1_600, WEEK), (1_800, WEEK - 9000)):
+        switcher.accounts = (_week("1", 0, resets_in, active=True, at=at),
+                             _week("2", 0, WEEK - 7200, at=at))
+        engine.tick()
+    assert switcher.switched_to == []

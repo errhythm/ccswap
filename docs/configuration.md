@@ -34,6 +34,7 @@ ccswap config set autoswitch.creditFallback 3  # once every account is spent, us
 ccswap config set autoswitch.windows 5h    # switch on the session window only; 7d for weekly-only, both to reset
 ccswap config set autoswitch.warmupFiveHour true  # opt-in Claude warming; uses quota
 ccswap config set autoswitch.codexWarmup true  # opt-in Codex warming in ccswap codex auto; uses quota
+ccswap config set autoswitch.codexWarmupWeekly true  # opt-in: start unstarted Codex weekly windows; uses quota
 ccswap config set autoswitch.refreshAheadMinutes 30  # opt-in: refresh the active Claude login 30 min before expiry (10 to 240)
 ccswap config set autoswitch.antigravity true  # opt-in: ccswap auto also switches the Antigravity login
 ccswap config set autoswitch.codex true  # opt-in: ccswap auto also switches Codex and alerts on credit spend
@@ -48,7 +49,7 @@ ccswap config set usage.resetGrants true   # opt-in: show Claude banked resets, 
 ccswap config set history.enabled off      # stop recording usage history (on by default; see commands.md)
 ccswap config set history.retentionDays 400  # delete monthly history files older than this (1 to 3650)
 ccswap config set notify.command 'notify-send "$CCSWAP_TITLE" "$CCSWAP_MESSAGE"'  # run on auto-switch events (see auto-switching.md)
-ccswap config set notify.events switch,error  # which events run it; default switch,account-quarantined,account-exhausted,all-exhausted,switch-blocked,agy-recovery-required,relogin-required,error,spend-active,spend-increase,codex-credits-spent,codex-credit-override
+ccswap config set notify.events switch,error  # which events run it; default switch,account-quarantined,account-exhausted,all-exhausted,switch-blocked,agy-recovery-required,relogin-required,error,spend-active,spend-increase,codex-credits-spent,codex-credit-override,codex-restart-needed
 ccswap config set notify.spendStepUsd 10   # spend-increase fires every 10 (account currency) of extra usage
 ccswap config set autoswitch.creditFallbackAllowUnlimited true  # let creditFallback park on an account with no monthly cap
 ccswap config set guard.blockThreshold 95  # extra-usage guard trips at 95% while overage is allowed (see guard.md)

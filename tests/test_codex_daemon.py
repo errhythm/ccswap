@@ -909,3 +909,56 @@ def test_tui_switch_notice_warns_when_the_server_kept_the_old_login(daemon, seve
     CswapApp._action_done(app, "Switch", ActionResult(True, "", payload), False)
     assert notes[0]["severity"] == severity
     assert notes[0]["timeout"] == (20 if severity == "warning" else 5)
+
+
+# --- which account the running server holds -----------------------------------
+
+
+def test_server_login_follows_the_server_not_the_switches(monkeypatch, tmp_path):
+    home, state = _pending_setup(monkeypatch, tmp_path)
+    assert cd.server_login(state, home) is None
+    cd.remember_server_login(state, home, "2", "two@example.com")
+    cd.remember_server_login(state, home, "1", "one@example.com")  # a second switch
+    assert cd.server_login(state, home) == ("2", "two@example.com")
+    assert cd.server_login(state, tmp_path / "other-home") is None
+
+    monkeypatch.setattr(cd, "daemon_pid", lambda codex_home: 4343)  # restarted
+    assert cd.server_login(state, home) is None
+    cd.remember_server_login(state, home, "1", "one@example.com")
+    assert cd.server_login(state, home) == ("1", "one@example.com")
+
+    monkeypatch.setattr(cd, "daemon_pid", lambda codex_home: None)  # stopped
+    assert cd.server_login(state, home) is None
+
+
+@pytest.mark.parametrize("pending_pid,noted", [(4242, False), (None, False), (4141, True)])
+def test_server_login_is_not_guessed_after_an_unrecorded_switch(
+    monkeypatch, tmp_path, pending_pid, noted,
+):
+    """An older ccswap skipped this server's reload and left no record."""
+    home, state = _pending_setup(monkeypatch, tmp_path)
+    cd._write_pending(state, home, pending_pid)
+    cd.remember_server_login(state, home, "2", "two@example.com")
+    assert (cd.server_login(state, home) is not None) is noted
+
+
+def test_switch_records_the_account_it_left(two_accounts, monkeypatch):
+    instance, home = two_accounts
+    monkeypatch.setattr(cd, "daemon_pid", lambda codex_home: 4242)
+    instance.switch_to("1", json_output=True)
+    assert cd.server_login(instance.backup_dir, home) == ("2", "two@example.com")
+
+
+def test_urgent_accounts_are_read_again_sooner(two_accounts, monkeypatch):
+    instance, _home = two_accounts
+    clock, fetched = [1_800_000_000.0], []
+    monkeypatch.setattr(codex.time, "time", lambda: clock[0])
+    monkeypatch.setattr(codex, "fetch_codex_usage", lambda auth, base_url: fetched.append(
+        auth["tokens"]["account_id"]) or {"weekly": {"pct": 90.0}})
+    instance.accounts_snapshot()
+    assert sorted(fetched) == ["account-one", "account-two"]
+    clock[0] += 60
+    instance.accounts_snapshot()
+    assert len(fetched) == 2
+    instance.accounts_snapshot(urgent=frozenset({"2"}))
+    assert fetched[2:] == ["account-two"]

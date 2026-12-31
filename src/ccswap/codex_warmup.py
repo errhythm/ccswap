@@ -1,7 +1,8 @@
-"""Opt-in Codex five-hour window warming without refreshing tokens.
+"""Opt-in Codex window warming without refreshing tokens.
 
 The Codex auto loop supplies scheduling and usage polling. One minimal
-Responses request starts an idle 5h window so it resets sooner. A durable
+Responses request starts an idle 5h or weekly window (each has its own
+setting) so it resets sooner; it starts both when both are idle. A durable
 claim is written under the Codex store lock before the request, so an
 ambiguous outcome never causes an early retry. Codex rotates refresh tokens,
 so warm-up never refreshes: an expired or rejected access token waits for the
@@ -37,6 +38,7 @@ RETRY_S = 600.0
 TIMEOUT_S = 60.0
 READ_WAIT_S = 10.0
 WINDOW_S = 5 * 60 * 60
+WEEK_S = 7 * 24 * 60 * 60
 MAX_USAGE_AGE_S = 120.0
 EXPIRY_MARGIN_S = 60.0
 # Codex reports an idle window with a reset one full window ahead of the
@@ -46,34 +48,48 @@ STATE_FILENAME = "codex-warmup.json"
 MODEL = "gpt-6-luna"
 
 
-def _idle(five: dict, fetched_at: float) -> bool:
-    pct = _pct(five)
+def window_idle(window: dict, fetched_at: float, length_s: float) -> bool:
+    """Whether nobody has started this window, so its reset is still sliding."""
+    pct = _pct(window)
     if pct is None:
         return False
-    reset = parse_reset_ts(five.get("resets_at"))
+    reset = parse_reset_ts(window.get("resets_at"))
     if reset is None:
-        return pct == 0 and five.get("resets_at") is None
+        return pct == 0 and window.get("resets_at") is None
     if reset <= fetched_at:
         return True  # the reading was taken after the window reset
-    return pct == 0 and WINDOW_S - IDLE_SLACK_S <= reset - fetched_at <= WINDOW_S + IDLE_SLACK_S
+    return pct == 0 and abs(reset - fetched_at - length_s) <= IDLE_SLACK_S
 
 
-def eligible(account: AccountSnapshot, now: float) -> bool:
-    """Only fresh, readable ChatGPT usage can authorize a real request."""
+def due_window(
+    account: AccountSnapshot, now: float, *, five_hour: bool, weekly: bool,
+) -> str | None:
+    """The idle window a request would start ("weekly" or "five-hour").
+
+    Only fresh, readable ChatGPT usage can authorize a real request.
+    """
     entry = account.usage
     if (account.disabled or not account.switchable or account.kind != "oauth"
             or entry.sentinel or entry.last_error or entry.fetched_at is None
             or not 0 <= now - entry.fetched_at <= MAX_USAGE_AGE_S):
-        return False
+        return None
     usage = entry.last_good
     if not isinstance(usage, dict):
-        return False
-    weekly = usage.get("weekly")
-    if not isinstance(weekly, dict) or _pct(weekly) is None or _pct(weekly) >= 100:
-        return False
-    # A weekly-only plan has no five-hour window to start.
+        return None
+    week = usage.get("weekly")
+    if not isinstance(week, dict) or _pct(week) is None:
+        return None
+    week_idle = window_idle(week, entry.fetched_at, WEEK_S)
+    if _pct(week) >= 100 and not week_idle:
+        return None
+    # A weekly-only plan has no five-hour window.
     five = usage.get("five_hour")
-    return isinstance(five, dict) and _idle(five, entry.fetched_at)
+    five_idle = isinstance(five, dict) and window_idle(five, entry.fetched_at, WINDOW_S)
+    if isinstance(five, dict) and not five_idle and (_pct(five) is None or _pct(five) >= 100):
+        return None  # the request would be refused
+    if weekly and week_idle:
+        return "weekly"
+    return "five-hour" if five_hour and five_idle else None
 
 
 def responses_url(base_url: str) -> str:
@@ -150,11 +166,15 @@ class CodexWarmupEngine:
     def __init__(
         self, switcher: CodexAccountSwitcher, clock: Callable[[], float],
         report: Callable[[str], None], enabled: Callable[[], bool] = lambda: True,
+        *, five_hour: Callable[[], bool] = lambda: True,
+        weekly: Callable[[], bool] = lambda: False,
     ):
         self.switcher = switcher
         self.clock = clock
         self.report = report
         self.enabled = enabled
+        self.five_hour = five_hour
+        self.weekly = weekly
         self.next_check = 0.0
         self._retry_after: dict[str, float] = {}
 
@@ -167,17 +187,19 @@ class CodexWarmupEngine:
         for account in snapshot.accounts:
             if not self.enabled():
                 return
-            if not eligible(account, self.clock()):
+            window = due_window(
+                account, self.clock(), five_hour=self.five_hour(), weekly=self.weekly())
+            if window is None:
                 continue
             try:
-                if self._warm(account, dry_run):
+                if self._warm(account, window, dry_run):
                     break
             except Exception:
                 # Exception text may carry auth details; never log it.
                 self.report(f"Account-{account.number}: warmup skipped or failed")
                 break
 
-    def _warm(self, account: AccountSnapshot, dry_run: bool) -> bool:
+    def _warm(self, account: AccountSnapshot, window: str, dry_run: bool) -> bool:
         switcher = self.switcher
         path = switcher.provider_dir / STATE_FILENAME
         with FileLock(switcher.lock_file):
@@ -205,7 +227,7 @@ class CodexWarmupEngine:
                     or not _token_usable(auth, now) or not self.enabled()):
                 return False
             if dry_run:
-                self.report(f"Account-{account.number}: would warm five-hour window")
+                self.report(f"Account-{account.number}: would warm {window} window")
                 return False
             claims = {k: v for k, v in claims.items() if v > now}
             claims[key] = until = now + WINDOW_S + TIMEOUT_S

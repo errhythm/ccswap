@@ -24,14 +24,15 @@ just triggered must still go out, so exit waits at most the timeout.
 Failures are logged, never raised: a broken notifier must not stop
 switching. The kinds that recur while a condition lasts (``all-exhausted``
 on every blocked tick, ``account-exhausted``, a repeated ``error``, ``switch-blocked``,
-``agy-recovery-required``, ``relogin-required``, ``codex-credits-spent``) are sent once per distinct message per
+``agy-recovery-required``, ``relogin-required``, ``codex-credits-spent``,
+``codex-restart-needed``) are sent once per distinct message per
 ``REPEAT_S``, with digits ignored so a moving reset time or count still
 counts as the same message. An event whose ``dedup_key`` is set is keyed on
 that instead, so ``switch-blocked`` repeats once per active account,
 ``account-exhausted`` once per exhausted slot,
 ``agy-recovery-required`` once per Antigravity account,
 ``relogin-required`` once per Claude account and
-``codex-credits-spent`` once per Codex account. The engine already
+``codex-credits-spent`` and ``codex-restart-needed`` once per Codex account. The engine already
 reports every other kind once per change, account or reset, so those are
 always sent.
 
@@ -63,6 +64,7 @@ REPEAT_S = 3600.0
 _REPEATING = frozenset({
     "all-exhausted", "account-exhausted", "error", "switch-blocked",
     "agy-recovery-required", "relogin-required", "codex-credits-spent",
+    "codex-restart-needed",
 })
 
 _TITLES = {
@@ -80,6 +82,7 @@ _TITLES = {
     "spend-active": "Extra usage spend started",
     "spend-increase": "Extra usage spend increased",
     "codex-credits-spent": "Credits spent",
+    "codex-restart-needed": "Restart needed to change account",
     "codex-credit-override": "Credit guard overridden",
     "burn-switch": "Switched default model",
     "daemon-reload": "Codex background server",

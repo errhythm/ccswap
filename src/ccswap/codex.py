@@ -56,6 +56,11 @@ if TYPE_CHECKING:
     from ccswap.codex_session import Custody, ReconcileResult
 
 
+# Freshness for an account close to its switch line. Under the default
+# 60-second auto interval, so every tick there gets a new reading.
+URGENT_TTL_S = 45.0
+
+
 def _codex_restart_hint(daemon: str | None = None) -> str:
     """Phrase the post-switch reminder.
 
@@ -916,11 +921,14 @@ class CodexAccountSwitcher:
                         and self._read_json(self.auth_file) in (auth, original_auth)):
                     self._write_json(self.auth_file, original_auth)
                 raise
-        from ccswap.codex_daemon import PENDING, reload_after_switch
+        from ccswap.codex_daemon import PENDING, reload_after_switch, remember_server_login
         from ccswap.logging_config import log_switch
 
         if current != number:
             log_switch(self.backup_dir, "codex", current, number)
+        if current:
+            remember_server_login(self.backup_dir, self.codex_home, current,
+                                  data["accounts"][current].get("email", ""))
         if not json_output:
             print(f"Switched to Codex Account {number}: {target['email']}")
         if reload_daemon:
@@ -1660,7 +1668,11 @@ class CodexAccountSwitcher:
                 "Reset accepted but could not be confirmed; run 'ccswap codex usage' to check"
             )
 
-    def accounts_snapshot(self, fetch: set[str] | None = None) -> AccountsSnapshot:
+    def accounts_snapshot(
+        self, fetch: set[str] | None = None, *, urgent: frozenset[str] = frozenset(),
+    ) -> AccountsSnapshot:
+        """``urgent`` accounts are re-read after ``URGENT_TTL_S`` instead of
+        ``SERVE_TTL_S``: the auto engine names those near their switch line."""
         data = self._usage_sequence()
         active = self.current_account_number()
         now = time.time()
@@ -1688,6 +1700,7 @@ class CodexAccountSwitcher:
             entry = self._usage_entry(
                 number, auth, number in eligible, now,
                 effective=effective[number], account=account,
+                ttl=URGENT_TTL_S if number in urgent else SERVE_TTL_S,
             )
             entries[number] = entry
             # Prefer the live token's plan; fall back to what was stored at add
@@ -1723,6 +1736,7 @@ class CodexAccountSwitcher:
         *,
         effective: dict[str, Any] | None = None,
         account: dict[str, Any] | None = None,
+        ttl: float = SERVE_TTL_S,
     ) -> UsageEntry:
         """Return a cached or freshly fetched Codex rate-limit measurement.
 
@@ -1744,7 +1758,7 @@ class CodexAccountSwitcher:
             and not isinstance(auth.get("tokens"), dict)
         ):
             entry = UsageEntry(sentinel=USAGE_API_KEY)
-        elif not eligible or (previous is not None and previous.fresh(now, SERVE_TTL_S)):
+        elif not eligible or (previous is not None and previous.fresh(now, ttl)):
             entry = previous or UsageEntry()
         else:
             error = None

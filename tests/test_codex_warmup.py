@@ -15,7 +15,7 @@ import pytest
 from ccswap import codex_usage, codex_warmup
 from ccswap.agy_autoswitch import AgyAutoSwitchEngine
 from ccswap.codex_autoswitch import CodexAutoSwitchEngine
-from ccswap.codex_warmup import CodexWarmupEngine, eligible
+from ccswap.codex_warmup import CodexWarmupEngine, due_window
 from ccswap.models import AccountSnapshot, AccountsSnapshot
 from ccswap.settings import AutoSwitchSettings
 from ccswap.usage_store import UsageEntry
@@ -97,7 +97,57 @@ def _account(
     ],
 )
 def test_eligibility(account, expected):
-    assert eligible(account, NOW) is expected
+    window = due_window(account, NOW, five_hour=True, weekly=False)
+    assert window == ("five-hour" if expected else None)
+
+
+WEEK_IDLE = {"pct": 0.0, "resets_at": _iso(FETCHED + 7 * 24 * HOUR)}
+
+
+@pytest.mark.parametrize(
+    ("account", "expected"),
+    [
+        (_account(weekly=WEEK_IDLE), "weekly"),
+        (_account(weekly=WEEK_IDLE, five=None), "weekly"),  # weekly-only plan
+        (_account(weekly=WEEK_IDLE, five=RUNNING), "weekly"),
+        (_account(weekly={"pct": 100.0, "resets_at": _iso(FETCHED - 60)}), "weekly"),
+        # Running, even at 0%: its reset no longer slides.
+        (_account(weekly={"pct": 0.0, "resets_at": _iso(FETCHED + 160 * HOUR)}), None),
+        (_account(), None),
+        # A full 5h window would refuse the request.
+        (_account(weekly=WEEK_IDLE, five={"pct": 100.0, "resets_at": _iso(FETCHED + HOUR)}), None),
+        (_account(weekly=WEEK_IDLE, disabled=True), None),
+        (_account(weekly=WEEK_IDLE, kind="api_key"), None),
+        (_account(weekly=WEEK_IDLE, fetched_at=NOW - 121), None),
+    ],
+)
+def test_weekly_only_eligibility(account, expected):
+    assert due_window(account, NOW, five_hour=False, weekly=True) == expected
+
+
+def test_weekly_setting_alone_starts_the_weekly_window(tmp_path, http):
+    calls, _ = http
+    switcher = FakeSwitcher(tmp_path, [_account(number="1"), _account(number="2", weekly=WEEK_IDLE)])
+    events = []
+    engine = CodexAutoSwitchEngine(
+        switcher, AutoSwitchSettings(codex_warmup_weekly=True), lambda e: events.append(e.human()),
+        clock=lambda: NOW)
+    engine._warm()
+    assert len(calls) == 1
+    assert events == ["Account-2: warmup request completed"]  # not 1, whose week is running
+    engine._warmup.next_check = 0
+    engine._warm()
+    assert len(calls) == 1  # guarded
+
+
+def test_weekly_dry_run_names_the_window(tmp_path, http):
+    calls, _ = http
+    events = []
+    CodexWarmupEngine(
+        FakeSwitcher(tmp_path, [_account(weekly=WEEK_IDLE)]), lambda: NOW, events.append,
+        weekly=lambda: True).tick(dry_run=True)
+    assert calls == []
+    assert events == ["Account-1: would warm weekly window"]
 
 
 class FakeSwitcher:
@@ -445,7 +495,7 @@ def warm_ticks(monkeypatch):
     ticks = []
 
     class Recorder:
-        def __init__(self, switcher, clock, report, enabled):
+        def __init__(self, switcher, clock, report, enabled, **windows):
             self.enabled = enabled
 
         def tick(self, *, dry_run=False):
@@ -485,7 +535,7 @@ def test_agy_engine_never_runs_codex_warmup(tmp_path, warm_ticks):
 
 def test_warmup_failure_is_reported_as_warmup_event(tmp_path, monkeypatch):
     class Broken:
-        def __init__(self, *args):
+        def __init__(self, *args, **kwargs):
             pass
 
         def tick(self, *, dry_run=False):
