@@ -96,6 +96,7 @@ ccswap codex list                # List saved Codex CLI accounts
 ccswap hub install               # Serve quota to T3 Code as a CLIProxyAPI hub (see [hub.md](hub.md))
 ccswap hub key                   # Print the hub's management key
 ccswap codex switch 2            # Switch the file-backed Codex login
+ccswap codex resume              # Finish a switch a running session held up, then run 'codex resume'
 ccswap config                    # Show or edit settings (see [configuration.md](configuration.md))
 ccswap list                      # Every provider's accounts with quota and reset times
 ccswap list --provider codex     # Restrict to one provider (claude|codex|agy|all, any registered provider)

@@ -36,7 +36,7 @@ from ccswap.autoswitch import (
     hold_engine_lock,
 )
 from ccswap.codex import CodexAccountSwitcher, _codex_restart_hint
-from ccswap.codex_daemon import RESTART_COMMAND, server_login
+from ccswap.codex_daemon import RESUME_COMMAND, server_login
 from ccswap.codex_warmup import WEEK_S, window_idle
 from ccswap.fsutil import read_json_dict
 from ccswap.locking import FileLock
@@ -46,6 +46,14 @@ from ccswap.settings import AutoSwitchSettings, atomic_write_json, gate_threshol
 
 STATE_FILENAME = "codex_autoswitch_state.json"
 STATE_SCHEMA_VERSION = 1
+
+
+# While a reload waits for Codex sessions to end, how often to look whether
+# they have: one syscall per session.
+SESSION_EXIT_POLL_S = 0.25
+# Once they have, how often to try again if the reload is still blocked.
+EXIT_RETRIES = 3
+EXIT_RETRY_S = 1.0
 
 
 @dataclass(frozen=True)
@@ -105,8 +113,8 @@ class CodexRestartNeededEvent(AutoSwitchEvent):
         return (
             f"Codex is still using Account-{self.account.get('number')} "
             f"({self.account.get('email')}), at {mode.label(self.used_pct)}. To move it to "
-            f"Account-{self.selected.get('number')}, quit Codex, run "
-            f"'{RESTART_COMMAND}', then 'codex resume'"
+            f"Account-{self.selected.get('number')}, quit Codex, then run "
+            f"'{RESUME_COMMAND}'"
         )
 
 
@@ -724,6 +732,52 @@ class CodexAutoSwitchEngine:
             return
         self._emit(DaemonReloadEvent(outcome=outcome, message=_codex_restart_hint(outcome)))
 
+    def _blocking_sessions(self) -> list[int] | None:
+        """The Codex sessions a skipped reload is waiting for. ``None``: no
+        reload is waiting, or the sessions can't be listed."""
+        codex_home = getattr(self.switcher, "codex_home", None)
+        if self.PROVIDER != "codex" or self.dry_run or codex_home is None:
+            return None
+        from ccswap.codex_daemon import read_pending, session_pids
+
+        try:
+            if read_pending(self.switcher.backup_dir, codex_home) is None:
+                return None
+            return session_pids()
+        except OSError:
+            return None
+
+    def _wait_for_next_tick(self) -> None:
+        """Sleep out the interval, but finish a skipped reload as soon as the
+        sessions blocking it exit: people quit Codex and resume it within
+        seconds, which a check once per interval misses."""
+        from ccswap.codex_daemon import process_alive
+
+        deadline = time.monotonic() + self.settings.interval_seconds
+        retries = EXIT_RETRIES
+        sessions = self._blocking_sessions()
+        while sessions is not None and not self._wake.is_set():
+            left = deadline - time.monotonic()
+            if left <= 0:
+                return
+            if sessions:
+                retries = EXIT_RETRIES
+                self._wake.wait(min(left, SESSION_EXIT_POLL_S))
+                sessions = [pid for pid in sessions if process_alive(pid)]
+                if sessions:
+                    continue
+            elif retries:
+                # Gone, but the server may take a moment to drop their connection.
+                retries -= 1
+                self._wake.wait(min(left, EXIT_RETRY_S))
+            else:
+                break  # something else holds it; the next tick tries again
+            if self._wake.is_set():
+                return
+            self._retry_daemon_reload()
+            sessions = self._blocking_sessions()  # another one may be open
+        self._wake.wait(max(0.0, deadline - time.monotonic()))
+
     def stop(self) -> None:
         """See :meth:`AutoSwitchEngine.stop`."""
         self._stop.set()
@@ -763,7 +817,7 @@ class CodexAutoSwitchEngine:
                 if self._stop.is_set() or self._consumer_gone:
                     return 0
                 self.tick()
-                self._wake.wait(self.settings.interval_seconds)
+                self._wait_for_next_tick()
         finally:
             if self._engine_lock is not None:
                 self._engine_lock.release()

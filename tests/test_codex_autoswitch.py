@@ -881,7 +881,7 @@ def test_warns_when_codex_runs_out_on_the_previous_account(tmp_path, monkeypatch
     assert event.kind == "codex-restart-needed"
     assert event.account["number"] == 2 and event.selected["number"] == 1
     assert "still using Account-2" in event.human()
-    assert "codex app-server daemon restart" in event.human()
+    assert "quit Codex, then run 'ccswap codex resume'" in event.human()
     assert event.to_json()["usedPct"] == 97
 
 
