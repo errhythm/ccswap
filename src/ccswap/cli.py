@@ -1496,11 +1496,56 @@ def _provider_command(spec, argv: list[str]) -> None:
         sys.exit(1)
 
 
+def _codex_resume_command(codex_args: list[str]) -> None:
+    """Handle ``ccswap codex resume [<codex resume args>]``.
+
+    Moves Codex's background server to the selected account if a switch had to
+    leave it alone, then becomes ``codex resume``. A server that can't be moved
+    is reported, but never keeps the session from opening.
+    """
+    from ccswap import codex_daemon as cd
+    from ccswap.codex import _codex_restart_hint
+    from ccswap.codex_binary import resolve_codex_binary
+
+    try:
+        command = [*resolve_codex_binary(os.environ), "resume", *codex_args]
+    except ClaudeSwitchError as exc:
+        error(f"Error: {exc}")
+        sys.exit(1)
+    if "--no-daemon" not in codex_args:  # that session reads auth.json itself
+        try:
+            switcher = CodexAccountSwitcher()
+            outcome = cd.prepare_launch(
+                switcher.codex_home, switcher.backup_dir, switcher.current_account_number())
+        except (ClaudeSwitchError, OSError):
+            outcome = cd.UNKNOWN
+        if outcome == cd.RESTARTED:
+            print(dimmed(_codex_restart_hint(outcome)), file=sys.stderr, flush=True)
+        elif outcome not in (None, cd.NOT_RUNNING):
+            warning(_codex_restart_hint(outcome), file=sys.stderr)
+    sys.stdout.flush()
+    sys.stderr.flush()
+    try:
+        if sys.platform == "win32":
+            from ccswap import spawn
+
+            sys.exit(spawn.run(command).returncode)
+        os.execv(command[0], command)
+    except OSError as exc:
+        error(f"Error: Could not start Codex: {exc}")
+        sys.exit(1)
+
+
 def _codex_command(argv: list[str]) -> None:
     """Handle ``cswap codex`` account management commands."""
     from ccswap import codex_models
 
-    is_run = next((arg for arg in argv if not arg.startswith("-")), None) == "run"
+    action = next((arg for arg in argv if not arg.startswith("-")), None)
+    if action == "resume" and not {"-h", "--help"} & set(argv[:argv.index("resume")]):
+        # Everything after it is Codex's own.
+        _codex_resume_command(argv[argv.index("resume") + 1:])
+        return
+    is_run = action == "run"
     parser_type = _CodexRunParser if is_run else argparse.ArgumentParser
     parser = parser_type(
         prog=f"{_prog_name()} codex",
@@ -1551,6 +1596,9 @@ def _codex_command(argv: list[str]) -> None:
                      help="Join a live session, accepting refresh-token races")
 
 
+    # Dispatched above; listed here for --help.
+    subcommands.add_parser(
+        "resume", help="Run 'codex resume' on the selected account, even right after a switch")
     redeem = subcommands.add_parser(
         "redeem-reset", help="Redeem one banked reset for a saved Codex account"
     )
@@ -3297,9 +3345,10 @@ def _finish_pending_codex_reload(argv: list[str]) -> None:
     longer than the mod and Raycast wait for ``list --json``.
     """
     try:
-        head = argv[:2]
+        # Options such as --debug may come before the verb.
+        head = [*argv[:1], *[arg for arg in argv[1:] if not arg.startswith("-")][:1]]
         if not argv or argv[0] in _NO_CODEX_RELOAD_RETRY or head in (
-            ["codex", "switch"], ["codex", "auto"],
+            ["codex", "switch"], ["codex", "auto"], ["codex", "resume"],
         ):
             return  # bare `ccswap` opens the TUI, which retries on its own
         from ccswap.codex_daemon import PENDING_FILENAME

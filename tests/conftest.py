@@ -590,7 +590,7 @@ def block_real_codex_daemon(request, monkeypatch):
     )
     # Autoswitch ticks and the menu bar retry a skipped reload.
     monkeypatch.setattr(
-        codex_daemon, "retry_pending", lambda codex_home=None, state_dir=None: None
+        codex_daemon, "retry_pending", lambda codex_home=None, state_dir=None, **_: None
     )
     # The "not running" hint then asks whether Codex is live; tests that care
     # patch this themselves, the rest must not scan the real process table.

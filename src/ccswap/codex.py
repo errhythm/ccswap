@@ -79,8 +79,8 @@ def _codex_restart_hint(daemon: str | None = None) -> str:
                 "still uses the previous account (it may also write that login "
                 "back). ccswap restarts it once no Codex session is left: on "
                 "its own while the ccswap window, 'ccswap codex auto' or the "
-                "menu bar is open, else with the next ccswap command. Or quit "
-                f"Codex and run '{cd.RESTART_COMMAND}'.")
+                "menu bar is open, else with the next ccswap command. To carry on "
+                f"with the selected account, quit Codex and run '{cd.RESUME_COMMAND}'.")
     if daemon == cd.FAILED:
         return ("Couldn't restart Codex's background server; run "
                 f"'{cd.RESTART_COMMAND}' to use the selected account.")
