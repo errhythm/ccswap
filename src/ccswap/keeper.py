@@ -4,9 +4,10 @@ The keeper is the only machine that stores renewable logins and the only one
 that renews them. Other machines run ``ccswap keeper lease`` on it over SSH and
 install what it prints. Codex refresh tokens are single use, so two machines
 renewing copies of one login sign each other out; a lease carries no refresh
-token, which leaves the borrower nothing to renew. Antigravity is the exception:
-Google's refresh token is reusable and agy cannot start without it, so that
-lease is the whole login.
+token, which leaves the borrower nothing to renew.
+
+Only Codex and Grok logins are kept. Anthropic's and Google's terms restrict
+other tools that hold Claude or Antigravity logins, so those stay out.
 
 A login the keeper did not install is never overwritten unless asked, so
 ``codex login`` or a ccswap switch on a borrowing machine wins over the sync.
@@ -20,7 +21,6 @@ import os
 import re
 import shutil
 import subprocess
-import sys
 import tempfile
 import time
 import urllib.error
@@ -28,13 +28,13 @@ from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from typing import Any
 
-from ccswap import oauth, paths
+from ccswap import paths
 from ccswap.codex_usage import CodexUsageError, fetch_codex_usage, refresh_codex_auth
 from ccswap.exceptions import ClaudeSwitchError
 from ccswap.fsutil import atomic_write_text
 from ccswap.locking import FileLock
 
-PROVIDERS = ("claude", "codex", "agy", "grok")
+PROVIDERS = ("codex", "grok")
 INTERVAL_S = 1800
 _DAY = 86400
 # Renew this long before expiry. Codex tokens last 10 days and Grok's 6 hours,
@@ -42,13 +42,10 @@ _DAY = 86400
 _RENEW_LEFT = {"codex": 5 * _DAY, "grok": 3 * 3600}
 # A failed renewal is tolerated while the token in hand is good for this long.
 _MIN_LEFT = 600
-_SETUP_TOKEN_LIFE = 365 * _DAY
 _USAGE_TTL = 300
 _STAY_BELOW = 80.0  # a borrower keeps its account until it is this used
 _NAME = re.compile(r"[a-z0-9][a-z0-9-]{0,30}\Z")
-_SETUP_TOKEN = re.compile(r"sk-ant-oat01-[A-Za-z0-9_-]{40,}\Z")
-_AGY_AUTH = ".gemini/antigravity-cli/antigravity-oauth-token"
-_CREDENTIAL = {"claude": "token.json", "codex": "auth.json", "grok": "auth.json", "agy": _AGY_AUTH}
+_CREDENTIAL = "auth.json"
 # A paid key in the environment must not stand in for a subscription login.
 _API_KEYS = frozenset({
     "ANTHROPIC_API_KEY", "ANTHROPIC_AUTH_TOKEN", "CLAUDE_CODE_OAUTH_TOKEN", "OPENAI_API_KEY",
@@ -90,7 +87,7 @@ def _check_name(name: str) -> str:
 
 
 def _credential_path(provider: str, name: str) -> Path:
-    return keeper_root() / provider / _check_name(name) / _CREDENTIAL[provider]
+    return keeper_root() / provider / _check_name(name) / _CREDENTIAL
 
 
 def _account_lock(provider: str, name: str) -> FileLock:
@@ -103,7 +100,7 @@ def accounts(provider: str) -> list[str]:
         return []
     return sorted(
         p.name for p in base.iterdir()
-        if _NAME.match(p.name) and (p / _CREDENTIAL[provider]).is_file()
+        if _NAME.match(p.name) and (p / _CREDENTIAL).is_file()
     )
 
 
@@ -134,22 +131,17 @@ def _jwt_expiry(token: object) -> float | None:
 
 def _expiry(provider: str, document: dict[str, Any]) -> float | None:
     """When the access token ends, or None for a login without an end date."""
-    if provider == "claude":
-        return document.get("expires_at")
     if provider == "codex":
         tokens = document.get("tokens")
         return _jwt_expiry(tokens.get("access_token")) if isinstance(tokens, dict) else None
-    if provider == "grok":
-        for entry in document.values():
-            if isinstance(entry, dict) and entry.get("key"):
-                return _jwt_expiry(entry["key"])
+    for entry in document.values():
+        if isinstance(entry, dict) and entry.get("key"):
+            return _jwt_expiry(entry["key"])
     return None
 
 
 def renew(provider: str, name: str) -> bool:
     """Renew one login if it is close to expiry. True when it was renewed."""
-    if provider not in _RENEW_LEFT:
-        return False
     # The CLI can unwind on a signal. Join the worker with the account still
     # locked until the response to a spent refresh token is safely on disk.
     with ThreadPoolExecutor(max_workers=1) as pool:
@@ -199,40 +191,25 @@ def renew_all() -> tuple[list[str], list[str]]:
                     renewed.append(f"{provider}/{name}")
             except ClaudeSwitchError as exc:
                 problems.append(str(exc))
-    for name in accounts("claude"):
-        left = ((_read_json(_credential_path("claude", name)) or {}).get("expires_at") or 0) - time.time()
-        if left < 14 * _DAY:
-            problems.append(f"claude/{name} ends in {max(0, int(left // _DAY))} days; sign it in again")
     return renewed, problems
 
 
-def _fetch_used(provider: str, document: dict[str, Any]) -> float | None:
-    if provider == "codex":
-        usage, windows = fetch_codex_usage(document), ("five_hour", "weekly")
-    else:
-        raw = oauth.request_usage_via_probe(document["token"])
-        if "rejected" in raw:
-            return 100.0
-        usage, windows = oauth.build_usage_result(raw) or {}, ("five_hour", "seven_day")
-    used = [usage[w]["pct"] for w in windows if isinstance(usage.get(w), dict)]
+def _fetch_used(document: dict[str, Any]) -> float | None:
+    usage = fetch_codex_usage(document)
+    used = [usage[w]["pct"] for w in ("five_hour", "weekly") if isinstance(usage.get(w), dict)]
     return max((float(pct) for pct in used if pct is not None), default=None)
 
 
 def used_percent(provider: str, name: str) -> float | None:
     """Percent used of the account's tightest window, or None when unknown."""
-    from ccswap.settings import load_usage_settings
-
-    # A setup-token's usage costs a tiny request, so it follows the same opt-in.
-    if provider != "codex" and not (
-        provider == "claude" and load_usage_settings(paths.get_backup_root()).header_probe
-    ):
+    if provider != "codex":
         return None
     cache = keeper_root() / provider / name / "usage.json"
     row = _read_json(cache)
     if isinstance(row, dict) and 0 <= time.time() - row.get("at", 0) < _USAGE_TTL:
         return row.get("used")
     try:
-        used = _fetch_used(provider, _load(provider, name))
+        used = _fetch_used(_load(provider, name))
     except (ClaudeSwitchError, CodexUsageError, urllib.error.URLError, OSError, KeyError, TypeError, ValueError):
         used = None
     _write_json(cache, {"used": used, "at": time.time()})
@@ -279,38 +256,20 @@ def _lease_account(provider: str, name: str) -> dict[str, Any]:
     expires_at = _expiry(provider, document)
     if expires_at is not None and expires_at <= time.time():
         raise KeeperError(f"{provider}/{name} has expired; sign it in again on the keeper")
-    if provider == "claude":
-        login: dict[str, Any] = {
-            "accessToken": document["token"], "expiresAt": int(document["expires_at"] * 1000),
-            "scopes": list(oauth.SETUP_TOKEN_SCOPES),
-        }
-    elif provider == "codex":
+    if provider == "codex":
         # Empty, not absent: Codex refuses to read a login without the field.
-        login = {**document, "OPENAI_API_KEY": None,
+        login: dict[str, Any] = {**document, "OPENAI_API_KEY": None,
                  "tokens": {**document["tokens"], "refresh_token": ""}}
-    elif provider == "grok":
+    else:
         login = {key: {k: v for k, v in entry.items() if k != "refresh_token"}
                  for key, entry in document.items() if isinstance(entry, dict)}
-    else:
-        login = document
     return {"provider": provider, "account": name, "expires_at": expires_at, "login": login}
 
 
 _LOGIN_COMMANDS = {
-    "claude": (["claude", "setup-token"], "CLAUDE_CONFIG_DIR"),
     "codex": (["codex", "login", "--device-auth"], "CODEX_HOME"),
     "grok": (["grok", "login", "--device-auth"], "GROK_HOME"),
-    "agy": (["agy", "acp", "--login"], "HOME"),
 }
-
-
-def _read_setup_token() -> str:
-    import getpass
-
-    token = "".join(getpass.getpass("Paste the token printed above (hidden): ").split())
-    if not _SETUP_TOKEN.match(token):
-        raise KeeperError("that is not a Claude setup-token (sk-ant-oat01-...)")
-    return token
 
 
 def login(provider: str, name: str) -> None:
@@ -324,21 +283,13 @@ def login(provider: str, name: str) -> None:
         if provider == "codex":
             atomic_write_text(Path(scratch) / "config.toml",
                               'forced_login_method = "chatgpt"\ncli_auth_credentials_store = "file"\n')
-        elif provider == "agy":
-            # agy keeps its login in a file, not the Keychain, in an SSH session.
-            env.setdefault("SSH_CONNECTION", "127.0.0.1 0 127.0.0.1 0")
         try:
             code = subprocess.run(argv, env=env, cwd=scratch).returncode
         except OSError as exc:
             raise KeeperError(f"could not run {argv[0]}: {exc.strerror or exc}") from exc
         if code:
             raise KeeperError(f"{' '.join(argv)} failed (exit {code})")
-        if provider == "claude":
-            now = time.time()
-            document: Any = {"token": _read_setup_token(), "created_at": now,
-                             "expires_at": now + _SETUP_TOKEN_LIFE}
-        else:
-            document = _read_json(Path(scratch) / _CREDENTIAL[provider])
+        document = _read_json(Path(scratch) / _CREDENTIAL)
         if not isinstance(document, dict):
             raise KeeperError(f"{provider} finished without saving a login")
     with _account_lock(provider, name):
@@ -439,72 +390,35 @@ def _fetch(host: str, provider: str, entry: dict[str, Any]) -> dict[str, Any]:
 
 
 def _target(provider: str) -> Path:
-    if provider == "claude":
-        return paths.get_credentials_path()
     if provider == "codex":
         from ccswap.codex import get_codex_home
 
         return get_codex_home() / "auth.json"
-    if provider == "grok":
-        return Path(os.path.expanduser(os.environ.get("GROK_HOME") or "~/.grok")) / "auth.json"
-    return Path.home() / _AGY_AUTH
+    return Path(os.path.expanduser(os.environ.get("GROK_HOME") or "~/.grok")) / "auth.json"
 
 
 def _mark(provider: str, document: object) -> str | None:
     """Fingerprint of the token that identifies an installed login, if there is one."""
     if not isinstance(document, dict):
         return None
-    if provider == "claude":
-        found = [(document.get("claudeAiOauth") or {}).get("accessToken")]
-    elif provider == "codex":
+    if provider == "codex":
         found = [(document.get("tokens") or {}).get("access_token"), document.get("OPENAI_API_KEY")]
-    elif provider == "grok":
-        found = [e.get("key") for e in document.values() if isinstance(e, dict)]
     else:
-        # agy renews its access token in place; the refresh token stays.
-        found = [(document.get("token") or {}).get("refresh_token")]
+        found = [e.get("key") for e in document.values() if isinstance(e, dict)]
     found = [token for token in found if token]
     return hashlib.sha256("\n".join(found).encode()).hexdigest() if found else None
-
-
-def _refuse_keychain_login() -> None:
-    """Claude Code reads the Keychain first, so a file beside a login there does nothing."""
-    if sys.platform != "darwin":
-        return
-    from ccswap import credentials, macos_keychain
-
-    account = macos_keychain.keychain_account_name()
-    for service in credentials._active_oauth_keychain_services():
-        if not macos_keychain.item_exists(service, account):
-            continue
-        try:
-            document = json.loads(macos_keychain.get_password(service, account) or "")
-        except (macos_keychain.KeychainError, ValueError):
-            raise KeeperError("this Mac's Keychain has a Claude Code entry that cannot be read here (it is "
-                              "locked over SSH); run this in a terminal on that Mac") from None
-        # An entry can hold only MCP server logins, and then the file is used.
-        if _mark("claude", document) is not None:
-            raise KeeperError("Claude Code is signed in through this Mac's Keychain, which it reads "
-                              "before a borrowed login; run /logout in Claude Code here to borrow instead")
 
 
 def _install(provider: str, login_document: dict[str, Any], mark: str | None, replace: bool) -> bool:
     """Write a borrowed login. False when it is already in place."""
     path = _target(provider)
-    if provider == "claude":
-        _refuse_keychain_login()
-    root = paths.get_backup_root()
-    # The lock a ccswap switch of this provider holds.
-    with FileLock((root / "agy" if provider == "agy" else root) / ".lock"):
+    # The lock a ccswap switch holds.
+    with FileLock(paths.get_backup_root() / ".lock"):
         existing = _read_json(path)
         if existing is None and path.exists() and not replace:
             raise KeeperError(f"{path} is unreadable; pass --replace to back it up and overwrite it")
-        new = login_document
-        if provider == "claude":
-            # The file also holds MCP server logins, which are this machine's own.
-            new = {**(existing if isinstance(existing, dict) else {}), "claudeAiOauth": login_document}
         here = _mark(provider, existing)
-        if here is not None and here == _mark(provider, new):
+        if here is not None and here == _mark(provider, login_document):
             return False
         if here is not None and here != mark and not replace:
             raise KeeperError("this machine has its own login; pass --replace to back it up and borrow instead")
@@ -513,7 +427,7 @@ def _install(provider: str, login_document: dict[str, Any], mark: str | None, re
             shutil.copyfile(path, backup)
             backup.chmod(0o600)
         path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
-        _write_json(path, new)
+        _write_json(path, login_document)
         return True
 
 
@@ -537,7 +451,7 @@ def sync(providers: list[str] | None = None, replace: bool = False) -> tuple[lis
                 problems.append(f"{provider}: {exc}")
                 continue
             entry["account"] = got["account"]
-            entry["mark"] = _mark(provider, {"claudeAiOauth": got["login"]} if provider == "claude" else got["login"])
+            entry["mark"] = _mark(provider, got["login"])
             save_client(config)
             if provider == "codex":
                 from ccswap import codex_daemon

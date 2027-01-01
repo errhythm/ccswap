@@ -9,17 +9,14 @@ import subprocess
 import sys
 import time
 from pathlib import Path
-from types import SimpleNamespace
 
 import pytest
 
-from ccswap import cli, keeper, keeper_files, launch_agent, macos_keychain, oauth
+from ccswap import cli, keeper, keeper_files, launch_agent
 from ccswap.codex_usage import CodexUsageError
 from ccswap.keeper import KeeperError
-from ccswap.settings import set_setting
 
 DAY = 86400
-SETUP_TOKEN = "sk-ant-oat01-" + "Z" * 60
 
 
 def _jwt(left: float, tag: str = "") -> str:
@@ -42,10 +39,6 @@ def _keep(provider, name, document):
     path = keeper._credential_path(provider, name)
     keeper._write_json(path, document)
     return path
-
-
-def _claude(name="work", left=300 * DAY):
-    return _keep("claude", name, {"token": SETUP_TOKEN, "expires_at": time.time() + left})
 
 
 @pytest.fixture
@@ -147,12 +140,6 @@ def test_a_lease_never_carries_a_paid_api_key(on):
     assert "sk-paid" not in json.dumps(keeper.lease("codex"))
 
 
-def test_a_claude_lease_is_a_setup_token_login(on):
-    _claude()
-    got = keeper.lease("claude")["login"]
-    assert oauth.is_setup_token(got) and got["accessToken"] == SETUP_TOKEN
-
-
 def test_only_a_login_close_to_expiry_is_renewed_and_the_rotation_is_saved(on, renewals):
     _keep("codex", "fresh", _codex_login(9 * DAY, "fresh"))
     old = _keep("codex", "old", _codex_login(DAY, "old"))
@@ -197,11 +184,6 @@ def test_grok_that_did_not_renew_is_reported(on, monkeypatch):
     assert keeper.renew_all() == ([], ["grok/work did not renew"])
 
 
-def test_an_ending_setup_token_is_reported_before_it_ends(on):
-    _claude(left=10.5 * DAY)
-    assert keeper.renew_all()[1] == ["claude/work ends in 10 days; sign it in again"]
-
-
 # --- choosing an account --------------------------------------------------
 
 
@@ -223,27 +205,6 @@ def test_unknown_usage_does_not_move_a_borrower(on, usage):
     assert keeper.choose("codex", current="b") == "b"
 
 
-def test_claude_usage_is_probed_only_when_opted_in(on, monkeypatch):
-    calls = []
-
-    def probe(token):
-        calls.append(token)
-        return {"five_hour": {"utilization": 5.0}, "seven_day": {"utilization": 41.0}}
-
-    monkeypatch.setattr(oauth, "request_usage_via_probe", probe)
-    _claude()
-    assert keeper.used_percent("claude", "work") is None and not calls
-    set_setting(keeper.paths.get_backup_root(), "usage.headerProbe", "true")
-    assert keeper.used_percent("claude", "work") == 41.0
-
-
-def test_a_rejected_claude_account_counts_as_full(on, monkeypatch):
-    monkeypatch.setattr(oauth, "request_usage_via_probe", lambda t: {"rejected": {}})
-    set_setting(keeper.paths.get_backup_root(), "usage.headerProbe", "true")
-    _claude()
-    assert keeper.used_percent("claude", "work") == 100.0
-
-
 # --- signing in -----------------------------------------------------------
 
 
@@ -253,7 +214,7 @@ def _sign_in_as(monkeypatch, provider, document, code=0):
     def run(argv, env, cwd):
         seen.update(argv=argv, env=env)
         if document is not None:
-            path = Path(cwd) / keeper._CREDENTIAL[provider]
+            path = Path(cwd) / keeper._CREDENTIAL
             path.parent.mkdir(parents=True, exist_ok=True)
             path.write_text(json.dumps(document))
         return subprocess.CompletedProcess(argv, code)
@@ -265,7 +226,6 @@ def _sign_in_as(monkeypatch, provider, document, code=0):
 @pytest.mark.parametrize("provider,document,variable", [
     ("codex", _codex_login(), "CODEX_HOME"),
     ("grok", _grok_login(), "GROK_HOME"),
-    ("agy", {"token": {"refresh_token": "g"}}, "HOME"),
 ])
 def test_login_runs_the_provider_in_a_scratch_home(on, monkeypatch, provider, document, variable):
     monkeypatch.setenv("OPENAI_API_KEY", "sk-paid")
@@ -289,22 +249,12 @@ def test_a_failed_login_keeps_the_saved_one(on, monkeypatch, document, code):
     assert json.loads(path.read_text()) == saved
 
 
-def test_claude_login_takes_a_pasted_setup_token_and_nothing_else(on, monkeypatch):
-    _sign_in_as(monkeypatch, "claude", None)
-    monkeypatch.setattr("getpass.getpass", lambda prompt: "sk-ant-api03-" + "Z" * 60)
-    with pytest.raises(KeeperError, match="setup-token"):
-        keeper.login("claude", "work")
-    monkeypatch.setattr("getpass.getpass", lambda prompt: SETUP_TOKEN[:30] + "\n" + SETUP_TOKEN[30:])
-    keeper.login("claude", "work")
-    assert keeper.lease("claude")["login"]["accessToken"] == SETUP_TOKEN
-
-
 def test_remove(on):
-    path = _claude()
-    keeper.remove("claude", "work")
+    path = _keep("codex", "work", _codex_login())
+    keeper.remove("codex", "work")
     assert not path.parent.exists()
     with pytest.raises(KeeperError):
-        keeper.remove("claude", "work")
+        keeper.remove("codex", "work")
 
 
 @pytest.mark.parametrize("bad", ["../x", "a b", "-x", "a;id", "a\n", "", "A"])
@@ -361,52 +311,6 @@ def test_an_unreadable_login_is_not_overwritten(ssh):
     keeper.connect("mini", ["codex"], {}, [])
     assert "unreadable" in keeper.sync()[1][0]
     assert auth.read_text() == "{half"
-
-
-def test_claude_sync_keeps_mcp_logins(ssh):
-    _claude()
-    path = ssh("laptop") / ".claude/.credentials.json"
-    path.parent.mkdir()
-    path.write_text('{"mcpOAuth": {"x": 1}}')
-    keeper.connect("mini", ["claude"], {}, [])
-    assert keeper.sync() == (["claude: work installed"], [])
-    got = json.loads(path.read_text())
-    assert got["mcpOAuth"] == {"x": 1} and got["claudeAiOauth"]["accessToken"] == SETUP_TOKEN
-
-
-@pytest.mark.parametrize("entry,refusal", [
-    ('{"claudeAiOauth": {"accessToken": "mine"}}', "signed in through this Mac's Keychain"),
-    (macos_keychain.KeychainError("locked"), "cannot be read here"),
-    ('{"mcpOAuth": {"x": 1}}', None),
-])
-def test_claude_sync_refuses_behind_a_keychain_login(ssh, monkeypatch, entry, refusal):
-    _claude()
-    laptop = ssh("laptop")
-    keeper.connect("mini", ["claude"], {}, [])
-
-    def read(service, account):
-        if isinstance(entry, Exception):
-            raise entry
-        return entry
-
-    # Only the keeper's view: sys.platform itself also decides the data directory and the lock API.
-    monkeypatch.setattr(keeper, "sys", SimpleNamespace(platform="darwin"))
-    monkeypatch.setattr(macos_keychain, "item_exists", lambda service, account: True)
-    monkeypatch.setattr(macos_keychain, "get_password", read)
-    done, problems = keeper.sync()
-    assert (laptop / ".claude/.credentials.json").exists() == (refusal is None)
-    assert (refusal in problems[0]) if refusal else (done == ["claude: work installed"])
-
-
-def test_agy_keeps_the_access_token_it_renewed_itself(ssh):
-    _keep("agy", "work", {"token": {"access_token": "old", "refresh_token": "g"}})
-    laptop = ssh("laptop")
-    keeper.connect("mini", ["agy"], {}, [])
-    keeper.sync()
-    path = laptop / keeper._AGY_AUTH
-    path.write_text(json.dumps({"token": {"access_token": "newer", "refresh_token": "g"}}))
-    assert keeper.sync() == (["agy: work already current"], [])
-    assert "newer" in path.read_text()
 
 
 def test_one_failing_provider_does_not_stop_the_others(ssh):
@@ -557,15 +461,24 @@ def test_the_command_connects_syncs_and_reports(ssh, capsys):
     assert "codex: work installed" in capsys.readouterr().out
     assert _cli("connect", "mini") == 1
     assert _cli("connect", "mini", "nope") == 1
-    assert _cli("connect", "mini", "codex", "--prefer", "claude=work") == 1
+    assert _cli("connect", "mini", "codex", "--prefer", "grok=work") == 1
+
+
+@pytest.mark.parametrize("provider", ["claude", "agy"])
+@pytest.mark.parametrize("args", [("login", "{}", "work"), ("lease", "{}"), ("connect", "mini", "{}")])
+def test_claude_and_antigravity_logins_are_never_kept_or_lent(on, monkeypatch, provider, args):
+    monkeypatch.setattr(keeper.subprocess, "run", lambda *a, **k: pytest.fail("started a sign-in"))
+    assert _cli(*(arg.format(provider) for arg in args)) != 0
+    assert keeper.client_config() is None and not keeper.keeper_root().exists()
 
 
 def test_a_lease_is_not_printed_to_a_terminal(on, monkeypatch, capsys):
-    _claude()
+    login = _codex_login()
+    _keep("codex", "work", login)
     monkeypatch.setattr(sys.stdout, "isatty", lambda: True, raising=False)
-    assert _cli("lease", "claude") == 1
+    assert _cli("lease", "codex") == 1
     captured = capsys.readouterr()
-    assert SETUP_TOKEN not in captured.out + captured.err
+    assert login["tokens"]["access_token"] not in captured.out + captured.err
 
 
 def test_the_service_pass_survives_an_unreachable_keeper(ssh, monkeypatch):
@@ -648,20 +561,15 @@ def test_codex_sync_retries_blocked_reload_then_leaves_server_alone(on, monkeypa
     assert attempts == [home, home]
 
 
-@pytest.mark.parametrize("provider", ["claude", "codex"])
-def test_dead_current_account_falls_back(on, usage, monkeypatch, provider):
-    if provider == "claude":
-        _claude("a", left=-1)
-        _claude("b")
-    else:
-        def refuse(auth):
-            raise CodexUsageError("invalid_grant")
+def test_dead_current_account_falls_back(on, usage, monkeypatch):
+    def refuse(auth):
+        raise CodexUsageError("invalid_grant")
 
-        monkeypatch.setattr(keeper, "refresh_codex_auth", refuse)
-        _keep("codex", "a", _codex_login(-1))
-        _keep("codex", "b", _codex_login(tag="b"))
-        usage.update(a=0, b=1)
-    assert keeper.lease(provider, current="a")["account"] == "b"
+    monkeypatch.setattr(keeper, "refresh_codex_auth", refuse)
+    _keep("codex", "a", _codex_login(-1))
+    _keep("codex", "b", _codex_login(tag="b"))
+    usage.update(a=0, b=1)
+    assert keeper.lease("codex", current="a")["account"] == "b"
 
 
 @pytest.mark.parametrize("use", ["mine", "theirs"])

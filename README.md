@@ -90,7 +90,7 @@ Optional [five-hour window warming](docs/auto-switching.md#optional-five-hour-wi
 
 **Quota in T3 Code.** `ccswap hub install` runs a small read-only server at login that speaks CLIProxyAPI's management API. In T3 Code, add a CLIProxyAPI hub with the URL `http://127.0.0.1:8317` and the key from `ccswap hub key`, and every ccswap account shows its quota there. No token leaves ccswap. [T3 Code hub](docs/hub.md)
 
-**One sign-in for all your machines.** `ccswap keeper` keeps your Claude Code, Codex, Antigravity and Grok logins on one always-on machine and lends them to the others over SSH. It can also keep `CLAUDE.md` and `AGENTS.md` the same everywhere. [Keeper](docs/keeper.md)
+**One sign-in for all your machines.** `ccswap keeper` keeps your Codex and Grok logins on one always-on machine and lends them to the others over SSH. It can also keep `CLAUDE.md` and `AGENTS.md` the same everywhere. [Keeper](docs/keeper.md)
 
 **Stop paid extra usage.** `ccswap guard install` runs a local proxy. Point Claude Code at it with `ANTHROPIC_BASE_URL=http://127.0.0.1:8318`, and once an account runs out of plan quota it answers with a 429 instead of letting the request bill as extra usage. [Extra-usage guard](docs/guard.md)
 
