@@ -63,6 +63,8 @@ For personal Google Antigravity accounts, sign in with `agy`, then run `ccswap a
 
 **OpenCode with Google AI Ultra.** OpenCode can sign in with a Google AI Ultra plan (`/connect`, then *Google AI Ultra plan*). That is a plan sign-in, not an OpenCode tier: ccswap calls the feature `opencode-ultra` and shows it as **OpenCode** with a *Google AI Ultra* plan tag. Run `ccswap opencode-ultra login` once per personal Google account. Each account gets its own isolated OpenCode data directory, and `ccswap opencode-ultra run --auto-pick -- <args>` launches OpenCode on one that hasn't hit its monthly allowance (the 402). `ccswap opencode-ultra usage` shows each account's 30-day spend. The dashboard and menu bar list these accounts too; adding one needs a terminal, so they point you to the `login` command. [OpenCode Ultra accounts](docs/opencode-ultra.md)
 
+For Grok CLI accounts, sign in with `grok login`, then run `ccswap grok add`, `ccswap grok list`, `ccswap grok switch 2`, or `ccswap grok remove 2`. [Grok accounts](docs/grok.md)
+
 You usually don't need to restart Claude Code after a switch. Running Codex sessions do; ccswap restarts Codex's background server for you when none is running. See [restarts](https://github.com/errhythm/ccswap/blob/main/docs/how-it-works.md#restarts-and-session-behavior).
 
 ## Common tasks
@@ -102,6 +104,7 @@ Optional [five-hour window warming](docs/auto-switching.md#optional-five-hour-wi
 - [Codex accounts](https://github.com/errhythm/ccswap/blob/main/docs/codex.md)
 - [Antigravity accounts](docs/antigravity.md)
 - [OpenCode Ultra accounts](docs/opencode-ultra.md)
+- [Grok accounts](docs/grok.md)
 - [Dashboard and menu bar](https://github.com/errhythm/ccswap/blob/main/docs/dashboard.md)
 - [T3 Code hub](docs/hub.md): show ccswap quota in T3 Code as a CLIProxyAPI hub
 - [Extra-usage guard](docs/guard.md): a local proxy that stops Claude Code before it bills paid extra usage

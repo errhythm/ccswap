@@ -67,7 +67,7 @@ def test_agy_uses_generic_parser(provider_factory, capsys):
 
 
 def test_fake_provider_in_list_json_and_own_list(fake_provider, provider_factory, capsys):
-    for pid in ("codex", "agy", "opencode-ultra"):
+    for pid in ("codex", "agy", "opencode-ultra", "grok"):
         provider_factory(pid, MagicMock(**{"return_value.list_payload.return_value": {"accounts": []}}))
     run_main("list", "--json")
     out = json.loads(capsys.readouterr().out)

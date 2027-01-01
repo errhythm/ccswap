@@ -22,6 +22,7 @@ import pytest
 from ccswap import cli, menubar_controller as mc, menubar_popover as mp
 from ccswap.agy import AgyAccountSwitcher
 from ccswap.codex import CodexAccountSwitcher
+from ccswap.grok import GrokAccountSwitcher
 from ccswap.opencode_ultra import OpenCodeUltraAccountSwitcher
 from ccswap.providers import PROVIDERS
 from ccswap.settings import AutoSwitchSettings
@@ -33,6 +34,7 @@ REAL = {
     "codex": CodexAccountSwitcher,
     "agy": AgyAccountSwitcher,
     "opencode-ultra": OpenCodeUltraAccountSwitcher,
+    "grok": GrokAccountSwitcher,
 }
 ACTIONS = ("switch", "switch_to", "set_account_disabled", "remove_account",
            "add_account", "add_account_from_token")

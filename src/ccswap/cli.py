@@ -3508,6 +3508,7 @@ Commands:
   %(prog)s move <a> <slot>            assign an account to a slot (swaps if taken)
   %(prog)s codex <command>            manage Codex CLI accounts
   %(prog)s agy <command>              manage Antigravity accounts
+  %(prog)s grok <command>             manage Grok CLI accounts
   %(prog)s auto                       auto-switch when nearing rate limits
   %(prog)s burn [status|sync|...]     rank expiring peers and sync T3 default model
   %(prog)s hub install | serve | key  serve usage to T3 Code as a CLIProxyAPI hub
@@ -3584,10 +3585,10 @@ The original flag spellings (%(prog)s --switch, %(prog)s --list, ...) keep worki
         default="all",
         metavar="{" + ",".join([*registry.PROVIDERS, "all"]) + "}",
         help=(
-            "Which provider 'list' covers. 'all' (default) merges Claude Code "
-            "and Codex with Antigravity; 'claude', 'codex' or 'agy' restricts to one. In --json mode a "
+            "Which provider 'list' covers. 'all' (default) merges every "
+            "registered provider; naming one restricts to it. In --json mode a "
             "single provider emits that provider's bare payload; 'all' nests "
-            "them under 'claude'/'codex'/'agy' keys."
+            "them under each provider's key."
         ),
     )
     parser.add_argument(
