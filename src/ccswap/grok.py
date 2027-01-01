@@ -7,6 +7,8 @@ import hashlib
 import json
 import os
 import time
+from collections.abc import Iterator
+from contextlib import contextmanager
 from dataclasses import dataclass
 from datetime import datetime
 from pathlib import Path
@@ -22,6 +24,7 @@ from ccswap.usage_store import UsageEntry
 SWITCH_NOTE = "Grok login changed. Restart running Grok sessions to use it."
 _DEFAULT_ORG_LABEL = "Grok"
 _SNAPSHOT_IDLE_S = 3600.0
+_RENEWAL_LOCK_TIMEOUT_S = 10.0
 
 
 class GrokError(ClaudeSwitchError):
@@ -128,6 +131,10 @@ class GrokCredential:
     access_token_fp: str | None
 
     @property
+    def has_refresh_token(self) -> bool:
+        return bool(self.document[self.entry_key].get("refresh_token"))
+
+    @property
     def kind(self) -> str:
         return "api_key" if self.auth_mode == "api_key" else "oauth"
 
@@ -149,6 +156,12 @@ class GrokCredential:
         token = entry["key"].strip()
         claims = _jwt_claims(token)
 
+        raw_mode = entry.get("auth_mode")
+        if raw_mode is None:
+            auth_mode = "oidc" if entry.get("refresh_token") else "api_key"
+        else:
+            auth_mode = _clean_text(raw_mode, "auth_mode").lower() or "oidc"
+
         raw_email = (
             entry.get("email")
             or claims.get("email")
@@ -158,6 +171,10 @@ class GrokCredential:
             or claims.get("sub")
         )
         email = _clean_text(raw_email, "email").lower()
+        if not email and auth_mode == "api_key":
+            # Grok stores no identity with an API key, so label it by a digest of the key.
+            digest = hashlib.sha256(token.encode("utf-8")).hexdigest()[:10]
+            email = f"api-key-{digest}@grok.local"
         if not email:
             raise GrokError("Grok auth.json has no account email or user ID")
 
@@ -166,12 +183,9 @@ class GrokCredential:
             "user_id",
         )
         team_id = _clean_text(entry.get("team_id") or claims.get("team_id") or "", "team_id")
-        team_name = _clean_text(entry.get("coding_data_team") or "", "coding_data_team")
-        raw_mode = entry.get("auth_mode")
-        if raw_mode is None:
-            auth_mode = "oidc" if entry.get("refresh_token") else "api_key"
-        else:
-            auth_mode = _clean_text(raw_mode, "auth_mode").lower() or "oidc"
+        team_name = _clean_text(entry.get("team_name"), "team_name") or _clean_text(
+            entry.get("coding_data_team"), "coding_data_team"
+        )
         expires_at = _parse_expiry(entry.get("expires_at"), claims)
         return cls(
             document=document,
@@ -209,8 +223,29 @@ class GrokAccountSwitcher:
         self.debug = debug
 
     def _lock(self) -> FileLock:
+        """The store lock, shared with ``ccswap keeper``, which also writes ``auth.json``."""
         _private_dir(self.backup_dir)
-        return FileLock(self.backup_dir / ".lock")
+        return FileLock(self.backup_dir.parent / ".lock")
+
+    @contextmanager
+    def _renewal_lock(self) -> Iterator[None]:
+        """Hold the lock Grok takes while it renews a login.
+
+        A refresh token works only once, so the live login must not be read or
+        replaced halfway through a renewal. Grok never deletes this file, so it
+        stays here too.
+        """
+        self.grok_home.mkdir(mode=0o700, parents=True, exist_ok=True)
+        path = self.auth_file.with_name(f"{self.auth_file.name}.lock")
+        if path.is_symlink():
+            raise GrokError("Grok auth.json.lock is a symlink")
+        lock = FileLock(path, timeout=_RENEWAL_LOCK_TIMEOUT_S)
+        if not lock.acquire():
+            raise GrokError("Grok is renewing its login, try again")
+        try:
+            yield
+        finally:
+            lock.release()
 
     def _credential_path(self, number: str) -> Path:
         return self.backup_dir / f"credentials-{number}.json"
@@ -262,19 +297,34 @@ class GrokAccountSwitcher:
     def _matching(data: dict, credential: GrokCredential | None) -> str | None:
         if credential is None:
             return None
+        teamless = None
         for number in sorted(data["accounts"], key=int):
             meta = data["accounts"][number]
             slot_uid = (meta.get("userId") or "").strip()
             slot_tid = (meta.get("teamId") or "").strip()
             if credential.user_id and slot_uid:
-                if slot_uid == credential.user_id and slot_tid == credential.team_id:
-                    return number
+                if slot_uid == credential.user_id:
+                    if slot_tid == credential.team_id:
+                        return number
+                    if not slot_tid and teamless is None:
+                        # Grok fills in the team a moment after a device-code sign-in.
+                        teamless = number
             elif meta["email"].strip().lower() == credential.email and slot_tid == credential.team_id:
                 return number
-        return None
+        return teamless
+
+    def _would_drop_refresh_token(self, number: str, live: GrokCredential) -> bool:
+        if live.has_refresh_token:
+            return False
+        try:
+            return self._saved(number).has_refresh_token
+        except GrokError:
+            return False
 
     def _capture(self, data: dict, credential: GrokCredential) -> str:
         number = self._matching(data, credential)
+        if number is not None and self._would_drop_refresh_token(number, credential):
+            return number  # A login borrowed from the keeper; the saved one is complete.
         if number is None:
             next_num = max((int(n) for n in data["accounts"]), default=0) + 1
             number = str(next_num)
@@ -328,10 +378,18 @@ class GrokAccountSwitcher:
     def add_account(self) -> None:
         with self._lock():
             data = self._roster()
-            login = self._native()
-            if login is None:
+            if not self.auth_file.exists() and not self.auth_file.is_symlink():
                 raise GrokError("No Grok login found; sign in with 'grok login' first")
-            number = self._capture(data, login)
+            with self._renewal_lock():
+                login = self._native()
+                if login is None:
+                    raise GrokError("No Grok login found; sign in with 'grok login' first")
+                existing = self._matching(data, login)
+                kept = existing is not None and self._would_drop_refresh_token(existing, login)
+                number = self._capture(data, login)
+        if kept:
+            print("Kept the saved Grok login with its refresh token")
+            return
         print(f"Saved Grok account {number}: {login.email}")
 
     def switch_to(self, identifier: str, json_output: bool = False) -> dict:
@@ -339,14 +397,15 @@ class GrokAccountSwitcher:
             data = self._roster()
             number = self._resolve(identifier, data)
             target = self._saved(number)
-            original = self._native()
-            previous = self._matching(data, original)
-            source = previous
-            if original is not None:
-                source = self._capture(data, original)
-                if previous == number:
-                    target = original
-            self._activate(target)
+            with self._renewal_lock():
+                original = self._native()
+                previous = self._matching(data, original)
+                source = previous
+                if original is not None:
+                    source = self._capture(data, original)
+                    if previous == number:
+                        target = original
+                self._activate(target)
         if source != number:
             logging_config.log_switch(self.backup_dir.parent, "grok", source, number)
         payload = {

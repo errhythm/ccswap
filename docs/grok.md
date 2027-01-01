@@ -22,6 +22,9 @@ Grok accounts also appear in `ccswap list`, `ccswap list --provider grok`, the i
 
 - Saved logins live under `<ccswap-backup-root>/grok/` (`accounts.json` and `credentials-<slot>.json`, written with `0600` permissions inside a `0700` directory).
 - Before switching, `ccswap` saves the current live `auth.json` back to its slot (or into a new slot if it was not saved yet), so refreshed tokens and unsaved logins are not lost.
+- A login borrowed from [`ccswap keeper`](keeper.md) has no refresh token, so it never replaces a saved login that has one.
+- `ccswap` waits for Grok to finish renewing a login before it saves or switches one. If Grok stays busy, it stops with `Grok is renewing its login, try again` and changes nothing.
+- API key logins can be saved and switched too. They are listed as `api-key-<digest>@grok.local`, never with the key itself.
 - Running Grok sessions may need to be restarted after a switch to pick up the new login.
 - Symlinked `auth.json` files and corrupt JSON are refused rather than overwritten.
 

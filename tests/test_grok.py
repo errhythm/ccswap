@@ -6,12 +6,14 @@ import base64
 import json
 import os
 import sys
+import threading
+import time
 from pathlib import Path
 from unittest.mock import patch
 
 import pytest
 
-from ccswap import cli, providers
+from ccswap import cli, grok, keeper, paths, providers
 from ccswap.grok import (
     SWITCH_NOTE,
     GrokAccountSwitcher,
@@ -20,6 +22,7 @@ from ccswap.grok import (
     get_grok_home,
 )
 from ccswap.json_output import SCHEMA_VERSION, USAGE_API_KEY
+from ccswap.locking import FileLock
 from ccswap.models import AccountsSnapshot
 
 
@@ -279,6 +282,168 @@ def test_snapshot_stamp_changes_when_auth_changes(env):
     _write_auth(grok_home, _auth_doc("bob@example.com", user_id="u2", team_id="t2", refresh_token="rt-longer"))
     stamp2 = switcher.snapshot_stamp()
     assert stamp1 != stamp2
+
+
+# ---- borrowed logins, Grok's own lock, late team IDs ------------------------
+
+
+def _read(path: Path) -> dict:
+    return json.loads(path.read_text(encoding="utf-8"))
+
+
+def _refresh_tokens(path: Path) -> list:
+    return [entry.get("refresh_token") for entry in _read(path).values()]
+
+
+def test_borrowed_login_keeps_the_saved_refresh_token(env, monkeypatch, capsys):
+    switcher, grok_home, backup_dir = env
+    monkeypatch.setattr(paths, "get_backup_root", lambda: backup_dir.parent)
+    monkeypatch.setenv("GROK_HOME", str(grok_home))
+    alice = _auth_doc("alice@example.com", user_id="u1", team_id="t1", refresh_token="rt-alice")
+    bob = _auth_doc("bob@example.com", user_id="u2", team_id="t2", refresh_token="rt-bob")
+    for doc in (alice, bob):
+        _write_auth(grok_home, doc)
+        switcher.add_account()
+    switcher.switch_to("1")
+
+    borrowed = _auth_doc("alice@example.com", user_id="u1", team_id="t1", refresh_token=None, key="borrowed")
+    assert keeper._install("grok", borrowed, None, True) is True
+    capsys.readouterr()
+    switcher.add_account()
+    assert "Kept the saved Grok login with its refresh token" in capsys.readouterr().out
+    assert _read(backup_dir / "credentials-1.json") == alice
+
+    switcher.switch_to("2")
+    switcher.switch_to("1")
+    assert _read(backup_dir / "credentials-1.json") == alice
+    assert _read(grok_home / "auth.json") == alice
+
+
+def test_borrowed_login_is_saved_when_the_slot_has_no_refresh_token(env):
+    switcher, grok_home, backup_dir = env
+    _write_auth(grok_home, _auth_doc(user_id="u1", refresh_token=None, key="old"))
+    switcher.add_account()
+    newer = _auth_doc(user_id="u1", refresh_token=None, key="new")
+    _write_auth(grok_home, newer)
+    switcher.add_account()
+    assert _read(backup_dir / "credentials-1.json") == newer
+
+
+def test_switch_shares_the_keeper_lock(env):
+    switcher, _, backup_dir = env
+    assert switcher._lock().lock_path == backup_dir.parent / ".lock"
+
+
+def test_switch_waits_for_a_grok_renewal_and_saves_the_new_token(env):
+    switcher, grok_home, backup_dir = env
+    for name, uid in (("alice", "u1"), ("bob", "u2")):
+        _write_auth(grok_home, _auth_doc(f"{name}@example.com", user_id=uid, refresh_token=f"rt-{name}"))
+        switcher.add_account()
+
+    renewing = FileLock(grok_home / "auth.json.lock")
+    assert renewing.acquire()
+    switching = threading.Thread(target=switcher.switch_to, args=("1",))
+    try:
+        switching.start()
+        time.sleep(0.3)
+        _write_auth(grok_home, _auth_doc("bob@example.com", user_id="u2", refresh_token="rt-bob-new"))
+    finally:
+        renewing.release()
+    switching.join(timeout=10)
+    assert not switching.is_alive()
+    assert _refresh_tokens(backup_dir / "credentials-2.json") == ["rt-bob-new"]
+    assert _refresh_tokens(grok_home / "auth.json") == ["rt-alice"]
+    assert (grok_home / "auth.json.lock").exists()
+
+
+@pytest.mark.parametrize("action", ["add", "switch"])
+def test_busy_grok_lock_changes_nothing(env, monkeypatch, action):
+    switcher, grok_home, backup_dir = env
+    for name, uid in (("alice", "u1"), ("bob", "u2")):
+        _write_auth(grok_home, _auth_doc(f"{name}@example.com", user_id=uid))
+        switcher.add_account()
+    files = [grok_home / "auth.json", *backup_dir.glob("*.json")]
+    before = [path.read_bytes() for path in files]
+    monkeypatch.setattr(grok, "_RENEWAL_LOCK_TIMEOUT_S", 0.0, raising=False)
+    with FileLock(grok_home / "auth.json.lock"):
+        with pytest.raises(GrokError, match="Grok is renewing its login, try again"):
+            switcher.add_account() if action == "add" else switcher.switch_to("1")
+    assert [path.read_bytes() for path in files] == before
+
+
+def test_late_team_id_updates_the_same_slot(env):
+    switcher, grok_home, backup_dir = env
+    _write_auth(grok_home, _auth_doc("bob@example.com", user_id="u2", team_id="t2"))
+    switcher.add_account()
+    _write_auth(grok_home, _auth_doc(user_id="u1", team_id="", key="device-login"))
+    switcher.add_account()
+    filled_in = _auth_doc(user_id="u1", team_id="t1", key="device-login", refresh_token="rt-next")
+    _write_auth(grok_home, filled_in)
+    assert switcher.list_payload()["activeAccountNumber"] == 2
+
+    switcher.switch_to("1")
+    rows = switcher.list_payload()["accounts"]
+    assert [(row["number"], row.get("teamId")) for row in rows] == [(1, "t2"), (2, "t1")]
+    assert _read(backup_dir / "credentials-2.json") == filled_in
+
+
+def test_exact_team_wins_over_a_slot_without_one(env):
+    switcher, grok_home, _ = env
+    _write_auth(grok_home, _auth_doc(user_id="u1", team_id="t1", key="k"))
+    switcher.add_account()
+    data = switcher._roster()
+    data["accounts"] = {
+        "1": {**data["accounts"]["1"], "teamId": ""},
+        "2": {**data["accounts"]["1"], "teamId": "t1"},
+    }
+    login = GrokCredential.parse(_auth_doc(user_id="u1", team_id="t1", key="k"))
+    assert switcher._matching(data, login) == "2"
+
+
+def test_api_key_only_login_can_be_added_and_switched(env, capsys):
+    switcher, grok_home, _ = env
+    oauth = _auth_doc("alice@example.com", user_id="u1", team_id="t1")
+    _write_auth(grok_home, oauth)
+    switcher.add_account()
+    stored = {"xai::api_key": {"key": "xai-secret-one", "auth_mode": "api_key", "user_id": ""}}
+    _write_auth(grok_home, stored)
+
+    # An unsaved API key does not block a switch, and is not lost by it.
+    switcher.switch_to("1")
+    assert _read(grok_home / "auth.json") == oauth
+    switcher.switch_to("2")
+    assert _read(grok_home / "auth.json") == stored
+
+    other = {"xai::api_key": {"key": "xai-secret-two", "auth_mode": "api_key", "user_id": ""}}
+    _write_auth(grok_home, other)
+    switcher.add_account()
+    switcher.add_account()
+    rows = switcher.list_accounts()["accounts"]
+    assert [row["authMode"] for row in rows] == ["oidc", "api_key", "api_key"]
+    assert rows[1]["email"].startswith("api-key-") and rows[1]["email"].endswith("@grok.local")
+    assert rows[1]["email"] != rows[2]["email"]
+    assert "xai-secret" not in capsys.readouterr().out
+
+
+@pytest.mark.parametrize(
+    ("fields", "shown"),
+    [
+        ({"team_name": "Team One"}, "Team One"),
+        ({"team_name": "Team One", "coding_data_team": "other"}, "Team One"),
+        ({"team_name": " ", "coding_data_team": "acme"}, "acme"),
+        ({"coding_data_team": "personal"}, "Grok"),
+    ],
+)
+def test_team_name_is_shown(env, capsys, fields, shown):
+    switcher, grok_home, _ = env
+    doc = _auth_doc()
+    entry = next(iter(doc.values()))
+    del entry["coding_data_team"]
+    entry.update(fields)
+    _write_auth(grok_home, doc)
+    switcher.add_account()
+    switcher.list_accounts()
+    assert f"[{shown}]" in capsys.readouterr().out
 
 
 # ---- CLI and provider registry integration ---------------------------------
