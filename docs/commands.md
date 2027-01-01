@@ -97,6 +97,8 @@ ccswap grok list                 # List saved Grok CLI accounts
 ccswap grok switch 2             # Switch the Grok CLI login
 ccswap hub install               # Serve quota to T3 Code as a CLIProxyAPI hub (see [hub.md](hub.md))
 ccswap hub key                   # Print the hub's management key
+ccswap keeper login codex work   # Keep a login here and lend it to your other machines (see [keeper.md](keeper.md))
+ccswap keeper sync               # Borrow logins and shared CLAUDE.md/AGENTS.md from the keeper now
 ccswap codex switch 2            # Switch the file-backed Codex login
 ccswap codex resume              # Finish a switch a running session held up, then run 'codex resume'
 ccswap config                    # Show or edit settings (see [configuration.md](configuration.md))

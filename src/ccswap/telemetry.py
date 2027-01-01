@@ -35,13 +35,13 @@ DAY_S = 86400
 
 # The only command names ever sent. Anything else is "other"; `run` replaces the
 # process before a send could finish, `statusline` runs on every Claude prompt,
-# and `hub` serves other apps' requests, so those three never send.
+# and `hub`, `guard` and `keeper` serve other apps and machines, so none of them send.
 COMMANDS = frozenset({
     "add", "add-token", "alias", "auto", "config", "disable", "enable", "export",
     "help", "import", "import-usage", "list", "map", "menubar", "move", "purge",
     "remove", "status", "swap", "switch", "tui", "unclaimed", "unmap", "upgrade", "watch",
 })
-_SILENT = frozenset({"run", "statusline", "hub", "guard"})
+_SILENT = frozenset({"run", "statusline", "hub", "guard", "keeper"})
 PROVIDERS = ("claude", "codex", "agy")
 ROSTERS = {"claude": "sequence.json", "codex": "codex/sequence.json", "agy": "agy/accounts.json"}
 PROMPT = (

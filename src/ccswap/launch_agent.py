@@ -45,6 +45,7 @@ LABEL = "com.ccswap.menubar"
 AUTO_LABEL = "com.ccswap.auto"
 HUB_LABEL = "com.ccswap.hub"
 GUARD_LABEL = "com.ccswap.guard"
+KEEPER_LABEL = "com.ccswap.keeper"
 
 # Label -> (subcommand args, launchd ProcessType). A menu bar owner is a UI process;
 # Background would have launchd apply throttled I/O and CPU bands to it. The
@@ -56,6 +57,7 @@ _SERVICES = {
     AUTO_LABEL: (("auto",), "Background"),
     HUB_LABEL: (("hub", "serve"), "Background"),
     GUARD_LABEL: (("guard", "serve"), "Standard"),
+    KEEPER_LABEL: (("keeper", "run"), "Background"),
 }
 
 # launchd's default PATH is /usr/bin:/bin:/usr/sbin:/sbin, which covers
@@ -167,10 +169,11 @@ def _path_env(program: list[str]) -> str:
 def _forwarded_env(label: str, env: Mapping[str, str]) -> dict[str, str]:
     """Allowlisted variables of ``env`` for the agent."""
     forwarded = {k: env[k] for k in _FORWARDED_ENV_KEYS if k in env}
-    if label in (AUTO_LABEL, HUB_LABEL, GUARD_LABEL):
-        # All three read the installing shell's Claude profile; the hub reads its
-        # Codex home too.
-        keys = _AUTO_FORWARDED_ENV_KEYS + (("CODEX_HOME",) if label == HUB_LABEL else ())
+    if label in (AUTO_LABEL, HUB_LABEL, GUARD_LABEL, KEEPER_LABEL):
+        # All of them use the installing shell's Claude profile; the hub and the
+        # keeper use its Codex home too, and the keeper its Grok home.
+        keys = _AUTO_FORWARDED_ENV_KEYS + (("CODEX_HOME",) if label in (HUB_LABEL, KEEPER_LABEL) else ())
+        keys += ("GROK_HOME",) if label == KEEPER_LABEL else ()
         # Inside `ccswap run` the config dir is a throwaway profile under
         # <backup>/sessions/ (Codex: <backup>/codex/sessions/), which a login
         # service must not pin itself to.
