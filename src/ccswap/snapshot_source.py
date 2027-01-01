@@ -164,6 +164,15 @@ def account_identity(acc: AccountSnapshot) -> tuple[str, str, str]:
     return (acc.email, acc.org_uuid, acc.kind)
 
 
+def unstamped(snap: AccountsSnapshot) -> AccountsSnapshot:
+    """``snap`` without the marks of when it was read: equal for two passes that
+    found the same accounts and readings."""
+    return replace(snap, taken_at=0.0, accounts=tuple(
+        replace(acc, usage=replace(acc.usage, age_s=None, last_attempt_at=None))
+        for acc in snap.accounts
+    ))
+
+
 def aged(acc: AccountSnapshot, now: float) -> AccountSnapshot:
     """``acc`` with its reading's age as of ``now``, for a view drawn after the
     snapshot was taken."""

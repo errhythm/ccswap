@@ -45,9 +45,10 @@ from ccswap.settings import (
     parse_window_selection,
     weekly_cap_map,
 )
-from ccswap.tui import data
+from ccswap.snapshot_source import aged
+from ccswap.tui import data, overview
 from ccswap.tui.modals import ConfirmModal
-from ccswap.tui.overview import HeaderBar, spend_text
+from ccswap.tui.overview import HeaderBar, spend_text, update_static
 from ccswap.quota_display import QuotaDirection, QuotaDisplay
 from ccswap.tui.theme import Palette
 from ccswap.tui.widgets import AccountsPanel, CswapFooter
@@ -57,6 +58,9 @@ if TYPE_CHECKING:
 
 STRATEGIES = ("best", "consume-first")
 _STRATEGY_LABELS = {"best": mark("Best"), "consume-first": mark("Consume first")}
+
+# How long the event log gathers routine events before it writes them.
+LOG_DELAY_S = 0.3
 
 _EVENT_ROLES = {
     "switch": "accent",
@@ -141,6 +145,7 @@ class AutoScreen(Screen):
         # Notes and events, so toggling the mask can redraw the log. The
         # engine does not keep a transcript of its own.
         self._log_items: list[tuple[str, str | AutoSwitchEvent]] = []
+        self._log_unwritten = 0  # how many of them, at the end, wait for the timer
 
     def compose(self) -> ComposeResult:
         yield HeaderBar(tab=self.provider)
@@ -178,6 +183,8 @@ class AutoScreen(Screen):
         self.watch(self.app, "theme", self._on_theme_change)
         self.watch(self.app, "mask_accounts", self._on_display_change)
         self.watch(self.app, "quota_display", self._on_display_change, init=False)
+        # A limit resets and a reading ages without a new snapshot.
+        self.set_interval(30.0, lambda: self._on_snapshots(self.app.snapshots))
         # LIVE only for `ccswap tui --auto`: the flag is the consent, for that
         # launch alone. Every later visit from the menu asks again.
         self._start_engine(dry_run=not self._start_live)
@@ -427,7 +434,7 @@ class AutoScreen(Screen):
                 self.app.gettext("   ↑↓ category · ←→ ±1% · enter done"),
                 style=palette.muted,
             )
-        self.query_one("#auto-summary", Static).update(text)
+        update_static(self.query_one("#auto-summary", Static), text)
 
     # -- strategy (#587) ------------------------------------------------------
 
@@ -494,11 +501,22 @@ class AutoScreen(Screen):
         if not self.is_attached:
             return
         self._log_items.append(("event", event))
-        self._write_log_item(("event", event))
+        # A write lays out the whole screen, and an ordinary tick sends two events.
+        if not self._log_unwritten:
+            self.set_timer(LOG_DELAY_S, self._write_log_events)
+        self._log_unwritten += 1
+        if event.kind not in _QUIET_KINDS:
+            self._write_log_events()
         if event.kind == "switch":
             self.app.request_refresh(self.provider)
 
+    def _write_log_events(self) -> None:
+        waiting, self._log_unwritten = self._log_unwritten, 0
+        for item in self._log_items[len(self._log_items) - waiting:]:
+            self._write_log_item(item)
+
     def _log_note(self, note: str) -> None:
+        self._write_log_events()  # keep the order
         item: tuple[str, str | AutoSwitchEvent] = ("note", note)
         self._log_items.append(item)
         self._write_log_item(item)
@@ -519,6 +537,7 @@ class AutoScreen(Screen):
         if not self.is_mounted:
             return
         log = self.query_one("#event-log", RichLog)
+        self._log_unwritten = 0
         log.clear()
         for item in self._log_items:
             self._write_log_item(item)
@@ -581,8 +600,9 @@ class AutoScreen(Screen):
     def _on_snapshot(self, snap: AccountsSnapshot | None) -> None:
         if snap is None:
             return
-        self.query_one("#candidates", Static).update(
-            self._candidates_text(snap, active_number=snap.active_number)
+        update_static(
+            self.query_one("#candidates", Static),
+            self._candidates_text(snap, active_number=snap.active_number),
         )
 
     def _on_snapshots(self, snapshots: dict[str, AccountsSnapshot | None]) -> None:
@@ -635,7 +655,7 @@ class AutoScreen(Screen):
                 )
                 key = 998.0
             elif pct is None:
-                spend = spend_text(acc, palette, self.app.quota_display)
+                spend = spend_text(aged(acc, overview.clock()), palette, self.app.quota_display)
                 if spend:
                     entry.append("  ").append(spend)
                 else:

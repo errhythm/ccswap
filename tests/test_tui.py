@@ -459,6 +459,14 @@ async def setting_step(pilot, action_id: str, key: str = "right") -> None:
     await pilot.pause()
 
 
+async def until(pilot, condition) -> None:
+    """Wait for ``condition``: on a slow runner a pause can end before the app is done."""
+    deadline = time.monotonic() + 10.0
+    while not condition():
+        assert time.monotonic() < deadline, "the condition did not come true"
+        await pilot.pause(0.02)
+
+
 async def footer_after(pilot) -> list[str]:
     """Footer labels once the footer has recomposed (slow on Windows CI)."""
     for _ in range(50):
@@ -784,8 +792,9 @@ class TestSnapshotSource:
         config.write_text(json.dumps(
             {"oauthAccount": {"emailAddress": "a@example.com"}, "numStartups": 12}))
         assert not source.due()
+        # Another length: two writes in one tick of a coarse clock share their mtime.
         config.write_text(json.dumps(
-            {"oauthAccount": {"emailAddress": "b@example.com"}, "numStartups": 12}))
+            {"oauthAccount": {"emailAddress": "other@example.com"}, "numStartups": 12}))
         assert source.due()
         source.take()
         assert not source.due()
@@ -2657,6 +2666,40 @@ class TestWatchScreen:
             await settle(pilot)
             assert len(fake.fetch_sets) == passes + 1
 
+    async def test_a_pass_that_found_nothing_new_draws_nothing(self, tmp_path, monkeypatch):
+        from ccswap.tui import overview
+
+        def account(pct):
+            return make_account(1, active=True, entry=make_usage_at(1000.0, pct=pct))
+
+        now = [1300.0]
+        monkeypatch.setattr(overview, "clock", lambda: now[0])
+        fake = FakeSwitcher([account(10.0)], tmp_path)
+        app = make_app(fake, manual_poll=True)
+        async with app.run_test(size=(140, 40)) as pilot:
+            await settle(pilot)
+            published, drawn = [], []
+            app.watch(app, "snapshots", lambda snaps: published.append(snaps), init=False)
+            panel = app.screen.query_one("#accounts-panel")
+            claude = panel.query_one("#panel-claude", overview.ProviderPanel)
+            refresh = claude.refresh
+            monkeypatch.setattr(
+                claude, "refresh", lambda *a, **k: drawn.append(claude.text().plain) or refresh(*a, **k))
+            before = snap_of(app).taken_at
+            app.request_refresh("claude")
+            await settle(pilot)
+            assert snap_of(app).taken_at > before
+            assert published == [] and drawn == []
+            panel._sync(repaint=False)  # the panel's own timer, same minute
+            assert drawn == []
+            now[0] += 120.0
+            panel._sync(repaint=False)
+            assert len(drawn) == 1 and "7m ago" in drawn[0]
+            fake._accounts = [account(20.0)]
+            app.request_refresh("claude")
+            await settle(pilot)
+            assert len(published) == 1 and "20%" in drawn[-1]
+
     async def test_reading_age_moves_without_a_new_snapshot(self, tmp_path, monkeypatch):
         from ccswap.tui import overview
 
@@ -2798,11 +2841,11 @@ class TestAutoScreen:
             assert len(fake_engine.instances) == 1
             assert fake_engine.instances[0].dry_run is True
             assert app._store_only["claude"] is True
-            await settle(pilot)
-            # engine event reached the log via call_from_thread
+            # engine event reaches the log via call_from_thread, after LOG_DELAY_S
             from textual.widgets import RichLog
 
-            assert len(app.screen.query_one("#event-log", RichLog).lines) > 0
+            log = app.screen.query_one("#event-log", RichLog)
+            await until(pilot, lambda: len(log.lines) > 0)
 
     async def test_an_engine_refused_by_another_shows_stopped(
         self, tmp_path, fake_engine, monkeypatch
@@ -3175,6 +3218,51 @@ class TestAutoScreen:
             assert "user3@example.com" in rows[0] and "$$" not in rows[0]
             assert rows[1].endswith("user2@example.com  $$ 95%")
 
+    async def test_candidates_follow_the_clock_without_a_new_snapshot(
+        self, tmp_path, fake_engine, monkeypatch
+    ):
+        from textual.widgets import Static
+
+        from ccswap.tui import autoview, overview
+
+        now, passed = [1000.0], []
+        monkeypatch.setattr(overview, "clock", lambda: now[0])
+        monkeypatch.setattr(
+            autoview, "window_reset_passed", lambda window: window in passed)
+        interval = autoview.AutoScreen.set_interval
+        monkeypatch.setattr(
+            autoview.AutoScreen, "set_interval",
+            lambda self, seconds, *a, **k: interval(self, min(seconds, 0.05), *a, **k))
+        limit = {"pct": 90.0, "resets_at": _iso_in(7200)}
+        spend = {"used": 95.0, "limit": 100.0, "pct": 95.0, "currency": "USD"}
+        fake = FakeSwitcher(
+            [
+                make_account(1, active=True),
+                make_account(2, entry=UsageEntry(
+                    last_good={"five_hour": limit}, fetched_at=1000.0, age_s=0.0)),
+                make_account(3, entry=UsageEntry(
+                    last_good={"spend": spend}, fetched_at=1000.0, age_s=0.0)),
+            ],
+            tmp_path,
+        )
+        app = make_app(fake, manual_poll=True)
+        async with app.run_test(size=(100, 40)) as pilot:
+            await self._open(pilot)
+            await settle(pilot)
+            published = []
+            app.watch(app, "snapshots", lambda _s: published.append(1), init=False)
+
+            def drawn():
+                return app.screen.query_one("#candidates", Static).content
+
+            assert "user2@example.com   90%" in drawn().plain
+            assert not any("dim" in str(span.style) for span in drawn().spans)
+            passed.append(limit)
+            await until(pilot, lambda: "user2@example.com  usage unknown" in drawn().plain)
+            now[0] += 600.0  # the spend figure is now too old to trust: dimmed
+            await until(pilot, lambda: any("dim" in str(span.style) for span in drawn().spans))
+            assert published == []
+
     async def test_candidates_ranked_by_headroom(self, tmp_path, fake_engine):
         fake = FakeSwitcher(
             [
@@ -3460,6 +3548,79 @@ class TestMaskToggle:
             assert not any("plain@example.com" in label for label in labels)
             assert "Mask on" in footer_labels(app.screen)
 
+    async def test_events_of_one_tick_reach_the_log_together(self, tmp_path, fake_engine, monkeypatch):
+        from textual.widgets import RichLog
+
+        from ccswap.autoswitch import ErrorEvent, NoSwitchEvent
+        from ccswap.tui import autoview
+
+        monkeypatch.setattr(autoview, "LOG_DELAY_S", 0.05)
+        app = make_app(FakeSwitcher([make_account(1, active=True)], tmp_path), manual_poll=True)
+        async with app.run_test(size=(120, 36)) as pilot:
+            await settle(pilot)
+            app.open_auto("claude")
+            await settle(pilot)
+            screen = app.screen
+            log = screen.query_one("#event-log", RichLog)
+            await until(pilot, lambda: log.lines and not screen._log_unwritten)
+            before, writes = len(log.lines), []
+            write = screen._write_log_events
+            monkeypatch.setattr(screen, "_write_log_events", lambda: writes.append(1) or write())
+            screen._on_engine_event(NoSwitchEvent(reason="first"))
+            screen._on_engine_event(NoSwitchEvent(reason="second"))
+            assert len(log.lines) == before
+            await until(pilot, lambda: len(log.lines) >= before + 2)
+            assert writes == [1]
+            lines = [strip.text for strip in log.lines[before:]]
+            assert len(lines) == 2 and "first" in lines[0] and "second" in lines[1]
+            screen._on_engine_event(NoSwitchEvent(reason="routine"))
+            screen._on_engine_event(ErrorEvent(message="failure", transient=True))
+            lines = [strip.text for strip in log.lines[before + 2:]]  # an error does not wait
+            assert len(lines) == 2 and "routine" in lines[0] and "failure" in lines[1]
+            # A note, and a redraw of the log, leave no event out and none twice.
+            screen._on_engine_event(NoSwitchEvent(reason="third"))
+            screen._log_note("note")
+            screen._on_engine_event(NoSwitchEvent(reason="fourth"))
+            screen._repaint_log()
+            await pilot.pause(0.2)
+            text = "\n".join(strip.text for strip in log.lines)
+            assert [text.count(word) for word in ("first", "second", "third", "note", "fourth")] == [1] * 5
+            assert text.index("third") < text.index("note") < text.index("fourth")
+
+    async def test_text_of_the_same_height_is_painted_without_a_layout(self, tmp_path, monkeypatch):
+        from ccswap.tui import overview
+
+        now = [1300.0]
+        monkeypatch.setattr(overview, "clock", lambda: now[0])
+        fake = FakeSwitcher(
+            [make_account(1, active=True, entry=make_usage_at(1000.0, pct=10.0))], tmp_path)
+        app = make_app(fake, manual_poll=True)
+        async with app.run_test(size=(140, 40)) as pilot:
+            await settle(pilot)
+            layouts = []
+            layout = app.screen._refresh_layout
+            monkeypatch.setattr(
+                app.screen, "_refresh_layout", lambda *a, **k: layouts.append(1) or layout(*a, **k))
+            panel = app.screen.query_one("#accounts-panel")
+
+            def drawn():
+                return "\n".join(
+                    "".join(s.text for s in strip) for strip in app.screen._compositor.render_strips())
+
+            for age in range(7, 27):  # the first ones can meet the last layouts of the start
+                now[0] = 1000.0 + 60.0 * age
+                layouts.clear()
+                panel._sync(repaint=False)
+                await pilot.pause(0.1)
+                assert f"{age}m ago" in drawn()
+                if not layouts:
+                    break
+            assert layouts == []
+            fake._accounts.append(make_account(2, entry=make_usage_at(1000.0, pct=20.0)))
+            app.request_refresh("claude")
+            await settle(pilot)
+            assert layouts and "20%" in drawn()
+
     async def test_auto_view_follows_the_footer_toggle(self, tmp_path, fake_engine):
         app = make_app(
             FakeSwitcher(
@@ -3479,8 +3640,7 @@ class TestMaskToggle:
             from ccswap.autoswitch import QuarantineEvent
 
             await pilot.press("m")
-            await pilot.pause()
-            assert "Mask on" in footer_labels(app.screen)
+            await until(pilot, lambda: "Mask on" in footer_labels(app.screen))
             plain = app.screen.query_one("#candidates", Static).render().plain
             summary = app.screen.query_one("#auto-summary", Static).render().plain
             assert "other@acme.com" not in plain
@@ -3496,10 +3656,9 @@ class TestMaskToggle:
             assert "other@acme.com" not in logged
             assert "o•••r@a•••.com" in logged
             await pilot.press("m")
-            await pilot.pause()
+            await until(pilot, lambda: "Mask off" in footer_labels(app.screen))
             logged = "\n".join(strip.text for strip in log.lines)
             plain = app.screen.query_one("#candidates", Static).render().plain
-            assert "Mask off" in footer_labels(app.screen)
             assert "other@acme.com" in plain
             assert "other@acme.com" in logged
 

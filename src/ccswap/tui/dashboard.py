@@ -139,6 +139,10 @@ class DashboardScreen(ViewTabs, Screen):
         yield CyclingListView(id="menu")
         yield CswapFooter()
 
+    def on_screen_resume(self) -> None:
+        for sidebar in self.query(Sidebar):
+            sidebar.update_panels()
+
     def on_resize(self) -> None:
         # The -wide class (and the sidebar with it) follows the same resize.
         self.call_after_refresh(self.query_one(Sidebar).update_panels)

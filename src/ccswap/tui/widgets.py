@@ -6,6 +6,7 @@ this module keeps the credit/allowance wording it shares.
 
 from __future__ import annotations
 
+from functools import partial
 from typing import TYPE_CHECKING, Callable
 
 from rich.text import Text
@@ -18,7 +19,7 @@ from ccswap.models import AccountSnapshot
 from ccswap.snapshot_source import aged
 from ccswap.tui import data
 from ccswap.tui.data import PROVIDER_LABELS, PROVIDERS
-from ccswap.tui.overview import ProviderPanel, account_block
+from ccswap.tui.overview import DrawnText, ProviderPanel, account_block, update_static
 from ccswap.tui.theme import Palette
 
 if TYPE_CHECKING:
@@ -155,19 +156,21 @@ class AccountsPanel(VerticalScroll, can_focus=False):
         self.call_after_refresh(self._sync)
 
     def on_mount(self) -> None:
-        self.watch(self.app, "snapshots", lambda _snap: self._sync())
+        self.watch(self.app, "snapshots", lambda _snap: self._sync(repaint=False))
         self.watch(self.app, "theme", lambda _t: self._sync())
         self.watch(self.app, "mask_accounts", lambda _on: self._sync())
         self.watch(self.app, "quota_display", lambda _: self.refresh(layout=True), init=False)
-        self.set_interval(30.0, self._sync)
+        self.set_interval(30.0, partial(self._sync, repaint=False))
 
     def refresh(self, *args, **kwargs):  # noqa: D102 - repaint the panels too
         if self.is_mounted:
             for panel in self.query(ProviderPanel):
-                panel.refresh(layout=True)
+                panel.refresh(layout=kwargs.get("layout", True))
         return super().refresh(*args, **kwargs)
 
-    def _sync(self) -> None:
+    def _sync(self, *, repaint: bool = True) -> None:
+        """Bring the panels up to date; without ``repaint``, draw them again only
+        when the text of one changed."""
         app: "CswapApp" = self.app  # type: ignore[assignment]
         providers = (self._provider,) if self._provider is not None else tuple(PROVIDERS)
         for panel in self.query(ProviderPanel):
@@ -181,12 +184,19 @@ class AccountsPanel(VerticalScroll, can_focus=False):
             for p in providers
         )
         empty.display = none
-        empty.update(
+        update_static(
+            empty,
             empty_state(providers, Palette.from_theme(app.current_theme), app.gettext)
             if none
-            else ""
+            else "",
         )
-        self.refresh(layout=True)
+        if repaint:
+            self.refresh(layout=True)
+            return
+        shown = [(p, p._drawn) for p in self.query(ProviderPanel) if p.display]
+        changed = [(p, drawn) for p, drawn in shown if p.changed()]
+        if changed:
+            self.refresh(layout=not all(p.fits(drawn) for p, drawn in changed))
 
     def render_text(self) -> Text:
         """Every shown panel's title and content as one Text (tests, logs)."""
@@ -204,7 +214,7 @@ class AccountsPanel(VerticalScroll, can_focus=False):
         return text
 
 
-class AccountCard(Static):
+class AccountCard(DrawnText):
     """One account rendered full-size (the switch and watch lists)."""
 
     def __init__(
@@ -223,17 +233,17 @@ class AccountCard(Static):
 
     def set_account(self, acc: AccountSnapshot) -> None:
         self._acc = acc
-        self.refresh(layout=True)
+        self.refresh_if_changed()
 
     def on_mount(self) -> None:
         self.watch(self.app, "mask_accounts", lambda _on: self.refresh(layout=True))
         self.watch(self.app, "quota_display", lambda _: self.refresh(layout=True), init=False)
-        self.set_interval(30.0, lambda: self.refresh(layout=True))
+        self.set_interval(30.0, self.refresh_if_changed)
 
     def on_resize(self) -> None:
         self.call_after_refresh(self.refresh, layout=True)  # see AccountsPanel
 
-    def render(self) -> Text:
+    def text(self) -> Text:
         item = self.parent
         highlighted = isinstance(item, ListItem) and item.highlighted
         now = overview_clock()
