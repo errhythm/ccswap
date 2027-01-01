@@ -580,10 +580,13 @@ def block_real_codex_daemon(request, monkeypatch):
     ``is_codex_running``, which tests patch. ``@pytest.mark.real_codex_daemon``
     opts out for tests that mock the subprocess calls themselves.
     """
-    if request.node.get_closest_marker("real_codex_daemon"):
-        return
     from ccswap import codex_daemon
 
+    # Even those must not leave a detached process behind.
+    if not request.node.get_closest_marker("real_codex_watcher"):
+        monkeypatch.setattr(codex_daemon, "spawn_watcher", lambda codex_home, state_dir: None)
+    if request.node.get_closest_marker("real_codex_daemon"):
+        return
     monkeypatch.setattr(
         codex_daemon, "reload_after_switch",
         lambda codex_home=None, state_dir=None: codex_daemon.NOT_RUNNING,

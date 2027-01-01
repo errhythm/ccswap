@@ -1716,6 +1716,31 @@ class TestAutoCommand:
         assert codex_engines[0].settings is self.FakeEngine.instances[0].settings
         assert "Codex: no switch: below-threshold" in capsys.readouterr().out
 
+    @pytest.mark.parametrize("flags,watches", [
+        (["--codex"], 1), (["--codex", "--dry-run"], 0), (["--no-codex"], 0),
+    ])
+    def test_once_leaves_a_codex_session_watcher(self, temp_home, monkeypatch, flags, watches):
+        spawned = []
+        monkeypatch.setattr(cli, "_spawn_codex_reload_retry", lambda: spawned.append(1))
+        self._run_with_side_engines(["--once", *flags], temp_home)
+        assert len(spawned) == watches
+
+    @pytest.mark.parametrize("flags,watches", [([], 1), (["--dry-run"], 0)])
+    def test_codex_auto_once_leaves_a_session_watcher(
+        self, temp_home, monkeypatch, flags, watches
+    ):
+        from ccswap.autoswitch import TickOutcome
+
+        spawned = []
+        monkeypatch.setattr(cli, "_spawn_codex_reload_retry", lambda: spawned.append(1))
+        with patch.object(cli, "CodexAccountSwitcher") as switcher, \
+             patch("ccswap.codex_autoswitch.CodexAutoSwitchEngine") as engine, \
+             patch.object(cli, "_claim_or_exit"), pytest.raises(SystemExit):
+            switcher.return_value.backup_dir = temp_home
+            engine.return_value.tick.return_value = TickOutcome.SWITCHED
+            cli._codex_command(["auto", "--once", *flags])
+        assert len(spawned) == watches
+
     def test_codex_setting_enables_it_beside_antigravity_and_tags_json(
         self, temp_home, capsys
     ):

@@ -262,6 +262,7 @@ class MenuBarController:
         self._update_checked: float | None = None  # monotonic
         self._update_dirty = False
         self._daemon_retried: float | None = None  # monotonic
+        self._daemon_blockers: list[int] = []  # Codex sessions a reload waits for
         self._daemon_retrying = False
         self._restart_asked = False  # set from a signal handler; see request_restart()
         for pid, spec in providers.items():
@@ -856,39 +857,53 @@ class MenuBarController:
         self._track(self._spawn(self._reload_codex_daemon, sw, title))
 
     def _reload_codex_daemon(self, sw, title: str) -> None:  # worker thread
-        from ccswap.codex_daemon import UNKNOWN, reload_after_switch
+        from ccswap.codex_daemon import UNKNOWN, blocking_sessions, reload_after_switch
 
+        backup = getattr(sw, "backup_dir", None)
         try:
-            daemon = reload_after_switch(sw.codex_home, getattr(sw, "backup_dir", None))
+            daemon = reload_after_switch(sw.codex_home, backup)
+            if backup is not None:
+                self._daemon_blockers = blocking_sessions(sw.codex_home, backup)
         except Exception:  # never let a worker die silently
             daemon = UNKNOWN
         self.notify(APP, title, _restart_note(self.providers["codex"], daemon))
 
     def _maybe_retry_daemon_reload(self) -> None:
-        """Main thread: now and then, finish a Codex server reload that a running
-        session blocked. A running Codex auto-switch engine does this itself."""
+        """Main thread: finish a Codex server reload that a running session
+        blocked, as soon as that session exits and otherwise now and then. A
+        running Codex auto-switch engine does this itself."""
+        from ccswap.codex_daemon import process_alive
+
         state = self.states.get("codex")
         if state is None or state.switcher is None or state.engine is not None:
             return
         if self._daemon_retrying:
             return
         now = time.monotonic()
-        if self._daemon_retried is not None and now - self._daemon_retried < DAEMON_RETRY_S:
+        exited = bool(self._daemon_blockers) and not any(
+            process_alive(pid) for pid in self._daemon_blockers)
+        if (not exited and self._daemon_retried is not None
+                and now - self._daemon_retried < DAEMON_RETRY_S):
             return
+        self._daemon_blockers = []
         self._daemon_retried = now
         self._daemon_retrying = True
         try:
-            self._track(self._spawn(self._retry_daemon_reload, state.switcher))
+            self._track(self._spawn(self._retry_daemon_reload, state.switcher, exited))
         except Exception:  # no worker: don't block every later retry
             self._daemon_retrying = False
             self._logger.debug("Codex server reload retry not started", exc_info=True)
 
-    def _retry_daemon_reload(self, sw) -> None:  # worker thread
-        from ccswap.codex_daemon import retry_pending
+    def _retry_daemon_reload(self, sw, exited: bool = False) -> None:  # worker thread
+        from ccswap.codex_daemon import blocking_sessions, retry_after_exit, retry_pending
 
         try:
             backup = getattr(sw, "backup_dir", None)
-            outcome = None if backup is None else retry_pending(sw.codex_home, backup)
+            if backup is None:
+                return
+            retry = retry_after_exit if exited else retry_pending
+            outcome = retry(sw.codex_home, backup)
+            self._daemon_blockers = blocking_sessions(sw.codex_home, backup)
             if outcome is not None:
                 self.notify(APP, "Codex background server",
                             _restart_note(self.providers["codex"], outcome))

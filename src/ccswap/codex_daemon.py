@@ -15,9 +15,11 @@ unseen, so it is left alone. Whatever cannot be told counts as "a session is
 running": the restart is skipped and the hint says how to do it by hand.
 
 A restart skipped for running sessions is remembered in ccswap's folder and
-retried by :func:`retry_pending` (autoswitch, the menu bar) once they are
-gone, unless the server was restarted some other way meanwhile. ``ccswap codex
-resume`` finishes it before launching Codex (:func:`prepare_launch`).
+retried by :func:`retry_pending` as soon as they are gone, unless the server
+was restarted some other way meanwhile. Who watches for that: the auto-switch
+engine and the menu bar for their own switches, and after any other switch a
+small detached process (:func:`spawn_watcher`). ``ccswap codex resume``
+finishes it before launching Codex (:func:`prepare_launch`).
 
 Platforms: macOS and Linux (``pgrep``, ``ps`` and ``lsof`` must be present).
 On Windows the outcome is always "unknown" and the restart is left to the user.
@@ -45,6 +47,7 @@ import shutil
 import subprocess
 import sys
 import time
+from collections.abc import Callable
 from pathlib import Path
 
 from ccswap import spawn
@@ -84,6 +87,20 @@ _LAUNCH_LOCK_WAIT_S = 30  # a launch lets a restart already under way finish
 _LAUNCH_RETRIES = 4
 _LAUNCH_RETRY_S = 0.5
 _PENDING_MAX_AGE_S = 24 * 3600  # give up on a retry nobody could finish
+
+# While a reload waits for Codex sessions to end, how often to look whether
+# they have (one syscall per session and one file read), and how often to list
+# them afresh in case a pid was reused.
+SESSION_EXIT_POLL_S = 0.25
+SESSION_RELIST_S = 60
+# Once they have, how often to try again if the reload is still blocked: the
+# server may take a moment to drop their connection.
+EXIT_RETRIES = 3
+EXIT_RETRY_S = 1.0
+# After that something unseen holds it (another app on the server's socket).
+BLOCKED_RETRY_S = 30
+_WATCH_LOCK_FILENAME = ".codex-daemon-watch.lock"
+_WATCH_LOCK_WAIT_S = 2  # outlasts a watcher that is just finishing
 
 
 def _control_socket(codex_home: Path) -> Path:
@@ -699,3 +716,98 @@ def retry_pending(codex_home: Path, state_dir: Path, *, wait_s: float = 0) -> st
     finally:
         if lock is not None:
             lock.release()
+
+
+def watch_pending(
+    codex_home: Path, state_dir: Path, *,
+    wait: Callable[[float], object], retry: Callable[[], object],
+) -> None:
+    """Call ``retry`` as soon as the sessions blocking a skipped reload exit,
+    until nothing is pending: people quit Codex and resume it within seconds.
+
+    ``wait(seconds)`` sleeps, and returns true to stop watching.
+    """
+    retries = EXIT_RETRIES
+    while read_pending(state_dir, codex_home) is not None:
+        sessions = session_pids()
+        if sessions:
+            retries = EXIT_RETRIES
+            relist = time.monotonic() + SESSION_RELIST_S
+            while sessions and time.monotonic() < relist:
+                if wait(SESSION_EXIT_POLL_S) or read_pending(state_dir, codex_home) is None:
+                    return
+                sessions = [pid for pid in sessions if process_alive(pid)]
+            if sessions:
+                continue
+        elif sessions is not None and retries:
+            retries -= 1
+            if wait(EXIT_RETRY_S):
+                return
+        elif wait(BLOCKED_RETRY_S):
+            return
+        retry()
+
+
+def blocking_sessions(codex_home: Path, state_dir: Path) -> list[int]:
+    """The sessions a skipped reload is waiting for; empty when none is
+    waiting or they can't be listed."""
+    if read_pending(state_dir, codex_home) is None:
+        return []
+    return session_pids() or []
+
+
+def retry_after_exit(codex_home: Path, state_dir: Path) -> str | None:
+    """:func:`retry_pending` for sessions that exited just now, allowing the
+    server a few seconds to drop their connections."""
+    outcome = retry_pending(codex_home, state_dir)
+    for _ in range(EXIT_RETRIES):
+        if (outcome is not None or read_pending(state_dir, codex_home) is None
+                or session_pids() != []):
+            break
+        time.sleep(EXIT_RETRY_S)
+        outcome = retry_pending(codex_home, state_dir)
+    return outcome
+
+
+def spawn_watcher(codex_home: Path, state_dir: Path) -> None:
+    """Finish a skipped reload from a detached process, so it needs no ccswap
+    window, menu bar or auto-switch open. Does nothing when none is waiting.
+    Never raises: the switch it follows is already written."""
+    if sys.platform == "win32":
+        return  # session_pids can't tell sessions apart there, so no restart
+    try:
+        if read_pending(state_dir, codex_home) is None:
+            return
+        subprocess.Popen(
+            # -P: never import from the user's cwd (a stray json.py would run)
+            [sys.executable, "-P", "-c",
+             "from ccswap.codex_daemon import _watcher_main; _watcher_main()",
+             _home_key(codex_home), str(Path(state_dir).resolve())],
+            cwd=state_dir,
+            stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+            start_new_session=True,  # outlives this command and its terminal
+        )
+    except Exception:
+        logger.debug("Codex session watcher not started", exc_info=True)
+
+
+def _watcher_main() -> None:
+    """Entry point of the detached process."""
+    finish_pending(Path(sys.argv[1]), Path(sys.argv[2]))
+
+
+def finish_pending(codex_home: Path, state_dir: Path) -> None:
+    """Wait for the blocking sessions to exit and finish the reload. One
+    process does this at a time; it also picks up reloads queued meanwhile.
+    Ends when nothing is pending, at the latest when the marker expires."""
+    from ccswap.locking import FileLock
+
+    # Its own lock: holding the reload lock while waiting would block switches.
+    lock = FileLock(Path(state_dir) / _WATCH_LOCK_FILENAME)
+    if not lock.acquire(timeout=_WATCH_LOCK_WAIT_S):
+        return
+    try:
+        watch_pending(codex_home, state_dir, wait=time.sleep,
+                      retry=lambda: retry_pending(codex_home, state_dir))
+    finally:
+        lock.release()

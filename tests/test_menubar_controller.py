@@ -390,6 +390,37 @@ def test_skipped_codex_reload_is_retried_now_and_then(env, monkeypatch):
     assert len(retries) == 2
 
 
+def test_codex_reload_is_retried_as_soon_as_the_blocking_session_exits(env, monkeypatch):
+    from ccswap import codex_daemon as cd
+
+    ctl, sw = env.ctl, env.sw["codex"]
+    sw.codex_home, sw.backup_dir = env.root / "codex-home", env.root
+    ctl.states["codex"].engine = None
+    monkeypatch.setattr(mc, "_restart_note", lambda spec, daemon=None: f"{spec.id}:{daemon}")
+    monkeypatch.setattr(mc.time, "monotonic", lambda: 1000.0)  # never a minute later
+    monkeypatch.setattr(cd, "reload_after_switch", lambda home, state=None: cd.SKIPPED_SESSIONS)
+    blockers, alive, retries = [500], [True], []
+    monkeypatch.setattr(cd, "blocking_sessions", lambda home, state: list(blockers))
+    monkeypatch.setattr(cd, "process_alive", lambda pid: alive[0])
+    monkeypatch.setattr(cd, "retry_pending", lambda home, state: None)
+
+    def after_exit(home, state):
+        retries.append(1)
+        blockers.clear()
+        return cd.RESTARTED
+
+    monkeypatch.setattr(cd, "retry_after_exit", after_exit)
+    ctl._maybe_retry_daemon_reload()
+    ctl._reload_codex_daemon(sw, "Codex account switched")
+    ctl._maybe_retry_daemon_reload()
+    assert retries == []  # still open
+    alive[0] = False
+    ctl._maybe_retry_daemon_reload()
+    ctl._maybe_retry_daemon_reload()
+    assert retries == [1]
+    assert env.notes[-1] == ("ccswap", "Codex background server", "codex:restarted")
+
+
 def test_codex_retry_that_cannot_start_does_not_block_later_ones(env):
     ctl, sw = env.ctl, env.sw["codex"]
     sw.codex_home, sw.backup_dir = env.root / "codex-home", env.root
