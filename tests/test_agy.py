@@ -401,6 +401,7 @@ def test_inactive_refresh_persists_even_on_usage_failure(provider, monkeypatch, 
         assert env["USERPROFILE"] == env["HOME"]
         assert "ANTIGRAVITY_API_KEY" not in env
         assert env["SSH_TTY"] == "/dev/ccswap-usage"
+        assert env["AGY_CLI_DISABLE_AUTO_UPDATE"] == "true"  # or each call starts an updater
         assert 0 < kwargs["timeout"] <= 45
         assert kwargs["stdin"] == subprocess.DEVNULL
         home = Path(env["HOME"])

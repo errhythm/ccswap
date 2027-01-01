@@ -738,6 +738,10 @@ class AgyAccountSwitcher:
             self._write(auth_path, credential.document)
             env = {key: os.environ[key] for key in ("PATH", "LANG", "LC_ALL", "SYSTEMROOT", "WINDIR", "TMPDIR") if key in os.environ}
             env.update(HOME=str(home), USERPROFILE=str(home), SSH_TTY="/dev/ccswap-usage")
+            # In a fresh home agy thinks it never checked for updates, and its
+            # updater's lock is in that home too: every call would start another
+            # full download. Older agy versions accept only "true".
+            env["AGY_CLI_DISABLE_AUTO_UPDATE"] = "true"
             if deadline <= time.monotonic():
                 raise _UsageSkipped
             # The child may rotate its refresh token before returning or crashing.
