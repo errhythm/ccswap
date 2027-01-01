@@ -40,23 +40,23 @@ class _RegistryIds(Sequence):
     """Live view of the provider registry's ids, in display order."""
 
     def __getitem__(self, index):
-        return tuple(registry.PROVIDERS)[index]
+        return tuple(registry.dashboard_providers())[index]
 
     def __len__(self) -> int:
-        return len(registry.PROVIDERS)
+        return len(registry.dashboard_providers())
 
 
 class _RegistryLabels(Mapping):
     """Live id -> label view of the provider registry."""
 
     def __getitem__(self, key: str) -> str:
-        return registry.PROVIDERS[key].label
+        return registry.dashboard_providers()[key].label
 
     def __iter__(self):
-        return iter(registry.PROVIDERS)
+        return iter(registry.dashboard_providers())
 
     def __len__(self) -> int:
-        return len(registry.PROVIDERS)
+        return len(registry.dashboard_providers())
 
 
 # Views, not copies: a provider registered later (or patched in a test) shows up.
@@ -65,7 +65,7 @@ PROVIDER_LABELS = _RegistryLabels()
 
 
 def capabilities(provider: str) -> registry.Capabilities:
-    return registry.get(provider).capabilities
+    return registry.dashboard_providers()[provider].capabilities
 
 
 def iter_accounts(

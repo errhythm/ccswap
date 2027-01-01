@@ -415,7 +415,7 @@ class _ViewChoices(Sequence):
     def __getitem__(self, index):
         from ccswap import providers
 
-        return ("combined", *providers.PROVIDERS)[index]
+        return ("combined", *providers.dashboard_providers())[index]
 
     def __len__(self) -> int:
         return len(self[:])

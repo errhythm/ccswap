@@ -99,7 +99,7 @@ class Palette:
 
     def provider(self, provider: str) -> str:
         """The provider's own colour (panel titles, tab marks, active dots)."""
-        return {"codex": self.codex, "agy": self.antigravity}.get(provider, self.accent)
+        return {"codex": self.codex, "agy": self.antigravity, "freehand": self.mark}.get(provider, self.accent)
 
 
 def _flatten(color: str, background: str | None) -> str:

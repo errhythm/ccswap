@@ -429,10 +429,12 @@ def _head(
         head.append("○ ", style=palette.dim)
     head.append(f"{acc.number}  ", style=palette.muted)
     name_at = head.cell_len
-    head.append(name_text(acc, palette, mask=mask, show_tag=show_tag))
+    head.append(name_text(acc, palette, mask=mask, show_tag=show_tag and provider != "freehand"))
     if tag:
         head.append(f"  {tag}", style=palette.muted)
     status = Text()
+    if provider == "freehand" and not acc.email:
+        head.append("(no email)", style=palette.muted)
     if acc.is_active:
         status.append("ACTIVE", style=f"bold {palette.provider(provider)}")
     if acc.disabled:
@@ -599,6 +601,15 @@ def _join(lines: list[Text], width: int) -> Text:
     return out
 
 
+def _activity_text(calls: int, inputs: int, outputs: int) -> str:
+    def tokens(n: int) -> str:
+        if n >= 1_000_000:
+            return f"{n / 1_000_000:.1f}M"
+        return f"{n / 1_000:.1f}k" if n >= 1_000 else str(n)
+
+    return f"{calls:,} call{'s' if calls != 1 else ''} · {tokens(inputs)} in · {tokens(outputs)} out"
+
+
 def account_block(
     acc: AccountSnapshot,
     provider: str,
@@ -643,6 +654,9 @@ def account_block(
     lines += _use_lines(acc, palette)
     if acc.usage.sentinel is not None:
         return _join(lines + _sentinel_lines(acc, palette, mode), width)
+    if provider == "freehand":
+        lines.append(_Whole("  ChatGPT plan limits · chatgpt.com/settings/usage", style=palette.muted))
+        return _join(lines, width)
     last_good = acc.usage.last_good
     windows = account_windows(last_good, now)
     groups = model_groups(last_good)
@@ -763,7 +777,7 @@ def compact_block(
     if not main and not spend and not sub and not money:
         reset_display = reset_credit_display(last_good, now)
         if not (reset_display and reset_display.urgent):
-            head.append("   usage unknown", style=palette.muted)
+            head.append("   ready" if provider == "freehand" else "   usage unknown", style=palette.muted)
     return _join([head] + extra + sub + money, width)
 
 
@@ -1002,6 +1016,12 @@ class ProviderPanel(DrawnText):
                     line.stylize(f"bold on {palette.cursor}")
                     block.append(line)
             text.append(block)
+        if self.provider == "freehand":
+            # Keep the profile total outside the selectable account rows.
+            activity = getattr(app.snapshots[self.provider], "activity", None)
+            if activity and activity.calls:
+                text.append("\n\n  Profile · sessions active in 7d · ", style=palette.muted)
+                text.append(_activity_text(activity.calls, activity.inputs, activity.outputs), style=palette.muted)
         self.rows = rows
         return text
 

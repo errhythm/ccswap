@@ -3400,6 +3400,12 @@ def _retry_codex_reload() -> None:
 
 
 def _main(argv: list[str]) -> None:
+    # Freehand owns these accounts. Skip unrelated provider setup and background work.
+    if argv[:1] == ["freehand"]:
+        from ccswap.freehand import main as freehand_main
+
+        sys.exit(freehand_main(argv[1:], _prog_name()))
+
     # Claude Code's statusLine command: local reads only, so it runs before
     # TLS setup, theme probing, and anything else that could print or block.
     if argv[:1] == ["statusline"]:
@@ -3508,6 +3514,7 @@ Commands:
   %(prog)s move <a> <slot>            assign an account to a slot (swaps if taken)
   %(prog)s codex <command>            manage Codex CLI accounts
   %(prog)s agy <command>              manage Antigravity accounts
+  %(prog)s freehand <command>         switch Freehand ChatGPT accounts in open sessions
   %(prog)s auto                       auto-switch when nearing rate limits
   %(prog)s burn [status|sync|...]     rank expiring peers and sync T3 default model
   %(prog)s hub install | serve | key  serve usage to T3 Code as a CLIProxyAPI hub

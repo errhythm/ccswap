@@ -30,7 +30,7 @@ if TYPE_CHECKING:
     from ccswap.tui.app import CswapApp
 
 # How each provider spells the CLI command that the palette mirrors.
-_CLI = {"claude": "ccswap", "codex": "ccswap codex", "agy": "ccswap agy"}
+_CLI = {"claude": "ccswap", "codex": "ccswap codex", "agy": "ccswap agy", "freehand": "ccswap freehand"}
 
 
 @dataclass(frozen=True)
@@ -120,7 +120,8 @@ def static_commands(app: "CswapApp") -> list[Command]:
             )
     for p in PROVIDERS:
         add(
-            tr("Add {provider} current login").format(provider=PROVIDER_LABELS[p]),
+            (tr("Sign in to Freehand") if p == "freehand" else
+             tr("Add {provider} current login").format(provider=PROVIDER_LABELS[p])),
             tr("Same as {cli} add").format(cli=_CLI.get(p, "ccswap")),
             partial(app.do_add_current, p),
         )
@@ -170,7 +171,7 @@ def account_commands(app: "CswapApp") -> list[Command]:
         name, caps, cli = PROVIDER_LABELS[p], capabilities(p), _CLI.get(p, "ccswap")
         for acc in snap.accounts:
             who = _who(app, acc)
-            if caps.switch and not acc.is_active and not acc.disabled:
+            if caps.switch and not acc.is_active and not acc.disabled and (p != "freehand" or acc.switchable):
                 out.append(Command(
                     tr("Switch {provider} to {number} · {email}").format(
                         provider=name, number=acc.number, email=who
@@ -185,6 +186,8 @@ def account_commands(app: "CswapApp") -> list[Command]:
                     tr("Same as {cli} {verb} {number}").format(cli=cli, verb=verb, number=acc.number),
                     partial(app.do_toggle_disabled, p, acc.number),
                 ))
+            if not caps.remove:
+                continue
             out.append(Command(
                 tr("Remove {provider} {number} · {email}…").format(
                     provider=name, number=acc.number, email=who
