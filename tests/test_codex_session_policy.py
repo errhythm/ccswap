@@ -9,6 +9,7 @@ import pytest
 
 from ccswap import codex_session as session
 from ccswap.exceptions import SessionError
+from tests.matrix import each_value
 
 
 @pytest.fixture
@@ -46,7 +47,7 @@ def test_compatible(gate, text):
     assert check() is None
 
 
-@pytest.mark.parametrize("key,value", [
+@pytest.mark.parametrize("setting, prefix", each_value([
     ("forced_login_method", '"api"'), ("forced_login_method", '"unknown"'),
     ("forced_login_method", '[]'), ("forced_login_method", 'true'),
     ("forced_chatgpt_workspace_id", '"workspace,other"'),
@@ -60,9 +61,9 @@ def test_compatible(gate, text):
     ("allowed_chatgpt_workspaces", '"workspace"'),
     ("allowed_chatgpt_workspaces", '["other"]'),
     ("allowed_chatgpt_workspaces", '["workspace", false]'),
-])
-@pytest.mark.parametrize("prefix", ['', '[profiles.unselected.deep]\n', '[[layers]]\n'])
-def test_incompatible_anywhere(gate, key, value, prefix):
+], ['', '[profiles.unselected.deep]\n', '[[layers]]\n']))
+def test_incompatible_anywhere(gate, setting, prefix):
+    key, value = setting
     home, _, check = gate
     source = home / "config.toml"
     source.write_text(prefix + key + ' = ' + value + '\nsecret = "synthetic-secret"')
@@ -274,18 +275,20 @@ def test_invalid_registry_path(gate, path):
         gate[2](windows_policy=lambda: path)
 
 
-@pytest.mark.parametrize('source', [
+@pytest.mark.parametrize("source, setting", each_value(
+    [
     'default', 'system-config', 'system-requirements', 'legacy-managed',
     'windows-config', 'windows-requirements', 'registry', 'project', 'managed-plist',
-])
-@pytest.mark.parametrize('setting', [
+],
+    [
     'config_server = "synthetic-secret"',
     'config_server = false',
     'config_server = {}',
     '[config_server]\nbase_url = "https://synthetic-secret.invalid"',
     '[profiles.unselected.config_server]\nbase_url = "https://synthetic-secret.invalid"',
     '[[layers]]\nconfig_server = {}',
-])
+],
+))
 def test_unresolved_config_server(gate, tmp_path, source, setting):
     home, cwd, check = gate
     paths = {

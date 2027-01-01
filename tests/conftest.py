@@ -5,8 +5,10 @@ from __future__ import annotations
 import atexit
 import gc
 import ipaddress
+import itertools
 import json
 import os
+import re
 import signal
 import socket
 import subprocess
@@ -18,6 +20,7 @@ from pathlib import Path
 from unittest.mock import patch
 
 import pytest
+from textual import _wait as _textual_wait
 
 from ccswap import macos_keychain as _macos_keychain
 from ccswap import oauth as _oauth
@@ -468,6 +471,27 @@ class _KeychainStore:
         self.data.pop((service, account), None)  # absent = no-op (rc 44)
 
 
+# Textual's Pilot waits for the process to go idle after every key and click, in
+# 20 ms steps. Shorter steps ask the same question sooner.
+_textual_wait.SLEEP_GRANULARITY = 1 / 200
+
+
+# pytest's numbered temp folders list the whole base folder to find the next
+# number. With several per test that made every test slower than the last: an
+# empty one took 60 ms by the thousandth. Counting here needs no listing.
+_scratch_numbers = itertools.count()
+
+
+def _scratch_dir(tmp_path_factory, name: str) -> Path:
+    return tmp_path_factory.mktemp(f"{name}-{next(_scratch_numbers)}", numbered=False)
+
+
+@pytest.fixture
+def tmp_path(request, tmp_path_factory) -> Path:
+    """pytest's ``tmp_path``, without its scan of every earlier test's folder."""
+    return _scratch_dir(tmp_path_factory, re.sub(r"\W", "_", request.node.name)[:30])
+
+
 @pytest.fixture(autouse=True)
 def _isolate_real_home(request, tmp_path_factory, monkeypatch):
     """Safety net: no test may read or write the developer's real ``$HOME``.
@@ -500,18 +524,17 @@ def _isolate_real_home(request, tmp_path_factory, monkeypatch):
     # The menu bar's wrapper .app lives in /Applications, outside $HOME, and
     # launch_agent.uninstall() deletes it: on a developer's Mac the real one
     # may be the very app drawing the menu bar while the suite runs.
-    monkeypatch.setattr(
-        "ccswap.app_bundle.APPLICATIONS_DIR",
-        tmp_path_factory.mktemp("isolated_applications"),
-    )
+    scratch = _scratch_dir(tmp_path_factory, "isolated")
+    (scratch / "applications").mkdir()
+    monkeypatch.setattr("ccswap.app_bundle.APPLICATIONS_DIR", scratch / "applications")
     # Frozen at import from the real backup root, so no $HOME redirect reaches it.
     monkeypatch.setattr(
         "ccswap.update_check.CACHE_PATH",
-        tmp_path_factory.mktemp("isolated_update_check") / "update_check.json",
+        scratch / "update_check.json",
     )
     monkeypatch.setattr(
         "ccswap.update_check.PROMPT_PATH",
-        tmp_path_factory.mktemp("isolated_update_prompt") / "update_prompt.json",
+        scratch / "update_prompt.json",
     )
     # A controller tick would otherwise look up PyPI or uv; test_menubar_update
     # keeps the real method.
@@ -522,8 +545,8 @@ def _isolate_real_home(request, tmp_path_factory, monkeypatch):
         return  # temp_home provides its own isolated home
     if "tmp_keychain" in request.fixturenames:
         return  # real-keychain integration tests need the real $HOME
-    safe_home = tmp_path_factory.mktemp("isolated_home")
-    (safe_home / ".claude").mkdir(parents=True, exist_ok=True)
+    safe_home = scratch / "home"
+    (safe_home / ".claude").mkdir(parents=True)
     monkeypatch.setenv("HOME", str(safe_home))
     monkeypatch.setenv("USERPROFILE", str(safe_home))
     monkeypatch.setattr("pathlib.Path.home", lambda: safe_home)

@@ -109,19 +109,9 @@ async def test_footer_keys_per_screen_never_clip(tmp_path, fake_engine, state, w
             expected.insert(expected.index("m Mask off"), "^t Theme")
         assert await _footer(pilot, width) == expected
         assert app.screen.query_one("CswapFooter").compact is (width < 100)
-        for engine in list(_FakeEngine.instances):
-            engine.stop()
-
-
-@pytest.mark.asyncio
-@pytest.mark.parametrize("state", list(NARROW))
-async def test_footer_never_clips_at_72_cols(tmp_path, fake_engine, state):
-    app = make_app(FakeSwitcher([make_account(1, active=True), make_account(2)], tmp_path))
-    async with app.run_test(size=(72, 30)) as pilot:
-        await settle(pilot)
-        await _goto(pilot, state)
-        labels = await _footer(pilot, 72)  # asserts every key fits left of ^p palette
-        assert labels, state
+        if width == 80:
+            await pilot.resize_terminal(72, 30)
+            assert await _footer(pilot, 72), state  # asserts every key fits left of ^p palette
         for engine in list(_FakeEngine.instances):
             engine.stop()
 

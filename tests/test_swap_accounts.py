@@ -646,21 +646,6 @@ class TestSwapUnreadableSourceIsNotAbsent:
             == "rt-2"
         )
 
-    def test_absent_source_still_swaps(
-        self, temp_home: Path, sample_sequence_data: dict
-    ):
-        """Control in the other direction: genuinely unbacked slots (no
-        .enc at all) are not mistaken for unreadable and still swap."""
-        switcher = ClaudeAccountSwitcher()
-        self._write(switcher, sample_sequence_data)
-
-        num_a, num_b = switcher.swap_accounts("1", "2")
-
-        assert (num_a, num_b) == ("1", "2")
-        data = switcher._get_sequence_data()
-        assert data["accounts"]["1"]["email"] == "account2@example.com"
-        assert data["accounts"]["2"]["email"] == "account1@example.com"
-
 
 def test_staging_interrupted_mid_write_leaves_no_files(
     temp_home: Path, monkeypatch

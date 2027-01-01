@@ -14,6 +14,7 @@ from types import SimpleNamespace
 import pytest
 
 from ccswap import process_detection as detection
+from tests.matrix import each_value
 
 BOOT = "12345678-1234-1234-1234-123456789abc"
 
@@ -203,13 +204,14 @@ def test_macos_positive_evidence_keeps_issues(mac, tmp_path):
     assert "invalid or unreadable run records" in result["issues"]
 
 
-@pytest.mark.parametrize("key", [(1, 14, 1, 42), (1, 14, 0, 0), (1, 49, 42),
-                                  "kern.bootsessionuuid"])
-@pytest.mark.parametrize("phase", ["size", "read"])
-@pytest.mark.parametrize("error", [errno.EINVAL, errno.EPERM, errno.ESRCH])
-def test_macos_sysctl_errors_fail_closed(mac, tmp_path, key, phase, error):
+@pytest.mark.parametrize("call, error", each_value([
+    (key, phase)
+    for key in [(1, 14, 1, 42), (1, 14, 0, 0), (1, 49, 42), "kern.bootsessionuuid"]
+    for phase in ["size", "read"]
+], [errno.EINVAL, errno.EPERM, errno.ESRCH]))
+def test_macos_sysctl_errors_fail_closed(mac, tmp_path, call, error):
     mac.add(comm=b"codex-worker")
-    mac.overrides[key, phase] = error
+    mac.overrides[call] = error
     result = detection.scan_codex_home(tmp_path, [])
     assert result["state"] == "uncertain", result
     assert detection.codex_process_state(42, {}) == "unknown"

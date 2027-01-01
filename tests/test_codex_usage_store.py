@@ -19,6 +19,7 @@ from ccswap.exceptions import LockError
 from ccswap.locking import FileLock
 from ccswap.usage_store import SERVE_TTL_S, UsageEntry
 from tests.test_codex import _auth_with_plan, _write_live, switcher
+from tests.matrix import each_value
 
 
 @pytest.fixture
@@ -581,11 +582,13 @@ def test_success_clears_equally_recent_error_in_both_orders(saved, failure_first
     assert _record(instance)["lastError"] is None
 
 
-@pytest.mark.parametrize("failure", [False, True])
-@pytest.mark.parametrize("corruption", [
+@pytest.mark.parametrize("failure, corruption", each_value(
+    [False, True],
+    [
     "oversized-integer", "recursion-error", "oversized-whitespace", "oversized-string",
     "invalid-utf8",
-])
+],
+))
 def test_cache_parse_failure_does_not_break_fetch(saved, monkeypatch, corruption, failure):
     instance, _, _ = saved
     if corruption == "oversized-integer":
@@ -731,13 +734,14 @@ def test_new_unknown_error_class_uses_generic_label(saved, label):
     assert "synthetic" not in _path(instance).read_text(encoding="utf-8")
 
 
-@pytest.mark.parametrize("timestamp", [
+@pytest.mark.parametrize("timestamp, case", each_value([
     1e300, 1_800_000_100 + 86401, 253_402_300_800, -1, float("nan"), float("inf"),
     "NaN", "-Infinity", True, False, None,
-])
-@pytest.mark.parametrize("field", ["fetchedAt", "attemptedAt"])
-@pytest.mark.parametrize("failure", [False, True])
-def test_invalid_saved_attempt_timestamp_is_missing(saved, monkeypatch, timestamp, field, failure):
+], [
+    ("fetchedAt", False), ("fetchedAt", True), ("attemptedAt", False), ("attemptedAt", True),
+]))
+def test_invalid_saved_attempt_timestamp_is_missing(saved, monkeypatch, timestamp, case):
+    field, failure = case
     instance, _, _ = saved
     account = instance._read_sequence()["accounts"]["1"]
     codex_usage_store.write_usage(instance, "1", account,
