@@ -361,3 +361,24 @@ def test_terminate_replies_are_appkits():
     appkit = pytest.importorskip("AppKit")
     assert (mp.NS_TERMINATE_NOW, mp.NS_TERMINATE_LATER) == (appkit.NSTerminateNow, appkit.NSTerminateLater)
     assert appkit.NSTerminateCancel not in (mp.NS_TERMINATE_NOW, mp.NS_TERMINATE_LATER)
+
+
+def test_ctrl_c_quits_the_popover(monkeypatch):
+    """Without this AppKit swallows the KeyboardInterrupt and the app stays up."""
+    import sys
+    from types import SimpleNamespace
+
+    from ccswap import menubar_popover
+
+    events = []
+    app = SimpleNamespace(setActivationPolicy_=lambda policy: None, setDelegate_=lambda shell: None,
+                          run=lambda: events.append("run"))
+    shell = SimpleNamespace(repaint=lambda: None)
+    shell_class = SimpleNamespace(
+        alloc=lambda: SimpleNamespace(initWithController_=lambda controller: shell))
+    monkeypatch.setattr(menubar_popover, "_make_shell_class", lambda: (
+        shell_class, SimpleNamespace(sharedApplication=lambda: app), 1))
+    monkeypatch.setitem(sys.modules, "PyObjCTools", SimpleNamespace(
+        AppHelper=SimpleNamespace(installMachInterrupt=lambda: events.append("ctrl-c"))))
+    assert menubar_popover.run(None) == 0
+    assert events == ["ctrl-c", "run"]

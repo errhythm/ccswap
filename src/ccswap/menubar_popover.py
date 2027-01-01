@@ -575,12 +575,18 @@ def _make_shell_class():
 
 def run(controller) -> int:
     """Create the status item and lazy popover; blocks until quit."""
+    from PyObjCTools import AppHelper
+
     Shell, NSApplication, accessory = _make_shell_class()
     app = NSApplication.sharedApplication()
     app.setActivationPolicy_(accessory)
     shell = Shell.alloc().initWithController_(controller)  # strong ref while app.run() blocks
     app.setDelegate_(shell)  # no other delegate: lets a quit wait for a running action
     shell.repaint()
+    # AppKit swallows the KeyboardInterrupt Python would raise in a timer
+    # callback. This makes Ctrl-C call terminate_ instead, as rumps does for the
+    # classic menu, so it also waits for a running action.
+    AppHelper.installMachInterrupt()
     app.run()  # quit goes through terminate_, so this rarely returns
     del shell
     return 0
