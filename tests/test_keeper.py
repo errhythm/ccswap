@@ -591,3 +591,147 @@ def test_the_service_runs_the_loop_with_this_shells_homes(tmp_path):
     assert plist["EnvironmentVariables"]["CODEX_HOME"] == "/x/codex"
     assert plist["EnvironmentVariables"]["GROK_HOME"] == "/x/grok"
     assert "OPENAI_API_KEY" not in plist["EnvironmentVariables"]
+
+
+@pytest.mark.parametrize("readd", [False, True])
+def test_borrowed_login_preserves_renewable_slot(on, readd):
+    from ccswap.codex import CodexAccountSwitcher
+    from tests.test_codex import _auth, _write_live
+
+    instance = CodexAccountSwitcher()
+    home = instance.codex_home
+    home.mkdir(parents=True, exist_ok=True)
+    saved = _auth("one@example.com", "a")
+    for login in (saved, _auth("two@example.com", "b")):
+        _write_live(home, login)
+        instance.add_account(assume_yes=True)
+    instance.switch_to("1", json_output=True)
+    keeper.connect("local", ["codex"], {}, [])
+    kept = _codex_login(tag="a")
+    kept["tokens"]["id_token"] = saved["tokens"]["id_token"]
+    keeper._write_json(keeper._credential_path("codex", "a"), kept)
+    assert keeper.sync(replace=True)[1] == []
+    assert json.loads((home / "auth.json").read_text())["tokens"]["refresh_token"] == ""
+    if readd:
+        instance.add_account(assume_yes=True)
+        assert instance._read_account_auth("1") == saved
+    instance.switch_to("2", json_output=True)
+    assert instance._read_account_auth("1") == saved
+    instance.switch_to("1", json_output=True)
+    assert json.loads((home / "auth.json").read_text()) == saved
+
+
+@pytest.mark.real_codex_daemon
+def test_codex_sync_retries_blocked_reload_then_leaves_server_alone(on, monkeypatch):
+    from ccswap import codex_daemon as daemon
+
+    _keep("codex", "work", _codex_login())
+    keeper.connect("local", ["codex"], {}, [])
+    home = keeper._target("codex").parent
+    socket = daemon._control_socket(home)
+    socket.parent.mkdir(parents=True)
+    socket.touch()
+    attempts = []
+
+    def restart(path):
+        attempts.append(path)
+        return daemon.SKIPPED_SESSIONS if len(attempts) == 1 else daemon.RESTARTED
+
+    monkeypatch.setattr(daemon, "_check_and_restart", restart)
+    monkeypatch.setattr(daemon, "daemon_pid", lambda path: 123)
+    monkeypatch.setattr(daemon, "sessions_running", lambda: False)
+    assert keeper.sync()[1] == []
+    assert daemon.read_pending(keeper.paths.get_backup_root(), home)
+    assert keeper.sync()[1] == []
+    assert daemon.read_pending(keeper.paths.get_backup_root(), home) is None
+    assert keeper.sync()[1] == []
+    assert attempts == [home, home]
+
+
+@pytest.mark.parametrize("provider", ["claude", "codex"])
+def test_dead_current_account_falls_back(on, usage, monkeypatch, provider):
+    if provider == "claude":
+        _claude("a", left=-1)
+        _claude("b")
+    else:
+        def refuse(auth):
+            raise CodexUsageError("invalid_grant")
+
+        monkeypatch.setattr(keeper, "refresh_codex_auth", refuse)
+        _keep("codex", "a", _codex_login(-1))
+        _keep("codex", "b", _codex_login(tag="b"))
+        usage.update(a=0, b=1)
+    assert keeper.lease(provider, current="a")["account"] == "b"
+
+
+@pytest.mark.parametrize("use", ["mine", "theirs"])
+def test_file_choice_applies_only_to_conflicts(ssh, use):
+    names = ["CLAUDE.md", "AGENTS.md", "LOCAL.md"]
+    mac = ssh("mac")
+    keeper.connect("mini", [], {}, names)
+    for name in names:
+        (mac / name).write_text("base")
+    keeper_files.sync_files()
+    laptop = ssh("laptop")
+    keeper.connect("mini", [], {}, names)
+    keeper_files.sync_files()
+    ssh("mac")
+    for name in names[:2]:
+        (mac / name).write_text("mac")
+    keeper_files.sync_files()
+    ssh("laptop")
+    for name in (names[0], names[2]):
+        (laptop / name).write_text("laptop")
+    with pytest.raises(SystemExit) as result:
+        cli._keeper_command(["sync", "--use", use])
+    assert result.value.code == 0
+    ssh("mini")
+    for name, wanted in zip(names, ["laptop" if use == "mine" else "mac", "mac", "laptop"]):
+        assert (keeper.keeper_root() / "files" / name).read_text() == wanted
+        assert (laptop / name).read_text() == wanted
+
+
+@pytest.mark.skipif(os.name == "nt", reason="SIGTERM terminates immediately on Windows")
+@pytest.mark.parametrize("args", [["lease", "codex"], ["run"]])
+def test_keeper_sigterm_saves_inflight_rotation(on, args):
+    import http.server
+    import signal
+    from threading import Event, Thread
+
+    path = _keep("codex", "work", _codex_login(DAY))
+    received, release = Event(), Event()
+
+    class Token(http.server.BaseHTTPRequestHandler):
+        def do_POST(self):
+            self.rfile.read(int(self.headers["Content-Length"]))
+            received.set()
+            release.wait(10)
+            self.send_response(200)
+            self.end_headers()
+            self.wfile.write(json.dumps({"access_token": _jwt(10 * DAY),
+                                         "refresh_token": "successor"}).encode())
+
+    with http.server.HTTPServer(("127.0.0.1", 0), Token) as server:
+        thread = Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        script = """
+import functools, sys
+from ccswap import keeper, cli
+keeper.refresh_codex_auth = functools.partial(keeper.refresh_codex_auth, refresh_url=sys.argv[1])
+cli._keeper_command(sys.argv[2:])
+"""
+        url = f"http://127.0.0.1:{server.server_port}/token"
+        env = {**os.environ, "PYTHONPATH": str(Path(keeper.__file__).resolve().parents[1])}
+        with subprocess.Popen([sys.executable, "-c", script, url, *args], env=env, stdout=subprocess.PIPE) as child:
+            try:
+                assert received.wait(10)
+                child.send_signal(signal.SIGTERM)
+                release.set()
+                child.wait(timeout=10)
+                assert json.loads(path.read_text())["tokens"]["refresh_token"] == "successor"
+                assert child.returncode == 143
+            finally:
+                release.set()
+                child.kill()
+                server.shutdown()
+                thread.join()

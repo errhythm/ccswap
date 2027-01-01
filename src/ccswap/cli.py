@@ -1080,14 +1080,16 @@ def _keeper_command(argv: list[str]) -> None:
     sync = commands.add_parser("sync", help="borrow logins and exchange shared files now")
     sync.add_argument("--replace", action="store_true",
                       help="back up this machine's own login and borrow instead")
-    sync.add_argument("--use", choices=("mine", "keeper"), help="settle files changed on both sides")
+    sync.add_argument("--use", choices=("mine", "theirs", "keeper"), help="settle files changed on both sides")
     commands.add_parser("run", help="renew and sync every 30 minutes, in this terminal")
     commands.add_parser("install", help="do that at login as a launchd service (macOS)")
     commands.add_parser("uninstall", help="stop and remove the service")
     commands.add_parser("status", help="show the kept logins, what is borrowed, and the service")
     args = parser.parse_args(argv)
     try:
-        sys.exit(_keeper_action(args))
+        guard = _sigterm_saves_renewals if args.action in ("run", "lease", "sync") else contextlib.nullcontext
+        with guard():
+            sys.exit(_keeper_action(args))
     except (ClaudeSwitchError, OSError) as exc:
         error(f"Error: {exc}")
         sys.exit(1)
@@ -2239,8 +2241,8 @@ def _opencode_ultra_keys(switcher, args) -> None:
 
 @contextlib.contextmanager
 def _sigterm_saves_renewals():
-    """Exit on SIGTERM the way Ctrl-C does, so a Claude renewal out in a worker
-    thread is still saved. Claude only: Antigravity recovers a rotated login
+    """Exit on SIGTERM the way Ctrl-C does, so a renewal out in a worker
+    thread is still saved. Antigravity recovers a rotated login
     after the process dies, and unwinding its call would discard it."""
     previous = signal.signal(signal.SIGTERM, lambda *_: sys.exit(143))
     try:

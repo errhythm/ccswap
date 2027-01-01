@@ -61,6 +61,13 @@ if TYPE_CHECKING:
 URGENT_TTL_S = 45.0
 
 
+def _would_drop_refresh_token(live: dict, saved: dict | None) -> bool:
+    tokens = live.get("tokens")
+    stored = (saved or {}).get("tokens")
+    return (isinstance(tokens, dict) and not tokens.get("refresh_token")
+            and isinstance(stored, dict) and bool(stored.get("refresh_token")))
+
+
 def _codex_restart_hint(daemon: str | None = None) -> str:
     """Phrase the post-switch reminder.
 
@@ -595,6 +602,9 @@ class CodexAccountSwitcher:
 
             for guarded in dict.fromkeys([n for n in (existing, number) if n in data["accounts"]]):
                 self._guard_session_slot(guarded)
+            if occupant and _would_drop_refresh_token(live_auth, self._read_account_auth(number)):
+                print("Kept the saved Codex login with its refresh token")
+                return
             home = slot_home(self, number) if occupant else None
             sessions = self.backup_dir / "codex" / "sessions"
             retained = ([path for path in sessions.iterdir() if path.name.startswith(f"{number}-")]
@@ -831,6 +841,9 @@ class CodexAccountSwitcher:
                 writes = []
                 for slot in outgoing:
                     h, stored, manifest = before[slot]
+                    if (_would_drop_refresh_token(original_auth, stored)
+                            or _would_drop_refresh_token(original_auth, h)):
+                        continue
                     if manifest is None:
                         if original_auth != stored:
                             writes.append(slot)

@@ -65,7 +65,7 @@ Things to know:
 
 ccswap never overwrites a login it did not put there. If a machine already has one, or you later sign in or switch accounts there, `sync` reports it and changes nothing. To borrow instead, run `ccswap keeper sync --replace`. The old login is saved next to the file as `*.before-keeper-<date>`.
 
-Don't run `ccswap add` or `ccswap codex add` on a borrowed login. The saved copy would stop working once the token expires.
+Don't run `ccswap add` or `ccswap codex add` on a borrowed login. A new slot would hold only the borrowed token and stop working when it expires. When switching away from a borrowed Codex login or re-adding it, ccswap keeps any renewable login already saved in the slot. Switching back restores that saved login.
 
 ## Shared CLAUDE.md and AGENTS.md
 
@@ -81,10 +81,10 @@ If a file changed on this machine and on the keeper, ccswap changes neither and 
 
 ```bash
 ccswap keeper sync --use mine      # this machine's version wins
-ccswap keeper sync --use keeper    # the keeper's version wins; yours is saved as *.before-keeper-<date>
+ccswap keeper sync --use theirs    # the keeper's version wins; yours is saved as *.before-keeper-<date>
 ```
 
-`--use` applies to every file in conflict. Deleting a shared file on one machine does not delete it elsewhere; the next sync puts it back. To stop sharing it, run `connect` again without it.
+`--use keeper` is an alias for `--use theirs`. The choice applies to every file in conflict. Deleting a shared file on one machine does not delete it elsewhere; the next sync puts it back. To stop sharing it, run `connect` again without it.
 
 ## Commands
 
@@ -92,7 +92,7 @@ ccswap keeper sync --use keeper    # the keeper's version wins; yours is saved a
 ccswap keeper login PROVIDER NAME      # sign an account in (claude, codex, agy, grok)
 ccswap keeper remove PROVIDER NAME     # forget it
 ccswap keeper connect HOST [PROVIDER...] [--prefer PROVIDER=NAME] [--files [PATH...]]
-ccswap keeper sync [--replace] [--use mine|keeper]
+ccswap keeper sync [--replace] [--use mine|theirs|keeper]
 ccswap keeper status                   # kept logins, what is borrowed, the service
 ccswap keeper install | uninstall      # run it at login (macOS)
 ccswap keeper run                      # the same loop in this terminal

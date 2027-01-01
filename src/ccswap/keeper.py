@@ -24,6 +24,7 @@ import sys
 import tempfile
 import time
 import urllib.error
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from typing import Any
 
@@ -149,6 +150,13 @@ def renew(provider: str, name: str) -> bool:
     """Renew one login if it is close to expiry. True when it was renewed."""
     if provider not in _RENEW_LEFT:
         return False
+    # The CLI can unwind on a signal. Join the worker with the account still
+    # locked until the response to a spent refresh token is safely on disk.
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        return pool.submit(_renew_account, provider, name).result()
+
+
+def _renew_account(provider: str, name: str) -> bool:
     # Held across the request: a second renewal would spend the same token.
     with _account_lock(provider, name):
         path = _credential_path(provider, name)
@@ -231,24 +239,37 @@ def used_percent(provider: str, name: str) -> float | None:
     return used
 
 
-def choose(provider: str, current: str | None = None, prefer: str | None = None) -> str:
+def _candidates(provider: str, current: str | None, prefer: str | None) -> list[str]:
     """The preferred account while it has room, else the current one, else the emptiest."""
     names = accounts(provider)
     if not names:
         raise KeeperError(f"no {provider} account is signed in on the keeper")
     if len(names) == 1:
-        return names[0]
+        return names
     used = {name: used_percent(provider, name) for name in names}
-    for name in (prefer, current):
-        if name in used and (used[name] is None or used[name] < _STAY_BELOW):
-            return name
+    first = [name for name in (prefer, current)
+             if name in used and (used[name] is None or used[name] < _STAY_BELOW)]
     # An unknown reading ranks between a fresh account and a nearly full one.
-    return min(names, key=lambda n: (50.0 if used[n] is None else used[n], n))
+    ranked = sorted(names, key=lambda n: (50.0 if used[n] is None else used[n], n))
+    return list(dict.fromkeys(first + ranked))
+
+
+def choose(provider: str, current: str | None = None, prefer: str | None = None) -> str:
+    return _candidates(provider, current, prefer)[0]
 
 
 def lease(provider: str, current: str | None = None, prefer: str | None = None) -> dict[str, Any]:
     """What a borrower may hold for ``provider``."""
-    name = choose(provider, current, prefer)
+    candidates = _candidates(provider, current, prefer)
+    for name in candidates[:-1]:
+        try:
+            return _lease_account(provider, name)
+        except ClaudeSwitchError:
+            continue
+    return _lease_account(provider, candidates[-1])
+
+
+def _lease_account(provider: str, name: str) -> dict[str, Any]:
     try:
         renew(provider, name)
     except ClaudeSwitchError:
@@ -256,7 +277,7 @@ def lease(provider: str, current: str | None = None, prefer: str | None = None) 
             raise
     document = _load(provider, name)
     expires_at = _expiry(provider, document)
-    if expires_at and expires_at <= time.time():
+    if expires_at is not None and expires_at <= time.time():
         raise KeeperError(f"{provider}/{name} has expired; sign it in again on the keeper")
     if provider == "claude":
         login: dict[str, Any] = {
@@ -518,6 +539,14 @@ def sync(providers: list[str] | None = None, replace: bool = False) -> tuple[lis
             entry["account"] = got["account"]
             entry["mark"] = _mark(provider, {"claudeAiOauth": got["login"]} if provider == "claude" else got["login"])
             save_client(config)
+            if provider == "codex":
+                from ccswap import codex_daemon
+
+                home, root = _target(provider).parent, paths.get_backup_root()
+                if changed:
+                    codex_daemon.reload_after_switch(home, root)
+                else:
+                    codex_daemon.retry_pending(home, root)
             done.append(f"{provider}: {got['account']} {'installed' if changed else 'already current'}")
     return done, problems
 

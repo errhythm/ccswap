@@ -74,13 +74,15 @@ def exchange(request: object) -> dict[str, Any]:
                 raise KeeperError(f"{path} is too large to share")
             kept = _read(stored_at)
             if theirs is not None and theirs != kept:
-                if kept is None or base == _digest(kept) or item.get("force"):
+                keeper_changed = kept is not None and base != _digest(kept)
+                conflict = keeper_changed and base != _digest(theirs)
+                if not keeper_changed or (conflict and item.get("force")):
                     stored_at.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
                     if kept is not None:
                         atomic_write_text(stored_at.with_name(stored_at.name + ".previous"), kept)
                     atomic_write_text(stored_at, theirs)
                     kept = theirs
-                elif base != _digest(theirs):
+                elif conflict:
                     answer[path] = {"conflict": True, "text": kept}
                     continue
             answer[path] = {"text": kept}
@@ -114,7 +116,8 @@ def sync_files(use: str | None = None) -> tuple[list[str], list[str]]:
             except ClaudeSwitchError as exc:
                 problems.append(str(exc))
                 continue
-            request[path] = {"text": local[path], "base": base, "force": use == "mine"}
+            request[path] = {"text": local[path], "base": base,
+                             "force": use == "mine" and _digest(local[path]) != base}
         if not request:
             return done, problems
         if config["host"] == "local":
@@ -132,7 +135,7 @@ def sync_files(use: str | None = None) -> tuple[list[str], list[str]]:
                 problems.append(f"{path}: the keeper's answer was not text")
                 continue
             conflict = bool(got.get("conflict"))
-            if conflict and use != "keeper":
+            if conflict and use not in ("keeper", "theirs"):
                 problems.append(f"{path}: changed both here and on the keeper; run `ccswap keeper sync "
                                 "--use mine` or `--use keeper`")
                 continue
