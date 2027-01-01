@@ -1052,6 +1052,22 @@ def test_wait_gives_up_until_the_next_tick_when_something_else_blocks(monkeypatc
     assert retries == [None] * 4  # the exit, then EXIT_RETRIES
 
 
+def test_wait_ends_with_the_interval_when_the_clock_lags(monkeypatch, tmp_path):
+    """Windows can wake a wait a tick early; that must not add another retry."""
+    engine, _ = _waiting_engine(monkeypatch, tmp_path, interval=0.3)
+    clock = [0.0]
+
+    def wait(seconds):
+        clock[0] += seconds * 0.9
+        return False
+
+    monkeypatch.setattr("ccswap.codex_autoswitch.time.monotonic", lambda: clock[0])
+    monkeypatch.setattr(engine._wake, "wait", wait)
+    retries = _wait_until_reloaded(monkeypatch, engine, listings=[[500], [], [], [], []],
+                                   outcomes=[None] * 4)
+    assert retries == [None] * 4
+
+
 @pytest.mark.parametrize("dry_run,pending", [(True, {}), (False, None)])
 def test_wait_never_scans_without_a_reload_to_finish(monkeypatch, tmp_path, dry_run, pending):
     engine, _ = _waiting_engine(monkeypatch, tmp_path, interval=0.01, dry_run=dry_run)

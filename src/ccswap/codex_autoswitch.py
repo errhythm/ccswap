@@ -741,7 +741,8 @@ class CodexAutoSwitchEngine:
 
         def wait(seconds: float) -> bool:
             left = max(0.0, deadline - time.monotonic())
-            return self._wake.wait(min(left, seconds)) or time.monotonic() >= deadline
+            # Not "is it the deadline yet": Windows can wake a wait a tick early.
+            return self._wake.wait(min(left, seconds)) or left <= seconds
 
         while True:
             if watching:
