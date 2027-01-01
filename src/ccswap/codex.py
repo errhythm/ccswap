@@ -89,10 +89,8 @@ def _codex_restart_hint(daemon: str | None = None) -> str:
     if daemon == cd.SKIPPED_SESSIONS:
         return ("Codex is running, so its background server was left alone and "
                 "still uses the previous account (it may also write that login "
-                "back). ccswap restarts it once no Codex session is left: on "
-                "its own while the ccswap window, 'ccswap codex auto' or the "
-                "menu bar is open, else with the next ccswap command. To carry on "
-                f"with the selected account, quit Codex and run '{cd.RESUME_COMMAND}'.")
+                "back). ccswap restarts it as soon as no Codex session is left. "
+                f"To carry on with the selected account, quit Codex and run '{cd.RESUME_COMMAND}'.")
     if daemon == cd.FAILED:
         return ("Couldn't restart Codex's background server; run "
                 f"'{cd.RESTART_COMMAND}' to use the selected account.")
@@ -799,13 +797,14 @@ class CodexAccountSwitcher:
         result = self._switch_to(identifier, json_output, force, reload_daemon=reload_daemon)
         if result.get("reason") != "already-active" or not reload_daemon:
             return result
-        from ccswap.codex_daemon import read_pending, reload_after_switch
+        from ccswap.codex_daemon import read_pending, reload_after_switch, spawn_watcher
 
         if read_pending(self.backup_dir, self.codex_home) is None:
             return result
         if not json_output:
             print(dimmed("Checking Codex's background server..."), flush=True)
         daemon = reload_after_switch(self.codex_home, self.backup_dir)
+        spawn_watcher(self.codex_home, self.backup_dir)
         result.update(daemon=daemon, note=_codex_restart_hint(daemon))
         if not json_output:
             print(result["note"])
@@ -939,7 +938,9 @@ class CodexAccountSwitcher:
                         and self._read_json(self.auth_file) in (auth, original_auth)):
                     self._write_json(self.auth_file, original_auth)
                 raise
-        from ccswap.codex_daemon import PENDING, reload_after_switch, remember_server_login
+        from ccswap.codex_daemon import (
+            PENDING, reload_after_switch, remember_server_login, spawn_watcher,
+        )
         from ccswap.logging_config import log_switch
 
         if current != number:
@@ -954,6 +955,8 @@ class CodexAccountSwitcher:
                 print(dimmed("Checking Codex's background server..."), flush=True)
             # Outside the store lock: the checks and restart can take a while.
             daemon = reload_after_switch(self.codex_home, self.backup_dir)
+            # Skipped for a running session: finish it the moment that exits.
+            spawn_watcher(self.codex_home, self.backup_dir)
         else:
             daemon = PENDING
         hint = _codex_restart_hint(daemon)

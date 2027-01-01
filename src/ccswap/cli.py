@@ -1872,6 +1872,8 @@ def _codex_command(argv: list[str]) -> None:
             _claim_or_exit(engine, args.json)
             if args.once:
                 outcome = engine.tick()
+                if not args.dry_run:
+                    _spawn_codex_reload_retry()  # no loop here to watch for the exit
                 if outcome is TickOutcome.NO_ACTION and stopped_by:
                     _exit_auto(128 + stopped_by[0])
                 _exit_auto(outcome.value)
@@ -2780,6 +2782,8 @@ Defaults live in settings.json in the backup root; flags override them.
             for side, _name, _label in side_engines:
                 if not stopped_by and _claimed(side):
                     side.tick()  # the exit code stays Claude's outcome
+            if codex_engine is not None and not args.dry_run:
+                _spawn_codex_reload_retry()  # no loop here to watch for the exit
             if outcome is TickOutcome.NO_ACTION and stopped_by:
                 # The check may have been cut short, so report the signal as a
                 # shell does and not "no action needed".
@@ -3483,13 +3487,12 @@ _NO_CODEX_RELOAD_RETRY = frozenset(
 
 
 def _finish_pending_codex_reload(argv: list[str]) -> None:
-    """Restart Codex's background server if an earlier switch had to skip it
-    (a Codex session was running) and no session is left now.
+    """Make sure something is waiting to restart Codex's background server if
+    an earlier switch had to skip it (a Codex session was running).
 
-    Any command does this, so the restart isn't left to ``codex auto`` or the
-    menu bar. Costs one file check when nothing is pending; never raises. The
-    retry runs in a detached process: its scans and restart can take ~45s,
-    longer than the mod and Raycast wait for ``list --json``.
+    The switch started a detached process for that; any command starts it again
+    in case it is gone (a reboot, say). Costs one file check when nothing is
+    pending; never raises.
     """
     try:
         # Options such as --debug may come before the verb.
@@ -3509,26 +3512,10 @@ def _finish_pending_codex_reload(argv: list[str]) -> None:
 
 
 def _spawn_codex_reload_retry() -> None:
-    import subprocess
-
-    if sys.platform == "win32":
-        return  # sessions_running can't tell sessions apart there, so no restart
-    subprocess.Popen(
-        # -P: never import from the user's cwd (a stray json.py would run)
-        [sys.executable, "-P", "-c",
-         "from ccswap.cli import _retry_codex_reload; _retry_codex_reload()"],
-        cwd=paths.get_backup_root(),
-        stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
-        start_new_session=True,  # outlives this command and its terminal
-    )
-
-
-def _retry_codex_reload() -> None:
-    """Entry point of the detached retry process."""
     from ccswap.codex import get_codex_home
-    from ccswap.codex_daemon import retry_pending
+    from ccswap.codex_daemon import spawn_watcher
 
-    retry_pending(get_codex_home(), paths.get_backup_root())
+    spawn_watcher(get_codex_home(), paths.get_backup_root())
 
 
 def _main(argv: list[str]) -> None:

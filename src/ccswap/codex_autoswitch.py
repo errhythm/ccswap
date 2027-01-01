@@ -48,12 +48,9 @@ STATE_FILENAME = "codex_autoswitch_state.json"
 STATE_SCHEMA_VERSION = 1
 
 
-# While a reload waits for Codex sessions to end, how often to look whether
-# they have: one syscall per session.
-SESSION_EXIT_POLL_S = 0.25
-# Once they have, how often to try again if the reload is still blocked.
-EXIT_RETRIES = 3
-EXIT_RETRY_S = 1.0
+# How often a sleeping engine looks for a reload that a switch made elsewhere
+# (the CLI, the menu bar) had to skip: one file read.
+PENDING_POLL_S = 1.0
 
 
 @dataclass(frozen=True)
@@ -732,51 +729,29 @@ class CodexAutoSwitchEngine:
             return
         self._emit(DaemonReloadEvent(outcome=outcome, message=_codex_restart_hint(outcome)))
 
-    def _blocking_sessions(self) -> list[int] | None:
-        """The Codex sessions a skipped reload is waiting for. ``None``: no
-        reload is waiting, or the sessions can't be listed."""
-        codex_home = getattr(self.switcher, "codex_home", None)
-        if self.PROVIDER != "codex" or self.dry_run or codex_home is None:
-            return None
-        from ccswap.codex_daemon import read_pending, session_pids
-
-        try:
-            if read_pending(self.switcher.backup_dir, codex_home) is None:
-                return None
-            return session_pids()
-        except OSError:
-            return None
-
     def _wait_for_next_tick(self) -> None:
-        """Sleep out the interval, but finish a skipped reload as soon as the
-        sessions blocking it exit: people quit Codex and resume it within
-        seconds, which a check once per interval misses."""
-        from ccswap.codex_daemon import process_alive
+        """Sleep out the interval, but finish a skipped reload, from this
+        engine's switch or anyone else's, as soon as the sessions blocking it
+        exit."""
+        from ccswap.codex_daemon import watch_pending
 
+        codex_home = getattr(self.switcher, "codex_home", None)
+        watching = self.PROVIDER == "codex" and not self.dry_run and codex_home is not None
         deadline = time.monotonic() + self.settings.interval_seconds
-        retries = EXIT_RETRIES
-        sessions = self._blocking_sessions()
-        while sessions is not None and not self._wake.is_set():
-            left = deadline - time.monotonic()
-            if left <= 0:
+
+        def wait(seconds: float) -> bool:
+            left = max(0.0, deadline - time.monotonic())
+            return self._wake.wait(min(left, seconds)) or time.monotonic() >= deadline
+
+        while True:
+            if watching:
+                try:
+                    watch_pending(codex_home, self.switcher.backup_dir,
+                                  wait=wait, retry=self._retry_daemon_reload)
+                except OSError:  # an unreadable marker; the next look may do better
+                    pass
+            if wait(PENDING_POLL_S if watching else self.settings.interval_seconds):
                 return
-            if sessions:
-                retries = EXIT_RETRIES
-                self._wake.wait(min(left, SESSION_EXIT_POLL_S))
-                sessions = [pid for pid in sessions if process_alive(pid)]
-                if sessions:
-                    continue
-            elif retries:
-                # Gone, but the server may take a moment to drop their connection.
-                retries -= 1
-                self._wake.wait(min(left, EXIT_RETRY_S))
-            else:
-                break  # something else holds it; the next tick tries again
-            if self._wake.is_set():
-                return
-            self._retry_daemon_reload()
-            sessions = self._blocking_sessions()  # another one may be open
-        self._wake.wait(max(0.0, deadline - time.monotonic()))
 
     def stop(self) -> None:
         """See :meth:`AutoSwitchEngine.stop`."""
