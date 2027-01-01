@@ -32,22 +32,25 @@ def _provider_class(spec):
         "codex": "codex",
         "agy": "agy",
         "opencode-ultra": "opencode_ultra",
+        "grok": "grok",
     }[spec.id]
     cls_name = {
         "claude": "ClaudeAccountSwitcher",
         "codex": "CodexAccountSwitcher",
         "agy": "AgyAccountSwitcher",
         "opencode-ultra": "OpenCodeUltraAccountSwitcher",
+        "grok": "GrokAccountSwitcher",
     }[spec.id]
     mod = __import__(f"ccswap.{module}", fromlist=[cls_name])
     return getattr(mod, cls_name)
 
 
 def test_ids_unique_and_ordered():
-    assert list(providers.PROVIDERS) == ["claude", "codex", "agy", "opencode-ultra"]
+    assert list(providers.PROVIDERS) == ["claude", "codex", "agy", "opencode-ultra", "grok"]
     assert all(k == s.id for k, s in providers.PROVIDERS.items())
     assert providers.get("codex").label == "Codex"
     assert providers.get("opencode-ultra").label == "OpenCode"
+    assert providers.get("grok").label == "Grok"
     with pytest.raises(KeyError):
         providers.get("nope")
 
@@ -101,7 +104,7 @@ def test_protocol_methods_accept_the_documented_arguments():
 def test_import_is_lazy():
     code = (
         "import sys, ccswap.providers\n"
-        "bad = [m for m in ('ccswap.switcher', 'ccswap.codex', 'ccswap.agy', 'ccswap.opencode_ultra')"
+        "bad = [m for m in ('ccswap.switcher', 'ccswap.codex', 'ccswap.agy', 'ccswap.opencode_ultra', 'ccswap.grok')"
         " if m in sys.modules]\n"
         "assert not bad, bad"
     )

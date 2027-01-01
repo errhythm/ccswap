@@ -65,6 +65,7 @@ _LOGIN_LABELS = {
     "claude": mark("Claude Code — current login"),
     "codex": mark("Codex — current login"),
     "agy": mark("Antigravity — current login"),
+    "grok": mark("Grok — current login"),
 }
 
 

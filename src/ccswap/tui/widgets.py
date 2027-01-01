@@ -91,7 +91,7 @@ def credit_allowance_text(
 
 
 # The CLI command that saves each provider's current login.
-ADD_COMMANDS = {"claude": "ccswap add", "codex": "ccswap codex add", "agy": "ccswap agy add"}
+ADD_COMMANDS = {"claude": "ccswap add", "codex": "ccswap codex add", "agy": "ccswap agy add", "grok": "ccswap grok add"}
 
 
 def empty_state(

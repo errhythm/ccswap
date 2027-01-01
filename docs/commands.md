@@ -93,6 +93,8 @@ ccswap run 2                     # Run an account in this terminal only (session
 ccswap auto                      # Auto-switch when nearing rate limits (see [auto-switching.md](auto-switching.md))
 ccswap auto --install-service    # Keep auto-switch running via launchd (macOS)
 ccswap codex list                # List saved Codex CLI accounts
+ccswap grok list                 # List saved Grok CLI accounts
+ccswap grok switch 2             # Switch the Grok CLI login
 ccswap hub install               # Serve quota to T3 Code as a CLIProxyAPI hub (see [hub.md](hub.md))
 ccswap hub key                   # Print the hub's management key
 ccswap keeper login codex work   # Keep a login here and lend it to your other machines (see [keeper.md](keeper.md))

@@ -1354,6 +1354,7 @@ class TestDashboard:
                 "add-login:codex",
                 "add-login:agy",
                 "add-login:opencode-ultra",
+                "add-login:grok",
                 "back",
             ]
             await pilot.press("escape")
@@ -2249,11 +2250,12 @@ class TestDashboard:
     @pytest.mark.parametrize(
         "view, shown",
         [
-            ("combined", ["Claude Code", "Codex", "Antigravity", "OpenCode"]),
+            ("combined", ["Claude Code", "Codex", "Antigravity", "OpenCode", "Grok"]),
             ("claude", ["Claude Code"]),
             ("codex", ["Codex"]),
             ("agy", ["Antigravity"]),
             ("opencode-ultra", ["OpenCode"]),
+            ("grok", ["Grok"]),
         ],
     )
     async def test_empty_state_lists_the_view_providers_commands(self, tmp_path, view, shown):
@@ -2274,6 +2276,7 @@ class TestDashboard:
                 "Codex": "ccswap codex add",
                 "Antigravity": "ccswap agy add",
                 "OpenCode": "ccswap opencode-ultra add",
+                "Grok": "ccswap grok add",
             }
             for name in shown:
                 assert any(l.strip().startswith(name) and l.endswith(commands[name]) for l in lines)
@@ -2888,6 +2891,7 @@ class TestAutoScreen:
                 "codex": False,
                 "agy": False,
                 "opencode-ultra": False,
+                "grok": False,
             }
             assert claude.fetch_sets and claude.fetch_sets[-1] == set()
             assert codex.fetch_sets and codex.fetch_sets[-1] is None
@@ -3807,7 +3811,7 @@ class TestSettingsScreen:
             ("setting:theme", "ui.theme", "dark", "enter"),
             ("setting:theme", "ui.theme", "light", "left"),
             ("setting:view", "ui.view", "claude", "right"),
-            ("setting:view", "ui.view", "opencode-ultra", "left"),
+            ("setting:view", "ui.view", "grok", "left"),
             ("setting:mask", "ui.mask", "on", "enter"),
             ("setting:quota", "ui.quotaDisplay", "remaining", "enter"),
             ("setting:threshold", "autoswitch.threshold", "95.0", "enter"),
@@ -4179,8 +4183,8 @@ def test_view_help_names_all_four_views():
     from ccswap.tui.option_help import option_help
 
     text = option_help("setting:view")
-    assert len(tabs()) == 5
-    assert all(word in text for word in ("all providers", "Claude Code", "Codex", "Antigravity", "OpenCode"))
+    assert len(tabs()) == 6
+    assert all(word in text for word in ("all providers", "Claude Code", "Codex", "Antigravity", "OpenCode", "Grok"))
 
 
 def test_top_level_help_lists_agy():

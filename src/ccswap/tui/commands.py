@@ -30,7 +30,7 @@ if TYPE_CHECKING:
     from ccswap.tui.app import CswapApp
 
 # How each provider spells the CLI command that the palette mirrors.
-_CLI = {"claude": "ccswap", "codex": "ccswap codex", "agy": "ccswap agy"}
+_CLI = {"claude": "ccswap", "codex": "ccswap codex", "agy": "ccswap agy", "grok": "ccswap grok"}
 
 
 @dataclass(frozen=True)

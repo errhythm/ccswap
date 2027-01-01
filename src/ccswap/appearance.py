@@ -174,7 +174,7 @@ def cli_should_probe(argv: list[str], *, colors_enabled: bool) -> bool:
         return False
     if argv and argv[0] in ("run", "rc", "remote-control"):
         return False
-    if argv[:1] in (["codex"], ["claude"], ["agy"], ["opencode-ultra"]) and next(
+    if argv[:1] in (["codex"], ["claude"], ["agy"], ["opencode-ultra"], ["grok"]) and next(
         (arg for arg in argv[1:] if not arg.startswith("-")), None
     ) in ("run", "resume", "export-cred"):
         return False

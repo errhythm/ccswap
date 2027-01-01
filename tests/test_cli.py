@@ -1318,7 +1318,7 @@ class TestJsonOutputCli:
 
         out = json.loads(capsys.readouterr().out)
         # `providers` is the additive registry view; the v1 sections stay as-is.
-        assert [p["id"] for p in out.pop("providers")] == ["claude", "codex", "agy", "opencode-ultra"]
+        assert [p["id"] for p in out.pop("providers")] == ["claude", "codex", "agy", "opencode-ultra", "grok"]
         assert out == {
             "claude": claude_payload,
             "codex": codex_payload,
@@ -1330,6 +1330,7 @@ class TestJsonOutputCli:
                 "accounts": [],
                 "creditKeys": [],
             },
+            "grok": {"schemaVersion": 1, "provider": "grok", "activeAccountNumber": None, "accounts": []},
         }
 
     def test_list_json_failing_provider_is_null_with_error(self, capsys, provider_factory):
