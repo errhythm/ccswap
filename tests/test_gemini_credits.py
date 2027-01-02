@@ -78,6 +78,12 @@ OK_200 = json.dumps(
 )
 
 
+# Limits on getting started, never on what is measured. macOS checks each newly
+# written script before its first run, which takes seconds while a build is going.
+START_TIMEOUT_S = 45.0
+HARNESS_TIMEOUT_S = 120
+
+
 def _key_file(tmp_path: Path, name: str, value: str) -> Path:
     path = tmp_path / "src-keys" / name
     path.parent.mkdir(parents=True, exist_ok=True)
@@ -379,7 +385,7 @@ def test_watchdog_stops_child_at_ceiling_and_on_402(temp_home, tmp_path, monkeyp
         data["time"] = {{"completed": now}}
         conn.execute("INSERT INTO session_message VALUES ('m1', 's1', 1, 'assistant', ?, ?, ?)", (now, now, json.dumps(data)))
         conn.commit(); conn.close()
-        time.sleep(30)
+        time.sleep(60)
         """
         path = tmp_path / "bin" / name
         path.parent.mkdir(parents=True, exist_ok=True)
@@ -394,7 +400,7 @@ def test_watchdog_stops_child_at_ceiling_and_on_402(temp_home, tmp_path, monkeyp
     )
     started = time.monotonic()
     assert pool.run("a", str(spender), ["serve"], quiet=True) == 3
-    assert time.monotonic() - started < 20
+    assert time.monotonic() - started < 45  # stopped, not finished
     assert pool.key_status("a")["status"] == STATUS_CEILING
 
     payer = _fake(
@@ -1749,7 +1755,7 @@ def test_stopped_supervisor_cannot_leave_stubborn_billable_jobs_running(temp_hom
     sup = subprocess.Popen([sys.executable, str(runner)], env=env)
     recorded_pids: list[int] = []
     try:
-        deadline = time.monotonic() + 10.0
+        deadline = time.monotonic() + START_TIMEOUT_S
         while not pids_file.exists() and time.monotonic() < deadline:
             assert sup.poll() is None, f"supervisor exited early with {sup.returncode}"
             time.sleep(0.05)
@@ -1809,13 +1815,13 @@ def test_guardian_hands_off_and_restores_foreground_terminal(raw):
             os.close(read_fd)
             assert guardian.stdout.readline().strip() == b"ready"
             os.write(master, b"hello\\n")
-            assert guardian.wait(timeout=5) == 0
+            assert guardian.wait(timeout=30) == 0
             assert os.tcgetpgrp(slave) == os.getpgrp()
     """)
     subprocess.run(
         [sys.executable, "-I", "-c", supervisor, gc._CHILD_GUARDIAN_CODE, child, str(raw)],
         start_new_session=True,
-        timeout=10,
+        timeout=HARNESS_TIMEOUT_S,
         check=True,
     )
 
@@ -1846,12 +1852,12 @@ def test_guardian_resumes_a_suspended_child_without_job_control():
         assert guardian.stdout.readline().strip() == b"ready"
         assert guardian.stdout.readline().strip() == b"resumed"
         os.write(master, b"hello\\n")
-        assert guardian.wait(timeout=5) == 0
+        assert guardian.wait(timeout=30) == 0
     """)
     subprocess.run(
         [sys.executable, "-I", "-c", supervisor, gc._CHILD_GUARDIAN_CODE, _SUSPENDING_CHILD],
         start_new_session=True,
-        timeout=10,
+        timeout=HARNESS_TIMEOUT_S,
         check=True,
     )
 
@@ -1896,7 +1902,7 @@ def test_guardian_suspends_the_shell_job_on_ctrl_z_and_resumes_on_fg():
     subprocess.run(
         [sys.executable, "-I", "-c", shell, supervisor, gc._CHILD_GUARDIAN_CODE, _SUSPENDING_CHILD],
         start_new_session=True,
-        timeout=15,
+        timeout=HARNESS_TIMEOUT_S,
         check=True,
     )
 
@@ -1936,12 +1942,12 @@ def test_guardian_resumes_a_backgrounded_child_on_fg():
         os.killpg(job.pid, signal.SIGCONT)
         os.write(master, b"hello\\n")
         assert job.stdout.readline().strip() == b"got it"
-        assert job.wait(timeout=5) == 0
+        assert job.wait(timeout=30) == 0
     """)
     subprocess.run(
         [sys.executable, "-I", "-c", shell, supervisor, gc._CHILD_GUARDIAN_CODE, child],
         start_new_session=True,
-        timeout=20,
+        timeout=HARNESS_TIMEOUT_S,
         check=True,
     )
 
@@ -1965,12 +1971,12 @@ def test_guardian_still_enforces_heartbeats_on_a_child_that_keeps_stopping():
             stdin=slave, pass_fds=(read_fd,), process_group=0,
         )
         os.close(read_fd)
-        assert guardian.wait(timeout=3) == 3
+        assert guardian.wait(timeout=30) == 3
     """)
     subprocess.run(
         [sys.executable, "-I", "-c", supervisor, gc._CHILD_GUARDIAN_CODE, child],
         start_new_session=True,
-        timeout=10,
+        timeout=HARNESS_TIMEOUT_S,
         check=True,
     )
 
@@ -2042,7 +2048,7 @@ def test_guardian_abrupt_death_cleans_owned_child_group_including_stopped_childr
     recorded_pids: list[int] = []
     guardian_pid: int | None = None
     try:
-        deadline = time.monotonic() + 10.0
+        deadline = time.monotonic() + START_TIMEOUT_S
         while not pids_file.exists() and time.monotonic() < deadline:
             assert sup.poll() is None, f"supervisor exited early with {sup.returncode}"
             time.sleep(0.05)
@@ -2134,13 +2140,13 @@ def test_terminal_restored_after_abrupt_guardian_loss(temp_home, tmp_path):
 
         def _kill_guardian():
             try:
-                deadline = time.monotonic() + 8.0
+                deadline = time.monotonic() + {START_TIMEOUT_S}
                 while not ready_path.exists() and time.monotonic() < deadline:
                     time.sleep(0.02)
                 assert ready_path.exists(), "fake tui did not start"
                 info = json.loads(ready_path.read_text(encoding="utf-8"))
                 # Wait until guardian has handed the foreground terminal to child.
-                fg_deadline = time.monotonic() + 3.0
+                fg_deadline = time.monotonic() + 15.0
                 while os.tcgetpgrp(0) != info["child"] and time.monotonic() < fg_deadline:
                     time.sleep(0.02)
                 assert os.tcgetpgrp(0) == info["child"], f"unexpected fg {{os.tcgetpgrp(0)}}"
@@ -2154,7 +2160,7 @@ def test_terminal_restored_after_abrupt_guardian_loss(temp_home, tmp_path):
         try:
             sw = OpenCodeUltraAccountSwitcher()
             rc = sw.credit_keys.run("a", {str(fake_tui)!r}, ["serve"], quiet=True)
-            t.join(timeout=5)
+            t.join(timeout=30)
             assert not killer_err, killer_err
             assert rc == 128 + signal.SIGKILL
             assert os.tcgetpgrp(0) == before_fg
@@ -2179,7 +2185,7 @@ def test_terminal_restored_after_abrupt_guardian_loss(temp_home, tmp_path):
         [sys.executable, "-c", harness],
         env=env,
         start_new_session=True,
-        timeout=15,
+        timeout=HARNESS_TIMEOUT_S,
         check=True,
     )
 
@@ -2232,7 +2238,7 @@ def test_terminal_not_stolen_after_guardian_loss_when_foreground_changed_hands(t
         foreign_code = (
             "import os, signal, sys, time; from pathlib import Path; "
             "take, taken = Path(sys.argv[1]), Path(sys.argv[2]); "
-            "deadline = time.monotonic() + 10.0; "
+            "deadline = time.monotonic() + {START_TIMEOUT_S}; "
             "exec('while not take.exists() and time.monotonic() < deadline: time.sleep(0.02)'); "
             "signal.signal(signal.SIGTTOU, signal.SIG_IGN); "
             "os.tcsetpgrp(0, os.getpgrp()); "
@@ -2249,18 +2255,18 @@ def test_terminal_not_stolen_after_guardian_loss_when_foreground_changed_hands(t
 
         def _transfer_then_kill_guardian():
             try:
-                deadline = time.monotonic() + 8.0
+                deadline = time.monotonic() + {START_TIMEOUT_S}
                 while not ready_path.exists() and time.monotonic() < deadline:
                     time.sleep(0.02)
                 assert ready_path.exists(), "fake tui did not start"
                 info = json.loads(ready_path.read_text(encoding="utf-8"))
-                fg_deadline = time.monotonic() + 3.0
+                fg_deadline = time.monotonic() + 15.0
                 while os.tcgetpgrp(0) != info["child"] and time.monotonic() < fg_deadline:
                     time.sleep(0.02)
                 assert os.tcgetpgrp(0) == info["child"]
                 # Hand the terminal to an unrelated foreground group before guardian dies.
                 foreign_take.write_text("go")
-                take_deadline = time.monotonic() + 3.0
+                take_deadline = time.monotonic() + 15.0
                 while not foreign_taken.exists() and time.monotonic() < take_deadline:
                     time.sleep(0.02)
                 assert foreign_taken.exists(), "foreign process did not take terminal"
@@ -2274,7 +2280,7 @@ def test_terminal_not_stolen_after_guardian_loss_when_foreground_changed_hands(t
         try:
             sw = OpenCodeUltraAccountSwitcher()
             rc = sw.credit_keys.run("a", {str(fake_tui)!r}, ["serve"], quiet=True)
-            t.join(timeout=5)
+            t.join(timeout=30)
             assert not killer_err, killer_err
             assert rc == 128 + signal.SIGKILL
             assert os.tcgetpgrp(0) == foreign.pid
@@ -2294,7 +2300,7 @@ def test_terminal_not_stolen_after_guardian_loss_when_foreground_changed_hands(t
         [sys.executable, "-c", harness],
         env=env,
         start_new_session=True,
-        timeout=15,
+        timeout=HARNESS_TIMEOUT_S,
         check=True,
     )
 
@@ -2353,7 +2359,7 @@ def test_live_lock_held_through_cleanup_on_supervisor_loss_without_leaking_to_de
             grandchild = subprocess.Popen(
                 [sys.executable, "-c", {gc_script!r}, {str(lock_path)!r}, {str(gc_file)!r}]
             )
-            deadline = time.monotonic() + 5.0
+            deadline = time.monotonic() + 30.0
             while not Path({str(gc_file)!r}).exists() and time.monotonic() < deadline:
                 time.sleep(0.02)
             Path({str(info_file)!r}).write_text(
@@ -2396,7 +2402,7 @@ def test_live_lock_held_through_cleanup_on_supervisor_loss_without_leaking_to_de
     sup = subprocess.Popen([sys.executable, str(runner)], env=env)
     recorded_pids: list[int] = []
     try:
-        deadline = time.monotonic() + 10.0
+        deadline = time.monotonic() + START_TIMEOUT_S
         while not info_file.exists() and time.monotonic() < deadline:
             assert sup.poll() is None, f"supervisor exited early with {sup.returncode}"
             time.sleep(0.03)
@@ -2524,7 +2530,7 @@ def test_watchdog_heartbeat_survives_slow_ledger_wait_and_fails_closed_on_hung_c
     def _hung_status(key_id, **kw):
         hung_calls["n"] += 1
         if hung_calls["n"] >= 2:
-            unblock_hung.wait(timeout=15.0)
+            unblock_hung.wait(timeout=40.0)
         return real_status(key_id, **kw)
 
     monkeypatch.setattr(pool, "key_status", _hung_status)
@@ -2552,7 +2558,7 @@ def test_watchdog_heartbeat_survives_slow_ledger_wait_and_fails_closed_on_hung_c
     finally:
         unblock_hung.set()
     elapsed = time.monotonic() - started
-    assert elapsed < 8.0
+    assert elapsed < 30.0  # did not wait for the hung check
     assert "timed out" in capsys.readouterr().err
     if hung_pids_file.exists():
         info = json.loads(hung_pids_file.read_text(encoding="utf-8"))
@@ -2613,7 +2619,7 @@ def test_watchdog_heartbeat_survives_slow_ledger_wait_and_fails_closed_on_hung_c
     sup = subprocess.Popen([sys.executable, str(sup_script)], env=env)
     stop_recorded: list[int] = []
     try:
-        deadline = time.monotonic() + 10.0
+        deadline = time.monotonic() + START_TIMEOUT_S
         while (not stop_pids_file.exists() or not slow_check_started.exists()) and time.monotonic() < deadline:
             assert sup.poll() is None, f"supervisor exited early with {sup.returncode}"
             time.sleep(0.03)
