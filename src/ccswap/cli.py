@@ -1070,6 +1070,7 @@ def _keeper_command(argv: list[str]) -> None:
     lease.add_argument("--current", metavar="NAME")
     lease.add_argument("--prefer", metavar="NAME")
     commands.add_parser("exchange-files", help="reconcile shared files from stdin (used over SSH)")
+    commands.add_parser("exchange-t3-favorites", help="reconcile T3 Code favorites from stdin (used over SSH)")
     connect = commands.add_parser("connect", help="choose what this machine gets from a keeper")
     connect.add_argument("host", help="the keeper's SSH host name, or 'local' on the keeper itself")
     connect.add_argument("providers", nargs="*", metavar="PROVIDER", help=", ".join(keeper.PROVIDERS))
@@ -1077,7 +1078,9 @@ def _keeper_command(argv: list[str]) -> None:
                          help="account to use while it has quota left")
     connect.add_argument("--files", nargs="*", metavar="PATH",
                          help=f"share these files (default: {', '.join(keeper_files.DEFAULT_FILES)})")
-    sync = commands.add_parser("sync", help="borrow logins and exchange shared files now")
+    connect.add_argument("--t3-favorites", action="store_true",
+                         help="keep T3 Code favorite models the same on every machine")
+    sync = commands.add_parser("sync", help="borrow logins, shared files, and T3 favorites now")
     sync.add_argument("--replace", action="store_true",
                       help="back up this machine's own login and borrow instead")
     sync.add_argument("--use", choices=("mine", "theirs", "keeper"), help="settle files changed on both sides")
@@ -1098,7 +1101,7 @@ def _keeper_command(argv: list[str]) -> None:
 
 
 def _keeper_action(args) -> int:
-    from ccswap import keeper, keeper_files, launch_agent
+    from ccswap import keeper, keeper_files, keeper_t3, launch_agent
 
     if args.action == "login":
         keeper.login(args.provider, args.name)
@@ -1116,6 +1119,12 @@ def _keeper_action(args) -> int:
         except ValueError as exc:
             raise keeper.KeeperError("the request was not JSON") from exc
         print(json.dumps(keeper_files.exchange(request)))
+    elif args.action == "exchange-t3-favorites":
+        try:
+            request = json.loads(sys.stdin.buffer.read())
+        except ValueError as exc:
+            raise keeper.KeeperError("the request was not JSON") from exc
+        print(json.dumps(keeper_t3.exchange(request)))
     elif args.action == "connect":
         prefer = {}
         for item in args.prefer:
@@ -1129,21 +1138,24 @@ def _keeper_action(args) -> int:
         files = [keeper_files.from_argument(p) for p in (args.files or keeper_files.DEFAULT_FILES)]
         if args.files is None:
             files = []
-        if not args.providers and not files:
-            raise keeper.KeeperError("name a provider to borrow, or pass --files")
-        keeper.connect(args.host, args.providers, prefer, files)
+        if not args.providers and not files and not args.t3_favorites:
+            raise keeper.KeeperError("name a provider to borrow, or pass --files or --t3-favorites")
+        keeper.connect(args.host, args.providers, prefer, files, t3_favorites=args.t3_favorites)
         print(f"Connected to {args.host}. Next: `{_prog_name()} keeper sync`.")
     elif args.action == "sync":
         done, problems = keeper.sync(replace=args.replace)
-        try:
-            more, failed = keeper_files.sync_files(args.use)
-        except ClaudeSwitchError as exc:
-            more, failed = [], [str(exc)]
-        for line in done + more:
+        for step in (keeper_files.sync_files, keeper_t3.sync_t3_favorites):
+            try:
+                more, failed = step(args.use)
+            except ClaudeSwitchError as exc:
+                more, failed = [], [str(exc)]
+            done += more
+            problems += failed
+        for line in done:
             print(line)
-        for line in problems + failed:
+        for line in problems:
             error(f"Error: {line}")
-        return 1 if problems or failed else 0
+        return 1 if problems else 0
     elif args.action == "run":
         while True:
             done, problems = keeper.run_once()
@@ -1174,6 +1186,13 @@ def _keeper_action(args) -> int:
                 print(f"  {provider}: {entry.get('account') or 'not synced yet'}")
             for path in config.get("files") or {}:
                 print(f"  ~/{path}")
+            if "t3_favorites" in config:
+                favs = config["t3_favorites"]
+                if isinstance(favs, list):
+                    detail = "1 model" if len(favs) == 1 else f"{len(favs)} models"
+                else:
+                    detail = "not synced yet"
+                print(f"  t3 favorites: {detail}")
         if sys.platform == "darwin":
             return _print_service_status(
                 launch_agent.status(label=launch_agent.KEEPER_LABEL), "Keeper", "keeper install")

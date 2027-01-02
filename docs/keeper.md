@@ -2,7 +2,7 @@
 
 `ccswap keeper` keeps your logins on one machine that is always on, and lends them to your other machines over SSH. You sign each account in once, on the keeper. The keeper renews the logins, so the other machines never ask you to sign in.
 
-It covers Codex and Grok. It can also keep `CLAUDE.md` and `AGENTS.md` the same everywhere.
+It covers Codex and Grok. It can also keep `CLAUDE.md`, `AGENTS.md`, and T3 Code favorite models the same everywhere.
 
 ## Why not Claude or Antigravity
 
@@ -83,19 +83,29 @@ ccswap keeper sync --use theirs    # the keeper's version wins; yours is saved a
 
 `--use keeper` is an alias for `--use theirs`. The choice applies to every file in conflict. Deleting a shared file on one machine does not delete it elsewhere; the next sync puts it back. To stop sharing it, run `connect` again without it.
 
+## Shared T3 Code favorite models
+
+```bash
+ccswap keeper connect my-server --t3-favorites
+```
+
+`--t3-favorites` syncs the `favorites` list in `~/.t3/userdata/settings.json` across every connected machine, patching only `favorites` atomically so T3 Code hot-reloads the change.
+
+On a machine's first sync, its favorites are unioned with the keeper's list so nothing is lost. After that, each machine tracks the list both sides last agreed on: starring a model on one machine and starring another on a second machine merge cleanly, unstarring removes it everywhere, and an offline machine catches up on its next sync without reverting newer changes. Pass `--use mine` or `--use theirs` on `sync` to force one side's list onto the other.
+
 ## Commands
 
 ```bash
 ccswap keeper login PROVIDER NAME      # sign an account in (codex, grok)
 ccswap keeper remove PROVIDER NAME     # forget it
-ccswap keeper connect HOST [PROVIDER...] [--prefer PROVIDER=NAME] [--files [PATH...]]
+ccswap keeper connect HOST [PROVIDER...] [--prefer PROVIDER=NAME] [--files [PATH...]] [--t3-favorites]
 ccswap keeper sync [--replace] [--use mine|theirs|keeper]
 ccswap keeper status                   # kept logins, what is borrowed, the service
 ccswap keeper install | uninstall      # run it at login (macOS)
 ccswap keeper run                      # the same loop in this terminal
 ```
 
-`lease` and `exchange-files` are what other machines run over SSH.
+`lease`, `exchange-files`, and `exchange-t3-favorites` are what other machines run over SSH.
 
 ## Security
 

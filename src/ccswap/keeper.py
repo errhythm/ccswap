@@ -329,7 +329,13 @@ def client_lock() -> FileLock:
     return FileLock(paths.get_backup_root() / ".keeper-client.lock", timeout=150)
 
 
-def connect(host: str, providers: list[str], prefer: dict[str, str], files: list[str]) -> None:
+def connect(
+    host: str,
+    providers: list[str],
+    prefer: dict[str, str],
+    files: list[str],
+    t3_favorites: bool = False,
+) -> None:
     """Remember which keeper to use. ``local`` is this machine's own."""
     if not host or host.startswith("-") or any(c.isspace() for c in host):
         raise KeeperError("the keeper must be an SSH host name")
@@ -344,8 +350,14 @@ def connect(host: str, providers: list[str], prefer: dict[str, str], files: list
         bases = known.get("files") or {}
         # Another keeper's copy was never agreed on, so start from no base there.
         same_host = known.get("host") == host
-        save_client({"host": host, "providers": entries,
-                     "files": {path: bases.get(path) if same_host else None for path in files}})
+        config: dict[str, Any] = {
+            "host": host,
+            "providers": entries,
+            "files": {path: bases.get(path) if same_host else None for path in files},
+        }
+        if t3_favorites:
+            config["t3_favorites"] = known.get("t3_favorites") if same_host and "t3_favorites" in known else None
+        save_client(config)
 
 
 def call_keeper(host: str, words: list[str], stdin: str = "") -> dict[str, Any]:
@@ -467,12 +479,12 @@ def sync(providers: list[str] | None = None, replace: bool = False) -> tuple[lis
 
 def run_once() -> tuple[list[str], list[str]]:
     """One pass of the service: renew what this machine keeps, sync what it shares."""
-    from ccswap import keeper_files
+    from ccswap import keeper_files, keeper_t3
 
     renewed, problems = renew_all()
     done = [f"renewed {name}" for name in renewed]
     if client_config() is not None:
-        for step in (sync, keeper_files.sync_files):
+        for step in (sync, keeper_files.sync_files, keeper_t3.sync_t3_favorites):
             try:
                 lines, failed = step()
             except ClaudeSwitchError as exc:

@@ -12,7 +12,7 @@ from pathlib import Path
 
 import pytest
 
-from ccswap import cli, keeper, keeper_files, launch_agent
+from ccswap import cli, keeper, keeper_files, keeper_t3, launch_agent
 from ccswap.codex_usage import CodexUsageError
 from ccswap.keeper import KeeperError
 
@@ -116,6 +116,7 @@ def ssh(on, monkeypatch):
 
     monkeypatch.setattr(keeper, "call_keeper", call)
     monkeypatch.setattr(keeper_files, "call_keeper", call)
+    monkeypatch.setattr(keeper_t3, "call_keeper", call)
 
     def use(name):
         here["name"] = name
@@ -646,3 +647,183 @@ cli._keeper_command(sys.argv[2:])
                 child.kill()
                 server.shutdown()
                 thread.join()
+
+
+# --- T3 Code favorites ----------------------------------------------------
+
+
+def _t3_settings(home: Path, favorites, **extra) -> Path:
+    path = home / ".t3" / "userdata" / "settings.json"
+    path.parent.mkdir(parents=True, exist_ok=True)
+    payload = {"environmentName": home.name, **extra}
+    if favorites is not None:
+        payload["favorites"] = favorites
+    path.write_text(json.dumps(payload, indent=2) + "\n", encoding="utf-8")
+    return path
+
+
+def _fav(provider: str, model: str) -> dict[str, str]:
+    return {"provider": provider, "model": model}
+
+
+def test_t3_favorites_union_on_first_sync_then_propagate_stars_and_unstars(ssh):
+    mac = ssh("mac")
+    mac_settings = _t3_settings(mac, [_fav("codex", "gpt-6.3-astra"), _fav("claudeAgent", "claude-opus-5-6")])
+    keeper.connect("mini", [], {}, [], t3_favorites=True)
+    assert keeper_t3.sync_t3_favorites() == (["t3 favorites: shared with the keeper (2 models)"], [])
+
+    laptop = ssh("laptop")
+    laptop_settings = _t3_settings(laptop, [_fav("cursor", "grok-5-beta")], idleCompaction="onReturn")
+    keeper.connect("mini", [], {}, [], t3_favorites=True)
+    done, problems = keeper_t3.sync_t3_favorites()
+    assert problems == []
+    assert done == ["t3 favorites: updated from the keeper (3 models)"]
+    laptop_doc = json.loads(laptop_settings.read_text())
+    assert laptop_doc["idleCompaction"] == "onReturn"
+    assert laptop_doc["favorites"] == [
+        _fav("codex", "gpt-6.3-astra"),
+        _fav("claudeAgent", "claude-opus-5-6"),
+        _fav("cursor", "grok-5-beta"),
+    ]
+
+    # Pulling back on mac delivers laptop's favorite without losing mac's.
+    ssh("mac")
+    assert keeper_t3.sync_t3_favorites()[1] == []
+    assert json.loads(mac_settings.read_text())["favorites"] == laptop_doc["favorites"]
+
+    # Concurrent star on mac and star on laptop merge cleanly.
+    _t3_settings(mac, laptop_doc["favorites"] + [_fav("antigravity", "gemini-4-neon")])
+    assert keeper_t3.sync_t3_favorites()[1] == []
+    ssh("laptop")
+    _t3_settings(laptop, laptop_doc["favorites"] + [_fav("opencode", "reef/re")])
+    assert keeper_t3.sync_t3_favorites()[1] == []
+    expected = laptop_doc["favorites"] + [_fav("antigravity", "gemini-4-neon"), _fav("opencode", "reef/re")]
+    assert json.loads(laptop_settings.read_text())["favorites"] == expected
+
+    # Unstarring on laptop removes the model on mac too.
+    _t3_settings(laptop, [x for x in expected if x["model"] != "grok-5-beta"])
+    assert keeper_t3.sync_t3_favorites()[1] == []
+    ssh("mac")
+    assert keeper_t3.sync_t3_favorites()[1] == []
+    assert _fav("cursor", "grok-5-beta") not in json.loads(mac_settings.read_text())["favorites"]
+    assert _fav("opencode", "reef/re") in json.loads(mac_settings.read_text())["favorites"]
+
+
+def test_t3_favorites_offline_machine_catches_up_without_reverting_newer_changes(ssh):
+    mac = ssh("mac")
+    _t3_settings(mac, [_fav("codex", "gpt-6.3-astra"), _fav("cursor", "grok-5-beta")])
+    keeper.connect("mini", [], {}, [], t3_favorites=True)
+    assert keeper_t3.sync_t3_favorites()[1] == []
+
+    asleep = ssh("asleep")
+    asleep_settings = _t3_settings(asleep, [])
+    keeper.connect("mini", [], {}, [], t3_favorites=True)
+    assert keeper_t3.sync_t3_favorites()[1] == []
+
+    # While `asleep` is offline, mac unstars grok-5-beta and stars gemini-4-neon.
+    ssh("mac")
+    _t3_settings(mac, [_fav("codex", "gpt-6.3-astra"), _fav("antigravity", "gemini-4-neon")])
+    assert keeper_t3.sync_t3_favorites()[1] == []
+
+    # When `asleep` wakes up, it still matches its last base, so it adopts mac's state.
+    ssh("asleep")
+    assert keeper_t3.sync_t3_favorites()[1] == []
+    assert json.loads(asleep_settings.read_text())["favorites"] == [
+        _fav("codex", "gpt-6.3-astra"),
+        _fav("antigravity", "gemini-4-neon"),
+    ]
+
+
+@pytest.mark.parametrize("use,wanted_model", [("mine", "laptop-only"), ("keeper", "mac-only")])
+def test_t3_favorites_use_flag_overrides(ssh, use, wanted_model):
+    mac = ssh("mac")
+    _t3_settings(mac, [_fav("codex", "mac-only")])
+    keeper.connect("mini", [], {}, [], t3_favorites=True)
+    keeper_t3.sync_t3_favorites()
+
+    laptop = ssh("laptop")
+    laptop_settings = _t3_settings(laptop, [_fav("codex", "laptop-only")])
+    keeper.connect("mini", [], {}, [], t3_favorites=True)
+    assert keeper_t3.sync_t3_favorites(use)[1] == []
+    assert json.loads(laptop_settings.read_text())["favorites"] == [_fav("codex", wanted_model)]
+
+
+def test_t3_favorites_concurrent_edit_and_missing_settings(ssh, monkeypatch):
+    mac = ssh("mac")
+    _t3_settings(mac, [_fav("codex", "gpt-6.3-astra")])
+    keeper.connect("mini", [], {}, [], t3_favorites=True)
+    keeper_t3.sync_t3_favorites()
+
+    # Missing T3 settings reports a problem cleanly without creating a file.
+    missing = ssh("missing")
+    keeper.connect("mini", [], {}, [], t3_favorites=True)
+    done, problems = keeper_t3.sync_t3_favorites()
+    assert done == [] and "not found" in problems[0]
+    assert not (missing / ".t3" / "userdata" / "settings.json").exists()
+
+    # Concurrent edit during SSH call aborts write without clobbering.
+    laptop = ssh("laptop")
+    laptop_settings = _t3_settings(laptop, [])
+    keeper.connect("mini", [], {}, [], t3_favorites=True)
+    real_call = keeper_t3.call_keeper
+
+    def slow(*args):
+        answer = real_call(*args)
+        _t3_settings(laptop, [_fav("cursor", "typed-meanwhile")])
+        return answer
+
+    monkeypatch.setattr(keeper_t3, "call_keeper", slow)
+    assert "changed during the sync" in keeper_t3.sync_t3_favorites()[1][0]
+    assert json.loads(laptop_settings.read_text())["favorites"] == [_fav("cursor", "typed-meanwhile")]
+
+
+def test_t3_favorites_cli_connect_sync_status_and_local_keeper(ssh, capsys):
+    mini = ssh("mini")
+    mini_settings = _t3_settings(mini, [_fav("codex", "gpt-6.3-astra")])
+    assert _cli("connect", "local", "--t3-favorites") == 0
+    assert _cli("sync") == 0
+    assert "t3 favorites: shared with the keeper" in capsys.readouterr().out
+
+    laptop = ssh("laptop")
+    laptop_settings = _t3_settings(laptop, None)
+    assert _cli("connect", "mini", "--t3-favorites") == 0
+    assert _cli("sync") == 0
+    out = capsys.readouterr().out
+    assert "t3 favorites: updated from the keeper (1 model)" in out
+    assert json.loads(laptop_settings.read_text())["favorites"] == [_fav("codex", "gpt-6.3-astra")]
+
+    assert _cli("status") == 0
+    assert "t3 favorites: 1 model" in capsys.readouterr().out
+    # Local keeper also runs inside run_once().
+    ssh("mini")
+    _t3_settings(mini, [_fav("codex", "gpt-6.3-astra"), _fav("antigravity", "gemini-4-neon")])
+    done, problems = keeper.run_once()
+    assert problems == [] and any("t3 favorites" in line for line in done)
+    assert len(json.loads(mini_settings.read_text())["favorites"]) == 2
+
+
+@pytest.mark.parametrize("bad", ["nope", {"favorites": "nope"}, {"favorites": [{"provider": "", "model": "x"}]}, {"favorites": [{"provider": "codex"}]}])
+def test_t3_favorites_rejects_malformed_payloads(on, bad):
+    with pytest.raises(KeeperError):
+        keeper_t3.exchange(bad)
+
+
+@pytest.mark.skipif(os.name != "posix", reason="symlinks and modes")
+def test_t3_favorites_preserves_symlink_and_mode(ssh):
+    mac = ssh("mac")
+    _t3_settings(mac, [_fav("codex", "gpt-6.3-astra")])
+    keeper.connect("mini", [], {}, [], t3_favorites=True)
+    keeper_t3.sync_t3_favorites()
+
+    laptop = ssh("laptop")
+    link = _t3_settings(laptop, [])
+    real = link.parent / "real-settings.json"
+    link.rename(real)
+    real.chmod(0o600)
+    link.symlink_to(real)
+    keeper.connect("mini", [], {}, [], t3_favorites=True)
+    assert keeper_t3.sync_t3_favorites()[1] == []
+    assert link.is_symlink()
+    assert stat.S_IMODE(real.stat().st_mode) == 0o600
+    assert json.loads(real.read_text())["favorites"] == [_fav("codex", "gpt-6.3-astra")]
+
