@@ -31,10 +31,15 @@ def _keys(screen) -> tuple[list[str], list]:
 
 
 async def _footer(pilot, width):
+    """The footer's labels once it has settled: two looks alike, and it fits."""
     await settle(pilot)
+    seen = None
     for _ in range(20):
         await pilot.pause()
-    labels, keys = _keys(pilot.app.screen)
+        labels, keys = _keys(pilot.app.screen)
+        last, seen = seen, [(label, key.region) for label, key in zip(labels, keys)]
+        if seen == last and keys and all(0 < k.region.right <= width for k in keys):
+            break
     palette = next(k for k in keys if k.has_class("-command-palette"))
     for key in keys:  # every key drawn whole, none under the palette key
         assert key.region.width >= len(f"{key.key_display} {key.description}")
@@ -61,57 +66,57 @@ WIDE = {
 }
 
 
-async def _goto(pilot, state):
-    app = pilot.app
-    if state == "switch":
-        await pilot.press("s")
-    elif state == "watch":
-        await pilot.press("w")
-    elif state == "watch-selecting":
-        await pilot.press("w")
-        await settle(pilot)
-        await pilot.press("s")
-    elif state == "auto":
-        app.open_auto("claude")
-    elif state == "auto-adjusting":
-        app.open_auto("claude")
-        await settle(pilot)
-        await pilot.press("t")
-        await settle(pilot)
-        app.pop_screen()  # the popup; the auto view's footer is what stays
-    elif state == "settings":
-        await pilot.press("comma")
-    elif state == "settings-editing":
-        await pilot.press("comma")
-        await settle(pilot)
-        await pilot.press("enter")  # Theme: edit mode
-    elif state == "settings-sections":
-        await pilot.press("comma")
-        await settle(pilot)
-        await pilot.press("left")
-    await settle(pilot)
+# What to press for each state, from the one before it in its chain.
+STEPS = {
+    "dashboard": (),
+    "switch": ("s",),
+    "watch": ("w",),
+    "watch-selecting": ("s",),
+    "settings": ("comma",),
+    "settings-editing": ("enter",),  # Theme: edit mode
+    "settings-sections": ("escape", "left"),
+}
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("width", [80, 132])
 @pytest.mark.parametrize(
-    "state, width",
-    [(state, width) for state in NARROW for width in (80, 132)] + [("settings-sections", 132)],
+    "chain",
+    [
+        ("dashboard", "switch"),
+        ("watch", "watch-selecting"),
+        ("auto", "auto-adjusting"),
+        ("settings", "settings-editing", "settings-sections"),
+    ],
+    ids=lambda chain: chain[0],
 )
-async def test_footer_keys_per_screen_never_clip(tmp_path, fake_engine, state, width):
+async def test_footer_keys_per_screen_never_clip(tmp_path, fake_engine, chain, width):
     app = make_app(FakeSwitcher([make_account(1, active=True), make_account(2)], tmp_path))
     async with app.run_test(size=(width, 30)) as pilot:
         await settle(pilot)
-        await _goto(pilot, state)
-        if state == "auto-adjusting":
-            assert app.screen._adjusting
-        expected = list(WIDE.get(state, NARROW.get(state, [])) if width >= 100 else NARROW[state])
-        if width >= 100:  # ^t Theme comes back before m Mask
-            expected.insert(expected.index("m Mask off"), "^t Theme")
-        assert await _footer(pilot, width) == expected
-        assert app.screen.query_one("CswapFooter").compact is (width < 100)
-        if width == 80:
-            await pilot.resize_terminal(72, 30)
-            assert await _footer(pilot, 72), state  # asserts every key fits left of ^p palette
+        for state in chain:
+            if state == "settings-sections" and width < 100:
+                continue  # narrow screens have no section pane
+            if state == "auto":
+                app.open_auto("claude")
+            elif state == "auto-adjusting":
+                await pilot.press("t")
+                await settle(pilot)
+                app.pop_screen()  # the popup; the auto view's footer is what stays
+            else:
+                await pilot.press(*STEPS[state])
+            await settle(pilot)
+            if state == "auto-adjusting":
+                assert app.screen._adjusting
+            expected = list(WIDE.get(state, NARROW.get(state, [])) if width >= 100 else NARROW[state])
+            if width >= 100:  # ^t Theme comes back before m Mask
+                expected.insert(expected.index("m Mask off"), "^t Theme")
+            assert await _footer(pilot, width) == expected, state
+            assert app.screen.query_one("CswapFooter").compact is (width < 100), state
+            if width == 80:
+                await pilot.resize_terminal(72, 30)
+                assert await _footer(pilot, 72), state  # asserts every key fits left of ^p palette
+                await pilot.resize_terminal(80, 30)
         for engine in list(_FakeEngine.instances):
             engine.stop()
 
@@ -1078,19 +1083,6 @@ async def test_settings_never_opens_over_an_auto_view(tmp_path, fake_engine):  #
             engine.stop()
 
 
-@pytest.mark.asyncio
-async def test_settings_is_never_stacked_twice(tmp_path):  # 6
-    app = make_app(FakeSwitcher([make_account(1, active=True)], tmp_path))
-    async with app.run_test(size=(100, 30)) as pilot:
-        await settle(pilot)
-        app.open_settings()
-        await settle(pilot)
-        assert "Settings" not in _palette_labels(app)
-        app.open_settings()
-        await settle(pilot)
-        assert [type(s).__name__ for s in app.screen_stack].count("SettingsScreen") == 1
-
-
 def _weekly(tmp_path, **autoswitch):
     (tmp_path / "settings.json").write_text(
         json.dumps({"autoswitch": {"weeklyThreshold": 80, **autoswitch}})
@@ -1345,7 +1337,7 @@ async def test_switch_best_on_a_codex_row_asks_first(tmp_path):  # 4
 
 
 @pytest.mark.asyncio
-async def test_auto_view_never_opens_over_settings(tmp_path, fake_engine):  # 5
+async def test_neither_auto_view_nor_settings_opens_over_settings(tmp_path, fake_engine):  # 5
     app = make_app(FakeSwitcher([make_account(1, active=True)], tmp_path))
     async with app.run_test(size=(100, 30)) as pilot:
         await settle(pilot)
@@ -1353,6 +1345,10 @@ async def test_auto_view_never_opens_over_settings(tmp_path, fake_engine):  # 5
         app.open_settings()
         await settle(pilot)
         assert not any(label.startswith("Open auto-switch") for label in _palette_labels(app))
+        assert "Settings" not in _palette_labels(app)
+        app.open_settings()
+        await settle(pilot)
+        assert [type(s).__name__ for s in app.screen_stack].count("SettingsScreen") == 1
         app.open_auto("claude")
         app.action_open_auto()
         await settle(pilot)
@@ -1657,22 +1653,24 @@ async def test_auto_switch_row_ignores_enter_while_it_is_working(tmp_path, auto_
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize(
-    "state, keys, told",
-    [
-        ("on", ("right", "enter"), True),
-        ("on", ("right", "escape"), False),  # put back: nothing to apply
-        ("on", ("enter",), False),  # unchanged
-        ("off", ("right", "enter"), False),
-    ],
-)
+@pytest.mark.parametrize("state", ["on", "off"])
 async def test_a_kept_auto_switch_edit_says_the_service_needs_a_restart(
-    tmp_path, auto_service, state, keys, told
+    tmp_path, auto_service, state
 ):
     auto_service.state = state
     app = make_app(FakeSwitcher([make_account(1, active=True)], tmp_path))
+
+    def told():
+        return any("off and on" in n for n in _notices(app))
+
     async with app.run_test(size=(132, 40)) as pilot:
         await _on_auto_row(pilot)
-        await pilot.press("down", "enter", *keys)  # Threshold
+        await pilot.press("down", "enter", "enter")  # Threshold, unchanged
         await settle(pilot)
-        assert any("off and on" in n for n in _notices(app)) is told
+        assert not told()
+        await pilot.press("enter", "right", "escape")  # put back: nothing to apply
+        await settle(pilot)
+        assert not told()
+        await pilot.press("enter", "right", "enter")
+        await settle(pilot)
+        assert told() is (state == "on")

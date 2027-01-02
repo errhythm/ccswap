@@ -60,7 +60,9 @@ def _child_pytest(tmp_path, worker, *opts):
         env["PYTEST_XDIST_WORKER"] = "gw0"
     done = subprocess.run(
         [sys.executable, "-c", CHILD, "-q", "-p", "no:cacheprovider",
-         "-p", "tests.conftest", f"--rootdir={tmp_path}", str(tmp_path), *opts],
+         "-p", "tests.conftest", f"--rootdir={tmp_path}",
+         # Its own: in the shared one, the child deletes the last full run's folders.
+         f"--basetemp={tmp_path / 'base'}", str(tmp_path), *opts],
         cwd=ROOT, env=env, capture_output=True, text=True,
     )
     return done.returncode, done.stdout.splitlines()[-1], done.stdout + done.stderr

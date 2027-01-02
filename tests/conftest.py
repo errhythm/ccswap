@@ -20,7 +20,6 @@ from pathlib import Path
 from unittest.mock import patch
 
 import pytest
-from textual import _wait as _textual_wait
 
 from ccswap import macos_keychain as _macos_keychain
 from ccswap import oauth as _oauth
@@ -469,11 +468,6 @@ class _KeychainStore:
 
     def delete_password(self, service: str, account: str) -> None:
         self.data.pop((service, account), None)  # absent = no-op (rc 44)
-
-
-# Textual's Pilot waits for the process to go idle after every key and click, in
-# 20 ms steps. Shorter steps ask the same question sooner.
-_textual_wait.SLEEP_GRANULARITY = 1 / 200
 
 
 # pytest's numbered temp folders list the whole base folder to find the next

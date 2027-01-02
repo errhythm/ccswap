@@ -1925,9 +1925,12 @@ def test_guardian_resumes_a_backgrounded_child_on_fg():
         )
         os.close(read_fd)
         while guardian.poll() is None:
-            os.write(write_fd, b".")
+            try:
+                os.write(write_fd, b".")
+            except BrokenPipeError:  # it finished since the poll
+                break
             time.sleep(0.3)
-        sys.exit(guardian.returncode)
+        sys.exit(guardian.wait())
     """)
     shell = textwrap.dedent("""
         import fcntl, os, signal, subprocess, sys, termios, time
