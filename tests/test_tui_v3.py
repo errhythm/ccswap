@@ -79,7 +79,7 @@ STEPS = {
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("width", [80, 132])
+@pytest.mark.parametrize("width", [72, 80, 132])
 @pytest.mark.parametrize(
     "chain",
     [
@@ -108,15 +108,15 @@ async def test_footer_keys_per_screen_never_clip(tmp_path, fake_engine, chain, w
             await settle(pilot)
             if state == "auto-adjusting":
                 assert app.screen._adjusting
+            labels = await _footer(pilot, width)  # asserts every key fits left of ^p palette
+            assert labels, state
+            if width == 72:
+                continue  # too narrow for the whole list
             expected = list(WIDE.get(state, NARROW.get(state, [])) if width >= 100 else NARROW[state])
             if width >= 100:  # ^t Theme comes back before m Mask
                 expected.insert(expected.index("m Mask off"), "^t Theme")
-            assert await _footer(pilot, width) == expected, state
+            assert labels == expected, state
             assert app.screen.query_one("CswapFooter").compact is (width < 100), state
-            if width == 80:
-                await pilot.resize_terminal(72, 30)
-                assert await _footer(pilot, 72), state  # asserts every key fits left of ^p palette
-                await pilot.resize_terminal(80, 30)
         for engine in list(_FakeEngine.instances):
             engine.stop()
 
