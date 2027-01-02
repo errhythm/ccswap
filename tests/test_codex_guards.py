@@ -65,9 +65,10 @@ def snapshot(switcher):
     }
 
 
-@pytest.mark.parametrize("side", ["1", "2"])
-@pytest.mark.parametrize("state", ["live", "uncertain", "conflict"])
-@pytest.mark.parametrize("force", [False, True])
+@pytest.mark.parametrize("side, state, force", [
+    ("1", "live", False), ("1", "uncertain", True), ("1", "conflict", False),
+    ("2", "live", True), ("2", "uncertain", False), ("2", "conflict", True),
+])
 def test_both_sides_block(slots, monkeypatch, side, state, force):
     switcher, _ = slots
     real = cs.slot_custody

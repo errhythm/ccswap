@@ -20,6 +20,7 @@ from ccswap.oauth import credential_fingerprint
 from ccswap.switcher import ClaudeAccountSwitcher
 from ccswap.transfer import export_accounts, import_accounts
 from ccswap.usage_store import FetchRecord
+from tests.matrix import each_value
 
 
 # ---------------------------------------------------------------------------
@@ -764,10 +765,10 @@ class TestValidation:
         with pytest.raises(TransferError, match="must be a JSON object"):
             import_accounts(s, str(f))
 
-    @pytest.mark.parametrize(
-        "field", ["organizationUuid", "organizationName", "uuid", "added"]
-    )
-    @pytest.mark.parametrize("bad_value", [["a", "b"], {"x": 1}, 42])
+    @pytest.mark.parametrize("field, bad_value", each_value(
+        ["organizationUuid", "organizationName", "uuid", "added"],
+        [["a", "b"], {"x": 1}, 42],
+    ))
     def test_string_fields_reject_non_string_types(
         self, temp_home: Path, field: str, bad_value
     ):

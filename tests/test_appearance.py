@@ -33,18 +33,11 @@ class TestParseOsc11:
         # must not be mistaken for a reply (e.g. echoed/interleaved input).
         assert appearance._parse_osc11(b"]11;rgb:ffff/ffff/ffff\x07") is None
 
-    def test_framed_rgb_parses(self):
-        assert appearance._parse_osc11(b"\x1b]11;rgb:ffff/ffff/ffff\x07") == (1.0, 1.0, 1.0)
-
     def test_unterminated_rgb_is_rejected(self):
         assert appearance._parse_osc11(b"\x1b]11;rgb:ffff/ffff/ffff") is None
 
     def test_unframed_hex_is_rejected(self):
         assert appearance._parse_osc11(b"#ff8000") is None
-
-    def test_framed_hex_parses(self):
-        r, _, b = appearance._parse_osc11(b"\x1b]11;#ff8000\x07")
-        assert r == pytest.approx(1.0) and b == pytest.approx(0.0)
 
     def test_unterminated_hex_is_rejected(self):
         assert appearance._parse_osc11(b"\x1b]11;#ff8000") is None

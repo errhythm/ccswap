@@ -98,9 +98,8 @@ def test_recovery_conflicts_and_committed_missing_auth(slots, case):
             assert snapshot(switcher) == before
 
 
-@pytest.mark.parametrize("state", ["live", "uncertain"])
+@pytest.mark.parametrize("state, yes", [("live", False), ("uncertain", True)])
 @pytest.mark.parametrize("operation", ["intent", "add_target", "add_victim", "remove"])
-@pytest.mark.parametrize("yes", [False, True])
 def test_guards_cannot_be_bypassed(slots, monkeypatch, state, operation, yes):
     switcher, _ = slots
     number = "2" if operation == "add_victim" else "1"

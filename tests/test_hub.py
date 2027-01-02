@@ -17,6 +17,9 @@ from ccswap.models import AccountSnapshot, AccountsSnapshot
 from ccswap.oauth import build_usage_result
 from ccswap.usage_store import STALE_OK_S, UsageEntry
 
+# serve_forever() looks for shutdown() every 0.5 s by default.
+FAST_STOP = {"poll_interval": 0.01}
+
 CLAUDE_RAW = {
     "five_hour": {"utilization": 42.0, "resets_at": "2026-11-12T15:00:00+00:00"},
     "seven_day": {"utilization": 10.0, "resets_at": "2026-11-18T00:00:00+00:00"},
@@ -147,7 +150,7 @@ def server():
         return _snaps()
 
     srv = ThreadingHTTPServer(("127.0.0.1", 0), hub.make_handler("secret", snapshots))
-    thread = threading.Thread(target=srv.serve_forever, daemon=True)
+    thread = threading.Thread(target=srv.serve_forever, kwargs=FAST_STOP, daemon=True)
     thread.start()
     yield srv, calls
     srv.shutdown()
@@ -208,7 +211,7 @@ def test_half_sent_header_does_not_stall_other_clients(server):
 
 def test_all_providers_failing_is_an_error_not_an_empty_hub():
     srv = ThreadingHTTPServer(("127.0.0.1", 0), hub.make_handler("secret", lambda: {"claude": None, "codex": None}))
-    thread = threading.Thread(target=srv.serve_forever, daemon=True)
+    thread = threading.Thread(target=srv.serve_forever, kwargs=FAST_STOP, daemon=True)
     thread.start()
     try:
         assert _request(srv, "GET", "/v0/management/auth-files", {"Authorization": "Bearer secret"})[0] == 502

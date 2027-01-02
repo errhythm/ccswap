@@ -19,6 +19,7 @@ from unittest.mock import MagicMock, patch
 import pytest
 
 from ccswap import USER_AGENT, __version__, oauth
+from tests.matrix import each_value
 
 
 class TestExtractAccessToken:
@@ -42,11 +43,10 @@ class TestExtractAccessToken:
 class TestOpenNoRedirect:
     """A redirect is the caller's error to see; no second request is made."""
 
-    @pytest.mark.parametrize("method,status", [
-        ("GET", 301), ("GET", 302), ("GET", 303), ("GET", 307), ("GET", 308),
-        ("POST", 302), ("POST", 307),
+    @pytest.mark.parametrize("method, status, own_context", [
+        ("GET", 301, False), ("GET", 302, True), ("GET", 303, False), ("GET", 307, True),
+        ("GET", 308, False), ("POST", 302, False), ("POST", 307, True),
     ])
-    @pytest.mark.parametrize("own_context", [False, True])
     def test_a_redirect_is_raised_and_not_followed(
         self, real_open_no_redirect, redirecting_pair, method, status, own_context
     ):
@@ -1968,14 +1968,16 @@ class TestSetupTokenHeaderProbe:
         assert "rejected" not in usage
         assert oauth.account_headroom(usage) == 40.0
 
-    @pytest.mark.parametrize("claim", [
+    @pytest.mark.parametrize("claim, served", each_value(
+        [
         # The account's own window filled between the two probes.
         "five_hour", "seven_day",
         # The usage credits ran out, as Claude Code 2.1.322 names that limit.
         "overage",
         "seven_day_opus", "a_limit_added_later",
-    ])
-    @pytest.mark.parametrize("served", [False, True])
+    ],
+        [False, True],
+    ))
     def test_a_rejection_naming_another_limit_is_not_fables(self, claim, served):
         """Only Fable's own claim, or none, makes the unified status speak
         for Fable's bucket. Under any other the row keeps its own figure

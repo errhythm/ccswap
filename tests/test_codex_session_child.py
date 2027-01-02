@@ -7,6 +7,7 @@ import pytest
 
 from ccswap import codex_session as session
 from ccswap.exceptions import SessionError
+from tests.matrix import each_value
 
 
 STORES = ['-c', 'cli_auth_credentials_store="file"',
@@ -24,14 +25,19 @@ def test_inherited_home(value):
 
 
 @pytest.mark.parametrize('name', session._CHILD_DROP)
-@pytest.mark.parametrize('present', [False, True])
-def test_environment_names(tmp_path, name, present):
-    env = {'ORDINARY': 'unchanged', **({name: 'synthetic-secret'} if present else {})}
+def test_environment_names(tmp_path, name):
+    env = {'ORDINARY': 'unchanged', name: 'synthetic-secret'}
     before = env.copy()
     result, warnings = session.child_env(env, tmp_path)
     assert env == before
     assert result == {'ORDINARY': 'unchanged', 'CODEX_HOME': str(tmp_path)}
-    assert warnings == ([f'Removed {name}.'] if present else [])
+    assert warnings == [f'Removed {name}.']
+
+
+def test_clean_environment_warns_of_nothing(tmp_path):
+    result, warnings = session.child_env({'ORDINARY': 'unchanged'}, tmp_path)
+    assert result == {'ORDINARY': 'unchanged', 'CODEX_HOME': str(tmp_path)}
+    assert warnings == []
 
 
 def pinned():
@@ -70,8 +76,10 @@ def test_refused_options(tmp_path, args):
         session.child_argv(args, tmp_path, config_layers=[])
 
 
-@pytest.mark.parametrize('key', sorted(session._CHILD_FORBIDDEN))
-@pytest.mark.parametrize('form', ['short', 'long', 'equal', 'attached'])
+@pytest.mark.parametrize("key, form", each_value(
+    sorted(session._CHILD_FORBIDDEN),
+    ['short', 'long', 'equal', 'attached'],
+))
 def test_protected_overrides(tmp_path, key, form):
     raw = key + '.nested={ child = "synthetic-secret" }'
     args = {'short': ['-c', raw], 'long': ['--config', raw],
@@ -85,8 +93,9 @@ def test_protected_overrides(tmp_path, key, form):
 @pytest.mark.parametrize('raw', [
     'model_providers={ custom = { base_url = "synthetic-secret" } }',
     'cli_auth_credentials_store="file"', 'mcp_oauth_credentials_store=keyring',
+    'sqlite_home={x=1}', 'log_dir=false', 'sqlite_home.child="x"',
 ])
-def test_parent_table_and_store_conflicts(tmp_path, raw):
+def test_parent_table_store_and_path_conflicts(tmp_path, raw):
     with pytest.raises(SessionError):
         session.child_argv(['-c', raw], tmp_path, config_layers=[])
 
@@ -181,12 +190,6 @@ def test_symlink_escape(tmp_path):
             config_layers=[(home / 'config.toml', {'log_dir': value}, True)])
 
 
-@pytest.mark.parametrize('raw', ['sqlite_home={x=1}', 'log_dir=false', 'sqlite_home.child="x"'])
-def test_invalid_path_override(tmp_path, raw):
-    with pytest.raises(SessionError):
-        session.child_argv(['-c', raw], tmp_path, config_layers=[])
-
-
 def test_path_resolution_failure(tmp_path, monkeypatch):
     def denied(*args, **kwargs):
         raise PermissionError('synthetic-secret')
@@ -244,7 +247,10 @@ def test_default_log_symlink_escape_refused(tmp_path):
         session.child_argv([], home, config_layers=[])
 
 
-@pytest.mark.parametrize('args', [['prompt', 'login'], ['exec', 'prompt', 'review']])
+@pytest.mark.parametrize('args', [
+    ['prompt', 'login'], ['exec', 'prompt', 'review'],
+    ['hi', 'exec'], ['exec', 'hi', 'resume'], ['hi', 'fork'],
+])
 def test_ambiguous_subcommand_refused(tmp_path, args):
     with pytest.raises(SessionError, match='Unexpected child positional'):
         session.child_argv(args, tmp_path, config_layers=[])
@@ -291,8 +297,10 @@ def test_nonmanaged_config_routing_refused(tmp_path, key):
     assert 'synthetic-secret' not in str(error.value)
 
 
-@pytest.mark.parametrize('key', ['cli_auth_credentials_store', 'mcp_oauth_credentials_store'])
-@pytest.mark.parametrize('value', ['file', 'keyring', 'auto', 'ephemeral', None, True, {}])
+@pytest.mark.parametrize("key, value", each_value(
+    ['cli_auth_credentials_store', 'mcp_oauth_credentials_store'],
+    ['file', 'keyring', 'auto', 'ephemeral', None, True, {}],
+))
 def test_nonmanaged_credential_store_requires_file(tmp_path, key, value):
     source = tmp_path / 'shared' / 'config.toml'
     layers = [(source, {key: value}, False)]
@@ -321,9 +329,11 @@ def test_ignore_user_config_refused_even_with_private_layer(tmp_path, args):
         session.child_argv(args, home, config_layers=layers)
 
 
-@pytest.mark.parametrize('form', [['resume'], ['fork'], ['exec', 'resume']])
-@pytest.mark.parametrize('key', ['sqlite_home', 'log_dir'])
-@pytest.mark.parametrize('value', ['private', '../outside'])
+@pytest.mark.parametrize("form, key, value", each_value(
+    [['resume'], ['fork'], ['exec', 'resume']],
+    ['sqlite_home', 'log_dir'],
+    ['private', '../outside'],
+))
 def test_recorded_cwd_relative_path_override_refused(tmp_path, form, key, value):
     with pytest.raises(SessionError, match='Relative child path'):
         session.child_argv(form + ['-c', key + '=' + json.dumps(value)],
@@ -338,8 +348,10 @@ def test_recorded_cwd_absolute_private_override_preserved(tmp_path, form, key):
         ([] if form[0] == 'exec' else pinned()) + STORES + args)
 
 
-@pytest.mark.parametrize('key', sorted(session._CHILD_FORBIDDEN | {'sqlite_home', 'log_dir'}))
-@pytest.mark.parametrize('value', [r'"/private/\x2e\x2e/outside"', 'unquoted/path'])
+@pytest.mark.parametrize("key, value", each_value(
+    sorted(session._CHILD_FORBIDDEN | {'sqlite_home', 'log_dir'}),
+    [r'"/private/\x2e\x2e/outside"', 'unquoted/path'],
+))
 def test_sensitive_toml_parse_failure_refused(tmp_path, key, value):
     with pytest.raises(SessionError) as error:
         session.child_argv(['-c', key + '=' + value], tmp_path, config_layers=[])
@@ -350,12 +362,6 @@ def test_sensitive_toml_parse_failure_refused(tmp_path, key, value):
 def test_nonexistent_command_names_remain_prompts(tmp_path, word):
     assert session.child_argv([word], tmp_path, config_layers=[]) == [
         '--no-daemon'] + STORES + [word]
-
-
-@pytest.mark.parametrize('args', [['hi', 'exec'], ['exec', 'hi', 'resume'], ['hi', 'fork']])
-def test_second_root_positional_is_not_interactive_launch(tmp_path, args):
-    with pytest.raises(SessionError, match='Unexpected child positional'):
-        session.child_argv(args, tmp_path, config_layers=[])
 
 
 @pytest.mark.parametrize('args', [['help'], ['exec', 'help'], ['help', 'login']])

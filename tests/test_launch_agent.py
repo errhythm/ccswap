@@ -392,7 +392,9 @@ def test_install_writes_the_plist_owner_only(tmp_path):
 
 def test_install_boots_out_first_when_already_loaded(tmp_path):
     # Without this, launchd refuses a reinstall with "service already loaded".
-    with patch.object(launch_agent.subprocess, "run") as run:
+    with patch.object(launch_agent.subprocess, "run") as run, patch.object(
+        launch_agent, "_wait_until_unloaded", return_value=True
+    ):
         run.side_effect = _router({"print": _completed(0)})
         launch_agent.install(home=tmp_path, program=PROGRAM, uid=UID)
 

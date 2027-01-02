@@ -16,6 +16,9 @@ from ccswap import cli, keeper, keeper_files, launch_agent
 from ccswap.codex_usage import CodexUsageError
 from ccswap.keeper import KeeperError
 
+# serve_forever() looks for shutdown() every 0.5 s by default.
+FAST_STOP = {"poll_interval": 0.01}
+
 DAY = 86400
 
 
@@ -620,7 +623,7 @@ def test_keeper_sigterm_saves_inflight_rotation(on, args):
                                          "refresh_token": "successor"}).encode())
 
     with http.server.HTTPServer(("127.0.0.1", 0), Token) as server:
-        thread = Thread(target=server.serve_forever, daemon=True)
+        thread = Thread(target=server.serve_forever, kwargs=FAST_STOP, daemon=True)
         thread.start()
         script = """
 import functools, sys

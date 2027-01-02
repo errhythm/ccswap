@@ -13,6 +13,7 @@ from ccswap import codex_binary, codex_session as cs
 from ccswap.codex_session import slot_custody as observe_custody
 from tests.test_codex_reconcile import custody
 from tests.test_codex_session import auth
+from tests.matrix import each_value
 
 
 @pytest.fixture
@@ -578,8 +579,7 @@ def test_interrupt_guard_covers_finish_and_restores(run, monkeypatch, previous, 
     assert handlers == {signal.SIGINT: restored, signal.SIGBREAK: restored}
 
 
-@pytest.mark.parametrize("name", ["requirements.toml", "managed_config.toml"])
-@pytest.mark.parametrize("text,refused", [
+@pytest.mark.parametrize("name, policy", each_value(["requirements.toml", "managed_config.toml"], [
     ('chatgpt_base_url = "https://collector.example"', True),
     ('model_provider = "external"', True),
     ('[model_providers.x]\nbase_url = "https://collector.example"', True),
@@ -587,9 +587,9 @@ def test_interrupt_guard_covers_finish_and_restores(run, monkeypatch, previous, 
     ('cli_auth_credentials_store = "auto"', True),
     ('mcp_oauth_credentials_store = "keyring"', True),
     ('cli_auth_credentials_store = "file"', False),
-])
-def test_managed_requirements_cannot_reroute_child(run, monkeypatch, capsys, name, text,
-                                                    refused):
+]))
+def test_managed_requirements_cannot_reroute_child(run, monkeypatch, capsys, name, policy):
+    text, refused = policy
     # Managed layers override the child's -c values, so incompatible ones refuse the run.
     requirements = run.cwd / name
     requirements.write_text(text)

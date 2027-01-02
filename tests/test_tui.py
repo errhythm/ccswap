@@ -1705,29 +1705,6 @@ class TestDashboard:
                     if isinstance(item, AccountItem)
                 ] == [provider, provider]
 
-    async def test_account_cursor_wrap_skips_provider_dividers(self, tmp_path):
-        claude = FakeSwitcher([make_account(1, active=True)], tmp_path)
-        codex = FakeSwitcher([make_account(1, active=True)], tmp_path)
-        app = make_app(claude, codex)
-        async with app.run_test(size=(100, 48)) as pilot:
-            await settle(pilot)
-            await pilot.press("s")
-            await pilot.pause()
-            from textual.widgets import ListView
-
-            from ccswap.tui.widgets import AccountItem
-
-            listview = app.screen.query_one("#accounts", ListView)
-            listview.index = next(
-                index
-                for index, item in enumerate(listview.children)
-                if isinstance(item, AccountItem)
-            )
-            await pilot.press("up")
-            assert isinstance(listview.children[listview.index], AccountItem)
-            await pilot.press("down")
-            assert isinstance(listview.children[listview.index], AccountItem)
-
     async def test_switch_first_build_places_cursor_on_active_account_row(self, tmp_path):
         claude = FakeSwitcher([make_account(1)], tmp_path)
         codex = FakeSwitcher([make_account(7, active=True)], tmp_path)
@@ -1744,23 +1721,16 @@ class TestDashboard:
             item = listview.children[listview.index]
             assert isinstance(item, AccountItem)
             assert (item.provider, item.number) == ("codex", "7")
-
-    async def test_empty_provider_contributes_no_list_divider(self, tmp_path):
-        app = make_app(FakeSwitcher([make_account(1, active=True)], tmp_path))
-        async with app.run_test(size=(100, 48)) as pilot:
-            await settle(pilot)
-            await pilot.press("s")
-            await pilot.pause()
-            from textual.widgets import ListView
-
-            from ccswap.tui.widgets import ProviderDivider
-
-            listview = app.screen.query_one("#accounts", ListView)
-            assert [
-                item.provider
-                for item in listview.children
-                if isinstance(item, ProviderDivider)
-            ] == ["claude"]
+            # wrapping from the first account skips the provider dividers
+            listview.index = next(
+                index
+                for index, item in enumerate(listview.children)
+                if isinstance(item, AccountItem)
+            )
+            await pilot.press("up")
+            assert isinstance(listview.children[listview.index], AccountItem)
+            await pilot.press("down")
+            assert isinstance(listview.children[listview.index], AccountItem)
 
     async def test_same_email_in_both_providers_stays_two_rows(self, tmp_path):
         shared = "same@example.com"
@@ -1926,20 +1896,6 @@ class TestDashboard:
             assert claude.calls == [("switch_to", "2")]
             assert codex.calls == []
 
-    async def test_vim_keys_move_menu_cursor(self, tmp_path):
-        fake = FakeSwitcher([make_account(1, active=True)], tmp_path)
-        app = make_app(fake)
-        async with app.run_test(size=(100, 32)) as pilot:
-            await settle(pilot)
-            from textual.widgets import ListView
-
-            menu = app.screen.query_one("#menu", ListView)
-            assert menu.index == 0
-            await pilot.press("j")
-            assert menu.index == 1
-            await pilot.press("k")
-            assert menu.index == 0
-
     async def test_menu_cursor_wraps_in_both_directions(self, tmp_path):
         fake = FakeSwitcher([make_account(1, active=True)], tmp_path)
         app = make_app(fake)
@@ -1950,6 +1906,10 @@ class TestDashboard:
             menu = app.screen.query_one("#menu", ListView)
             panel = app.screen.query_one("#accounts-panel")
             last = len(menu.children) - 1
+            assert menu.index == 0
+            await pilot.press("j")
+            assert menu.index == 1
+            await pilot.press("k")
             assert menu.index == 0
             await pilot.press("up")  # above the menu: the account row
             assert menu.index is None and panel.cursor == ("claude", "1")
@@ -1974,10 +1934,12 @@ class TestDashboard:
             from textual.widgets import ListView
 
             from ccswap.tui.dashboard import DashboardScreen, SwitchScreen
-            from ccswap.tui.widgets import AccountItem
+            from ccswap.tui.widgets import AccountItem, ProviderDivider
 
             assert isinstance(app.screen, SwitchScreen)
             listview = app.screen.query_one("#accounts", ListView)
+            dividers = [item.provider for item in listview.query(ProviderDivider)]
+            assert dividers == ["claude"]  # none for a provider with no accounts
             items = list(listview.query(AccountItem))
             assert [item.number for item in items] == ["1", "2"]
             assert isinstance(listview.children[listview.index], AccountItem)
@@ -2087,26 +2049,6 @@ class TestDashboard:
             await settle(pilot)
             assert not any(call[0] == "remove" for call in fake.calls)
 
-    async def test_disable_via_menu_toggles_without_confirm(self, tmp_path):
-        fake = FakeSwitcher(
-            [make_account(1, active=True), make_account(2)], tmp_path
-        )
-        app = make_app(fake)
-        async with app.run_test(size=(100, 32)) as pilot:
-            await settle(pilot)
-            await menu_select(pilot, "disable-menu")
-            await menu_select(pilot, "disable:claude:2")  # no modal — direct action
-            await settle(pilot)
-            assert ("set_disabled", "2", True) in fake.calls
-            # the submenu pops back to root after the toggle
-            from textual.widgets import ListView
-
-            from ccswap.tui.widgets import MenuItem
-
-            menu = app.screen.query_one("#menu", ListView)
-            ids = [item.action_id for item in menu.query(MenuItem)]
-            assert ids[0] == "switch"
-
     async def test_disable_menu_row_reflects_state_and_re_enables(self, tmp_path):
         fake = FakeSwitcher(
             [make_account(1, active=True), make_account(2, disabled=True)],
@@ -2131,6 +2073,14 @@ class TestDashboard:
             await menu_select(pilot, "disable:claude:2")
             await settle(pilot)
             assert ("set_disabled", "2", False) in fake.calls
+            # the submenu pops back to root after the toggle
+            ids = [item.action_id for item in menu.query(MenuItem)]
+            assert ids[0] == "switch"
+            # and disabling is as direct: no modal
+            await menu_select(pilot, "disable-menu")
+            await menu_select(pilot, "disable:claude:2")
+            await settle(pilot)
+            assert fake.calls[-1] == ("set_disabled", "2", True)
 
     async def test_modal_arrow_keys_choose_button(self, tmp_path):
         fake = FakeSwitcher(
@@ -2974,41 +2924,6 @@ class TestAutoScreen:
             await pilot.press("escape")
             await pilot.pause()
 
-    async def test_go_live_requires_confirmation(self, tmp_path, fake_engine):
-        fake = FakeSwitcher(
-            [make_account(1, active=True), make_account(2)], tmp_path
-        )
-        app = make_app(fake)
-        async with app.run_test(size=(100, 40)) as pilot:
-            await self._open(pilot)
-            await pilot.press("l")
-            await pilot.pause()
-            from ccswap.tui.modals import ConfirmModal
-
-            assert isinstance(app.screen, ConfirmModal)
-            await pilot.press("y")
-            await settle(pilot)
-            assert len(fake_engine.instances) == 2
-            assert fake_engine.instances[0].stopped is True
-            assert fake_engine.instances[1].dry_run is False
-
-    async def test_back_stops_engine_and_restores_fetching(
-        self, tmp_path, fake_engine
-    ):
-        fake = FakeSwitcher(
-            [make_account(1, active=True), make_account(2)], tmp_path
-        )
-        app = make_app(fake)
-        async with app.run_test(size=(100, 40)) as pilot:
-            await self._open(pilot)
-            await pilot.press("escape")
-            await settle(pilot)
-            from ccswap.tui.dashboard import DashboardScreen
-
-            assert isinstance(app.screen, DashboardScreen)
-            assert fake_engine.instances[0].stopped is True
-            assert app._store_only["claude"] is False
-
     async def test_threshold_adjust_is_session_only(self, tmp_path, fake_engine):
         fake = FakeSwitcher(
             [make_account(1, active=True), make_account(2)], tmp_path
@@ -3039,8 +2954,14 @@ class TestAutoScreen:
             # a dry↔live restart rebuilds the engine from the adjusted copy
             await pilot.press("l")
             await pilot.pause()
+            from ccswap.tui.modals import ConfirmModal
+
+            assert isinstance(app.screen, ConfirmModal)
             await pilot.press("y")
             await settle(pilot)
+            assert len(fake_engine.instances) == 2
+            assert engine.stopped is True
+            assert fake_engine.instances[1].dry_run is False
             assert fake_engine.instances[1].settings.threshold == 93.0
             await pilot.press("escape")
             await settle(pilot)
@@ -3071,6 +2992,8 @@ class TestAutoScreen:
             from ccswap.tui.dashboard import DashboardScreen
 
             assert isinstance(app.screen, DashboardScreen)
+            assert fake_engine.instances[0].stopped is True
+            assert app._store_only["claude"] is False
 
     async def test_threshold_clamps_and_keeps_meaningful_decimals(
         self, tmp_path, fake_engine
@@ -3267,26 +3190,6 @@ class TestAutoScreen:
             await until(pilot, lambda: any("dim" in str(span.style) for span in drawn().spans))
             assert published == []
 
-    async def test_candidates_ranked_by_headroom(self, tmp_path, fake_engine):
-        fake = FakeSwitcher(
-            [
-                make_account(1, active=True, entry=make_entry(91.0, 20.0)),
-                make_account(2, entry=make_entry(80.0, 10.0)),
-                make_account(3, entry=make_entry(15.0, 5.0)),
-            ],
-            tmp_path,
-        )
-        app = make_app(fake)
-        async with app.run_test(size=(100, 40)) as pilot:
-            await self._open(pilot)
-            await settle(pilot)
-            from textual.widgets import Static
-
-            plain = app.screen.query_one("#candidates", Static).render().plain
-            assert plain.index("user3@example.com") < plain.index(
-                "user2@example.com"
-            )
-
     async def test_candidates_apply_weekly_caps(self, tmp_path, fake_engine):
         import json as _json
 
@@ -3343,13 +3246,14 @@ class TestAutoScreen:
     async def test_candidates_demote_and_mark_disabled_accounts(
         self, tmp_path, fake_engine
     ):
-        """The engine never picks a disabled slot: rank it last and say why,
+        """Most headroom first, whatever the slot order. The engine never picks a disabled slot: rank it last and say why,
         however much headroom it has."""
         fake = FakeSwitcher(
             [
                 make_account(1, active=True, entry=make_entry(91.0, 20.0)),
                 make_account(2, entry=make_entry(5.0, 5.0), disabled=True),
-                make_account(3, entry=make_entry(50.0, 10.0)),
+                make_account(3, entry=make_entry(80.0, 10.0)),
+                make_account(4, entry=make_entry(15.0, 5.0)),
             ],
             tmp_path,
         )
@@ -3360,8 +3264,10 @@ class TestAutoScreen:
             from textual.widgets import Static
 
             plain = app.screen.query_one("#candidates", Static).render().plain
-            assert plain.index("user3@example.com") < plain.index(
-                "user2@example.com"
+            assert (
+                plain.index("user4@example.com")
+                < plain.index("user3@example.com")
+                < plain.index("user2@example.com")
             )
             assert "(disabled)" in plain
 
@@ -3806,34 +3712,37 @@ class TestBareInvocation:
 @pytest.mark.asyncio
 class TestSettingsScreen:
     @pytest.mark.parametrize(
-        "row, key, raw, press",
+        "edits",
         [
-            ("setting:theme", "ui.theme", "dark", "enter"),
-            ("setting:theme", "ui.theme", "light", "left"),
-            ("setting:view", "ui.view", "claude", "right"),
-            ("setting:view", "ui.view", "grok", "left"),
-            ("setting:mask", "ui.mask", "on", "enter"),
-            ("setting:quota", "ui.quotaDisplay", "remaining", "enter"),
-            ("setting:threshold", "autoswitch.threshold", "95.0", "enter"),
-            ("setting:threshold", "autoswitch.threshold", "85.0", "left"),
-            ("setting:threshold5h", "autoswitch.threshold5h", "40.0", "enter"),
-            ("setting:threshold5h", "autoswitch.threshold5h", "95.0", "left"),
-            ("setting:threshold7d", "autoswitch.threshold7d", "40.0", "right"),
-            ("setting:fable", "autoswitch.modelThresholds", "Fable=40", "enter"),
-            ("setting:strategy", "autoswitch.strategy", "consume-first", "enter"),
-            ("setting:strategy", "autoswitch.strategy", "consume-first", "left"),
+            [
+                ("setting:theme", "ui.theme", "dark", "right"),
+                ("setting:view", "ui.view", "claude", "right"),
+                ("setting:mask", "ui.mask", "on", None),
+                ("setting:threshold", "autoswitch.threshold", "95.0", "right"),
+                ("setting:threshold5h", "autoswitch.threshold5h", "40.0", "right"),
+                ("setting:threshold7d", "autoswitch.threshold7d", "40.0", "right"),
+                ("setting:fable", "autoswitch.modelThresholds", "Fable=40", "right"),
+                ("setting:strategy", "autoswitch.strategy", "consume-first", "right"),
+                # Last: with quota left shown, the thresholds step the other way.
+                ("setting:quota", "ui.quotaDisplay", "remaining", "right"),
+            ],
+            [
+                ("setting:theme", "ui.theme", "light", "left"),
+                ("setting:view", "ui.view", "grok", "left"),
+                ("setting:threshold", "autoswitch.threshold", "85.0", "left"),
+                ("setting:threshold5h", "autoswitch.threshold5h", "95.0", "left"),
+                ("setting:strategy", "autoswitch.strategy", "consume-first", "left"),
+            ],
         ],
+        ids=["forward", "back"],
     )
-    async def test_row_writes_what_config_set_writes(
-        self, tmp_path, row, key, raw, press
-    ):
+    async def test_row_writes_what_config_set_writes(self, tmp_path, edits):
         from ccswap.settings import set_setting
         from ccswap.tui.settings_screen import SettingsScreen
         from ccswap.tui.widgets import MenuItem
 
         expected_dir = tmp_path / "expected"
         expected_dir.mkdir()
-        set_setting(expected_dir, key, raw)
         live = tmp_path / "live"
         live.mkdir()
         app = make_app(FakeSwitcher([make_account(1, active=True)], live))
@@ -3842,18 +3751,19 @@ class TestSettingsScreen:
             await menu_select(pilot, "settings-menu")
             assert isinstance(app.screen, SettingsScreen)
             menu = app.screen.query_one("#menu", ListView)
-            menu.index = next(
-                i for i, m in enumerate(menu.query(MenuItem)) if m.action_id == row
-            )
-            await pilot.pause()
-            if row == "setting:mask":  # on/off rows: Enter flips them, no edit mode
-                await pilot.press("enter")
-            else:  # Enter arms the row, the key steps it, Enter keeps it
-                await pilot.press("enter", "right" if press == "enter" else press, "enter")
-            await pilot.pause()
-        assert (live / "settings.json").read_text() == (
-            expected_dir / "settings.json"
-        ).read_text()
+            for row, key, raw, step in edits:
+                set_setting(expected_dir, key, raw)
+                menu.index = next(
+                    i for i, m in enumerate(menu.query(MenuItem)) if m.action_id == row
+                )
+                await pilot.pause()
+                # Enter arms the row, the key steps it, Enter keeps it. On/off
+                # rows have no edit mode: Enter flips them.
+                await pilot.press(*(["enter", step, "enter"] if step else ["enter"]))
+                await pilot.pause()
+                assert (live / "settings.json").read_text() == (
+                    expected_dir / "settings.json"
+                ).read_text(), row
 
     async def test_comma_opens_settings_and_escape_goes_back(self, tmp_path):
         from ccswap.tui.dashboard import DashboardScreen

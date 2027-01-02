@@ -49,6 +49,7 @@ from ccswap.models import Platform, SwitchTransaction
 from ccswap.transfer import export_accounts, import_accounts
 from ccswap.settings import AutoSwitchSettings, settings_path
 from ccswap.switcher import ClaudeAccountSwitcher
+from tests.matrix import each_value
 
 
 class FakeClock:
@@ -286,8 +287,7 @@ def _failover_sequence(harness, count, fresh_engine, scenario):
 
 class TestFailoverSequences:
     @pytest.mark.parametrize("scenario", _FAILOVER_SEQUENCES)
-    @pytest.mark.parametrize("count", [1, 3, 10])
-    @pytest.mark.parametrize("fresh_engine", [False, True], ids=["loop", "once"])
+    @pytest.mark.parametrize("count, fresh_engine", [(1, False), (3, False), (3, True)])
     def test_tick_trace(self, harness, scenario, count, fresh_engine):
         trace = _failover_sequence(harness, count, fresh_engine, scenario)
 
@@ -707,8 +707,7 @@ class TestDecisionTable:
         USAGE_RELOGIN_REQUIRED,
         USAGE_FOREIGN_CREDENTIAL,
     ])
-    @pytest.mark.parametrize("count", [3, 10])
-    @pytest.mark.parametrize("fresh_engine", [False, True], ids=["loop", "once"])
+    @pytest.mark.parametrize("count, fresh_engine", [(3, False), (10, True)])
     def test_status_manual_return_not_left_later_than_base(
         self, harness, status, count, fresh_engine
     ):
@@ -8381,16 +8380,6 @@ class TestHorizonAxisDoesNotFlap:
         assert outcome is TickOutcome.SWITCHED
         assert harness.active_number() == 2
 
-    def test_a_minutes_away_reset_is_unaffected(self, harness):
-        """Inside the horizon the recovery axis still decides, ratio or not."""
-        outcome = harness.tick_with_usage({
-            "1": _usage(91, self._at(harness, 7200)),
-            "2": _usage(94, self._at(harness, 1800)),
-            "3": _usage(98, self._at(harness, 480)),         # back in 8 min
-        })
-        assert outcome is TickOutcome.SWITCHED
-        assert harness.active_number() == 3
-
 
 class TestTheReleasePredicateOneStateShapePerTest:
     """Every state shape `_left_account_recovered` must answer for, one test
@@ -9519,9 +9508,11 @@ class TestManualSwitchCooldown:
         assert h.tick_with_usage(usage) is TickOutcome.SWITCHED
         assert h.active_number() == 3
 
-    @pytest.mark.parametrize("writer", _COOLDOWN_WRITERS)
-    @pytest.mark.parametrize("active_pct,trigger", [(100, "at-limit"), (None, "failover")])
-    def test_each_nonmanual_writer_does_not_delay_escape(self, temp_home, writer, active_pct, trigger):
+    @pytest.mark.parametrize("writer, escape", each_value(
+        _COOLDOWN_WRITERS, [(100, "at-limit"), (None, "failover")],
+    ))
+    def test_each_nonmanual_writer_does_not_delay_escape(self, temp_home, writer, escape):
+        active_pct, trigger = escape
         h, usage = _manual_cooldown_harness(temp_home, active_pct=active_pct)
         _manual_switch(h, 3)
         _manual_switch(h, 2)

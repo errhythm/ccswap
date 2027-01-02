@@ -26,6 +26,7 @@ from ccswap.switcher import _format_usage_lines
 from ccswap.tui.overview import account_windows
 from ccswap.usage_store import FetchRecord, UsageStore
 from tests.test_autoswitch import EngineHarness, _usage
+from tests.matrix import each_value
 
 _OMITTED = object()
 _LABELS = {"five_hour": "5h", "seven_day": "7d"}
@@ -122,24 +123,26 @@ def test_an_account_without_a_reading_never_becomes_a_switch_target(harness):
     assert harness.active_number() == 3
 
 
-@pytest.mark.parametrize("window", ["five_hour", "seven_day"])
-@pytest.mark.parametrize("broken", [
+@pytest.mark.parametrize("window, broken", each_value(
+    ["five_hour", "seven_day"],
+    [
     # Every other falsy value is a malformed window, not a missing one.
-    pytest.param(False, id="false-window"),
-    pytest.param(0, id="zero-window"),
-    pytest.param("", id="empty-string-window"),
-    pytest.param([], id="empty-array-window"),
-    pytest.param(["0"], id="array"),
-    pytest.param(True, id="boolean-window"),
-    pytest.param("50", id="string-window"),
-    pytest.param({"resets_at": None}, id="missing-utilization"),
-    pytest.param({"utilization": "0"}, id="string-utilization"),
-    pytest.param({"utilization": False}, id="boolean-utilization"),
-    pytest.param({"utilization": float("nan")}, id="nan"),
-    pytest.param({"utilization": float("inf")}, id="infinity"),
-    pytest.param({"utilization": 10 ** 400}, id="overflowing-integer"),
-    pytest.param({"utilization": -1}, id="negative"),
-])
+    False,
+    0,
+    "",
+    [],
+    ["0"],
+    True,
+    "50",
+    {"resets_at": None},
+    {"utilization": "0"},
+    {"utilization": False},
+    {"utilization": float("nan")},
+    {"utilization": float("inf")},
+    {"utilization": 10 ** 400},
+    {"utilization": -1},
+],
+))
 def test_an_unreadable_window_fails_the_whole_reading(fetch_outcome, window, broken):
     # Dropping the unreadable window would let the healthy 10% peer pass as a complete
     # reading.
@@ -180,17 +183,16 @@ def test_a_probe_without_a_5h_header_reads_as_weekly_only(monkeypatch):
     assert oauth.account_headroom(outcome.usage) == 12.0
 
 
-@pytest.mark.parametrize("window", ["5h", "7d"])
-@pytest.mark.parametrize(
-    "bad",
+@pytest.mark.parametrize("window, bad", each_value(
+    ["5h", "7d"],
     [
-        pytest.param("nan", id="nan"),
-        pytest.param("inf", id="infinity"),
-        pytest.param("-0.1", id="negative"),
-        pytest.param("", id="empty-string"),
-        pytest.param("high", id="string"),
+        "nan",
+        "inf",
+        "-0.1",
+        "",
+        "high",
     ],
-)
+))
 def test_an_unusable_header_utilization_fails_the_reading(monkeypatch, window, bad):
     # Dropping it would read a 5h account as one with no 5h window.
     data = oauth.parse_unified_ratelimit_headers({

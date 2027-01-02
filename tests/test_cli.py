@@ -883,10 +883,13 @@ class TestRunCommand:
         (["2", "laptop", "--spawn", "worktree", "--", "-d"], "2",
          ["remote-control", "--name", "laptop", "--spawn", "worktree", "-d"]),
     ])
-    @pytest.mark.parametrize("verb", ["rc", "remote-control"])
-    def test_rc_is_run_with_remote_control_in_front(self, verb, argv, identifier, claude_args):
-        calls = self._dispatch([verb, *argv])
+    def test_rc_is_run_with_remote_control_in_front(self, argv, identifier, claude_args):
+        calls = self._dispatch(["rc", *argv])
         assert ("run", identifier, claude_args, True, None, False, False) in calls
+
+    def test_rc_has_a_long_name(self):
+        calls = self._dispatch(["remote-control", "2"])
+        assert ("run", "2", ["remote-control"], True, None, False, False) in calls
 
     def test_rc_rejects_a_name_given_twice_and_extra_positionals(self):
         for argv in (["rc", "2", "x", "-n", "y"], ["rc", "2", "x", "y"]):

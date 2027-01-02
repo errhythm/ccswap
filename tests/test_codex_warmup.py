@@ -20,6 +20,9 @@ from ccswap.models import AccountSnapshot, AccountsSnapshot
 from ccswap.settings import AutoSwitchSettings
 from ccswap.usage_store import UsageEntry
 
+# serve_forever() looks for shutdown() every 0.5 s by default.
+FAST_STOP = {"poll_interval": 0.01}
+
 NOW = 1_800_000_000.0
 FETCHED = NOW - 10
 HOUR = 3600
@@ -432,7 +435,7 @@ def test_trickling_stream_stops_at_deadline(monkeypatch):
 
     server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Trickle)
     server.daemon_threads = True
-    threading.Thread(target=server.serve_forever, daemon=True).start()
+    threading.Thread(target=server.serve_forever, kwargs=FAST_STOP, daemon=True).start()
     monkeypatch.setattr(codex_warmup, "TIMEOUT_S", 0.5)
     # conftest blocks urlopen; a no-proxy opener reaches only this loopback server.
     direct = urllib.request.build_opener(urllib.request.ProxyHandler({}))

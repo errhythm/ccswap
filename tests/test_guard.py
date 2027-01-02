@@ -17,6 +17,9 @@ import pytest
 from ccswap import cli, guard, hub, launch_agent
 from ccswap.settings import GuardSettings, load_guard_settings, set_setting
 
+# serve_forever() looks for shutdown() every 0.5 s by default.
+FAST_STOP = {"poll_interval": 0.01}
+
 
 class _FakeClock:
     def __init__(self, start: float = 1_700_000_000.0) -> None:
@@ -97,7 +100,7 @@ def proxy_env(tmp_path: Path):
     ustate = _UpstreamState()
     upstream = ThreadingHTTPServer(("127.0.0.1", 0), _make_upstream(ustate))
     up_port = upstream.server_address[1]
-    t_up = threading.Thread(target=upstream.serve_forever, daemon=True)
+    t_up = threading.Thread(target=upstream.serve_forever, kwargs=FAST_STOP, daemon=True)
     t_up.start()
 
     state_path = tmp_path / "guard-state.json"
@@ -116,7 +119,7 @@ def proxy_env(tmp_path: Path):
         ),
     )
     px_port = proxy.server_address[1]
-    t_px = threading.Thread(target=proxy.serve_forever, daemon=True)
+    t_px = threading.Thread(target=proxy.serve_forever, kwargs=FAST_STOP, daemon=True)
     t_px.start()
 
     try:
@@ -407,7 +410,7 @@ def test_refreshed_oauth_token_stays_blocked_and_unmapped_token_refused(temp_hom
     ustate = _UpstreamState()
     upstream = ThreadingHTTPServer(("127.0.0.1", 0), _make_upstream(ustate))
     up_port = upstream.server_address[1]
-    threading.Thread(target=upstream.serve_forever, daemon=True).start()
+    threading.Thread(target=upstream.serve_forever, kwargs=FAST_STOP, daemon=True).start()
 
     state_path = backup_root / "guard-state.json"
     gstate = guard.GuardState(state_path=state_path, clock=clock)
@@ -421,7 +424,7 @@ def test_refreshed_oauth_token_stays_blocked_and_unmapped_token_refused(temp_hom
         ),
     )
     px_port = proxy.server_address[1]
-    threading.Thread(target=proxy.serve_forever, daemon=True).start()
+    threading.Thread(target=proxy.serve_forever, kwargs=FAST_STOP, daemon=True).start()
 
     try:
         # 1) Alice's v1 token trips the account block.
@@ -674,7 +677,7 @@ def test_streaming_failure_after_headers_does_not_emit_502():
     )
     proxy = ThreadingHTTPServer(("127.0.0.1", 0), handler_cls)
     px_port = proxy.server_address[1]
-    threading.Thread(target=proxy.serve_forever, daemon=True).start()
+    threading.Thread(target=proxy.serve_forever, kwargs=FAST_STOP, daemon=True).start()
 
     try:
         # Case A: Failure mid-stream after headers -> 200 with initial SSE chunk, NO 502 appended.
@@ -794,7 +797,7 @@ def test_ipv6_loopback_uses_ipv6_server_and_brackets_urls(temp_home: Path, monke
     except OSError:
         pytest.skip("IPv6 loopback unavailable in this environment")
     port = srv.server_address[1]
-    threading.Thread(target=srv.serve_forever, daemon=True).start()
+    threading.Thread(target=srv.serve_forever, kwargs=FAST_STOP, daemon=True).start()
     try:
         health = guard.health_check("::1", port)
         assert health is not None
@@ -977,7 +980,7 @@ def test_guard_returns_retryable_503_on_unreadable_store_and_recovers_next_reque
     ustate = _UpstreamState()
     upstream = ThreadingHTTPServer(("127.0.0.1", 0), _make_upstream(ustate))
     up_port = upstream.server_address[1]
-    threading.Thread(target=upstream.serve_forever, daemon=True).start()
+    threading.Thread(target=upstream.serve_forever, kwargs=FAST_STOP, daemon=True).start()
 
     resolver = _resolver_with_accounts(tmp_path)
     resolver._retry_delay_s = 0.0
@@ -1015,7 +1018,7 @@ def test_guard_returns_retryable_503_on_unreadable_store_and_recovers_next_reque
         ),
     )
     px_port = proxy.server_address[1]
-    threading.Thread(target=proxy.serve_forever, daemon=True).start()
+    threading.Thread(target=proxy.serve_forever, kwargs=FAST_STOP, daemon=True).start()
 
     try:
         # While Keychain is unreadable -> fail-closed with retryable HTTP 503 (NOT fatal 403).
@@ -1246,7 +1249,7 @@ def test_active_identity_change_mid_scan_returns_503_then_resolves(tmp_path: Pat
     ustate = _UpstreamState()
     upstream = ThreadingHTTPServer(("127.0.0.1", 0), _make_upstream(ustate))
     up_port = upstream.server_address[1]
-    threading.Thread(target=upstream.serve_forever, daemon=True).start()
+    threading.Thread(target=upstream.serve_forever, kwargs=FAST_STOP, daemon=True).start()
 
     resolver = _resolver_with_accounts(tmp_path)
     resolver._retry_delay_s = 0.0
@@ -1284,7 +1287,7 @@ def test_active_identity_change_mid_scan_returns_503_then_resolves(tmp_path: Pat
         ),
     )
     px_port = proxy.server_address[1]
-    threading.Thread(target=proxy.serve_forever, daemon=True).start()
+    threading.Thread(target=proxy.serve_forever, kwargs=FAST_STOP, daemon=True).start()
     try:
         s1, h1, _ = _req(px_port, "POST", "/v1/messages", token="tok-bob-new", body=b"{}")
         assert s1 == 503
