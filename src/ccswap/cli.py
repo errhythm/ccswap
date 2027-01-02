@@ -1048,6 +1048,81 @@ def _hub_command(argv: list[str]) -> None:
         pass
 
 
+def _fleet_command(argv: list[str]) -> None:
+    from ccswap import fleet_t3
+
+    parser = argparse.ArgumentParser(
+        prog=f"{_prog_name()} fleet",
+        description=(
+            "Audit T3 Code repository parity, host capacity, and keeper connectivity "
+            "across your machines over SSH (read-only)."
+        ),
+    )
+    commands = parser.add_subparsers(dest="action", required=True)
+    audit = commands.add_parser(
+        "audit",
+        help="show active repos vs hosts and emit a read-only remediation plan",
+    )
+    audit.add_argument(
+        "--hosts",
+        action="append",
+        default=None,
+        metavar="HOST[,HOST...]",
+        help="comma-separated or repeated SSH hosts (`local` for this machine; default: local + keeper host)",
+    )
+    audit.add_argument(
+        "--days",
+        type=int,
+        default=fleet_t3.DEFAULT_DAYS,
+        help=f"activity window in days (default: {fleet_t3.DEFAULT_DAYS})",
+    )
+    audit.add_argument(
+        "--min-threads",
+        type=int,
+        default=1,
+        help="minimum total threads in window to include a repo (default: 1)",
+    )
+    audit.add_argument(
+        "--exclude",
+        action="append",
+        default=None,
+        metavar="REPO[,REPO...]",
+        help="exclude repos by canonical key, owner/repo, slug, or project title",
+    )
+    audit.add_argument(
+        "--timeout",
+        type=int,
+        default=fleet_t3.DEFAULT_TIMEOUT_S,
+        help=f"per-host probe timeout in seconds (default: {fleet_t3.DEFAULT_TIMEOUT_S})",
+    )
+    audit.add_argument("--json", action="store_true", help="print full audit report as JSON")
+    args = parser.parse_args(argv)
+    if args.days < 1:
+        error("Error: --days must be at least 1")
+        sys.exit(2)
+    if args.min_threads < 0:
+        error("Error: --min-threads must be non-negative")
+        sys.exit(2)
+    try:
+        report = fleet_t3.run_fleet_audit(
+            hosts=args.hosts,
+            days=args.days,
+            min_threads=args.min_threads,
+            excludes=args.exclude,
+            timeout=args.timeout,
+        )
+        if args.json:
+            print(json.dumps(report, indent=2))
+        else:
+            print(fleet_t3.format_audit_report(report))
+        sys.exit(0)
+    except (ClaudeSwitchError, ValueError, OSError) as exc:
+        error(f"Error: {exc}")
+        sys.exit(1)
+    except KeyboardInterrupt:
+        sys.exit(130)
+
+
 def _keeper_command(argv: list[str]) -> None:
     from ccswap import keeper, keeper_files
 
@@ -3564,6 +3639,7 @@ def _main(argv: list[str]) -> None:
         "auto": _auto_command,
         "hub": _hub_command,
         "keeper": _keeper_command,
+        "fleet": _fleet_command,
         "guard": _guard_command,
         "burn": _burn_command,
         "config": _config_command,
@@ -3631,6 +3707,7 @@ Commands:
   %(prog)s grok <command>             manage Grok CLI accounts
   %(prog)s auto                       auto-switch when nearing rate limits
   %(prog)s burn [status|sync|...]     rank expiring peers and sync T3 default model
+  %(prog)s fleet audit [--hosts ...]  audit T3 repo coverage and load across hosts
   %(prog)s hub install | serve | key  serve usage to T3 Code as a CLIProxyAPI hub
   %(prog)s guard serve | install      block paid extra usage via a loopback proxy
   %(prog)s guard status               show whether the guard proxy is up
