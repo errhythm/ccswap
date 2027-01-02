@@ -151,18 +151,18 @@ PROVIDERS: dict[str, ProviderSpec] = {
         Capabilities(restart_after_switch=True, standby=True, session_mode=True),
         _agy,
     ),
+    "grok": ProviderSpec(
+        "grok",
+        "Grok",
+        Capabilities(restart_after_switch=True),
+        _grok,
+    ),
     "opencode-ultra": ProviderSpec(
         "opencode-ultra",
         "OpenCode",
         Capabilities(switch=False, disable=True, standby=True, session_mode=True, interactive_add=True),
         _opencode_ultra,
         _opencode_ultra_cli,
-    ),
-    "grok": ProviderSpec(
-        "grok",
-        "Grok",
-        Capabilities(restart_after_switch=True),
-        _grok,
     ),
 }
 

@@ -45,7 +45,7 @@ const open = (name) => click(tabBtn(name));
 const card = (title) => $$("section.card").find((c) => c.textContent.includes(title));
 const lastPost = () => posts[posts.length - 1];
 const tn = (b) => b.getAttribute("aria-label") || b.textContent.trim();
-const VIEWS = ["All", "Claude Code", "Codex", "Antigravity", "OpenCode"];
+const VIEWS = ["All", "Claude Code", "Codex", "Antigravity", "Grok", "OpenCode"];
 
 test("boot posts ready", () => {
   boot();
@@ -70,7 +70,7 @@ test("clicking a strip logo switches view and marks only that tab sel", () => {
   assert.ok(card("Switch account"));
   open("All");
   assert.deepEqual($$("#tabs button.sel").map((b) => tn(b)), ["All"]);
-  assert.equal($$("#view .pcard").length, 4);
+  assert.equal($$("#view .pcard").length, 5);
 });
 
 test("switch card only with strategies and more than one account", () => {
@@ -285,7 +285,7 @@ test("settings gear is sel while Settings is open; second click returns to All",
   click(gear);
   assert.ok(!gear.classList.contains("sel"));
   assert.deepEqual($$("#tabs button.sel").map((b) => tn(b)), ["All"]);
-  assert.equal($$("#view .pcard").length, 4);
+  assert.equal($$("#view .pcard").length, 5);
 });
 
 test("strip: each provider's logo sits in a ring filled to its active account's tightest window", () => {
@@ -527,7 +527,7 @@ test("the provider tab shows the active account's use plan; the overview row sta
 test("overview: one row per provider naming whose numbers they are; a row opens its tab", () => {
   boot();
   const rows = $$("#view .list > .pcard");
-  assert.equal(rows.length, 4);
+  assert.equal(rows.length, 5);
   assert.match(rows[0].textContent, /a@example\.com · 2 accounts/);
   assert.equal(rows[0].querySelectorAll("button").length, 0, "no per-account buttons in the overview");
   rows[0].dispatchEvent(new w.KeyboardEvent("keydown", { key: "Enter", bubbles: true }));
@@ -575,7 +575,7 @@ test("OpenCode: logo, 30-day bars, terminal sign-in hint and logo-only title cho
   assert.equal(btn("Current login"), undefined);
   click($("#f-settings"));
   const show = $$(".seg.full")[0];
-  assert.deepEqual([...show.querySelectorAll("button")].map((b) => tn(b)), ["Auto", "Claude Code", "Codex", "Antigravity", "OpenCode"]);
+  assert.deepEqual([...show.querySelectorAll("button")].map((b) => tn(b)), ["Auto", "Claude Code", "Codex", "Antigravity", "Grok", "OpenCode"]);
   assert.ok([...show.querySelectorAll("button")].slice(1).every((b) => b.textContent.trim() === "" && b.querySelector("img")));
 });
 
@@ -599,7 +599,7 @@ test("footer says how long ago usage was checked; the exact time is the tooltip"
 
 test("OpenCode accounts show their 30-day spend, with the learned cap when there is one", () => {
   const p = payload();
-  const [a, b] = p.providers[3].accounts;
+  const [a, b] = p.providers.find((x) => x.id === "opencode-ultra").accounts;
   a.usage = { spend: { used: 76.5, limit: 180, pct: 42.5, currency: "USD" } };
   b.usage = { spend: { used: 12, limit: null, pct: null, currency: "USD" } };
   boot(p);

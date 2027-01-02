@@ -1353,8 +1353,8 @@ class TestDashboard:
                 "add-token",
                 "add-login:codex",
                 "add-login:agy",
-                "add-login:opencode-ultra",
                 "add-login:grok",
+                "add-login:opencode-ultra",
                 "back",
             ]
             await pilot.press("escape")
@@ -2200,7 +2200,7 @@ class TestDashboard:
     @pytest.mark.parametrize(
         "view, shown",
         [
-            ("combined", ["Claude Code", "Codex", "Antigravity", "OpenCode", "Grok"]),
+            ("combined", ["Claude Code", "Codex", "Antigravity", "Grok", "OpenCode"]),
             ("claude", ["Claude Code"]),
             ("codex", ["Codex"]),
             ("agy", ["Antigravity"]),
@@ -3246,8 +3246,8 @@ class TestAutoScreen:
     async def test_candidates_demote_and_mark_disabled_accounts(
         self, tmp_path, fake_engine
     ):
-        """Most headroom first, whatever the slot order. The engine never picks a disabled slot: rank it last and say why,
-        however much headroom it has."""
+        """Most headroom first, whatever the slot order. The engine never picks
+        a disabled slot: rank it last and say why, however much headroom it has."""
         fake = FakeSwitcher(
             [
                 make_account(1, active=True, entry=make_entry(91.0, 20.0)),
@@ -3728,7 +3728,7 @@ class TestSettingsScreen:
             ],
             [
                 ("setting:theme", "ui.theme", "light", "left"),
-                ("setting:view", "ui.view", "grok", "left"),
+                ("setting:view", "ui.view", "opencode-ultra", "left"),
                 ("setting:threshold", "autoswitch.threshold", "85.0", "left"),
                 ("setting:threshold5h", "autoswitch.threshold5h", "95.0", "left"),
                 ("setting:strategy", "autoswitch.strategy", "consume-first", "left"),

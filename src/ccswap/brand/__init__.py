@@ -103,25 +103,28 @@ def glyph_image(used_pct: float | None, size: float = 18.0):
 
 
 # Provider logos from each company's own published files (sources and hashes in
-# docs/provider-logos.md), one file per provider for both light and dark menu bars.
+# docs/provider-logos.md), one file per provider for both light and dark menu bars,
+# except Grok's black mark, which has a white file for dark ones.
 # The scale makes up for transparent padding in the official files, which stay unmodified.
 _PROVIDER_LOGOS = {
     "claude": ("claude.svg", 1.0),
     "codex": ("codex.png", 1.15),
     "agy": ("antigravity.png", 1.32),  # PNG: AppKit flattens the press-kit SVG's blurred gradient
+    "grok": ("grok.svg", 1.0),
     "opencode-ultra": ("opencode.svg", 0.9),  # a filled tile; slightly smaller so it weighs like the others
 }
+_DARK_LOGOS = {"grok": "grok-dark.svg"}
 _LOGO_DIR = BRAND_DIR.parent / "menubar_web" / "logos"
 
 
-def provider_logo(provider_id: str, size: float = 14.0):
+def provider_logo(provider_id: str, size: float = 14.0, dark: bool = False):
     """The provider's logo in its own colours, drawn about ``size`` points across, or None."""
     entry = _PROVIDER_LOGOS.get(provider_id)
     if entry is None:
         return None
     from AppKit import NSImage
 
-    img = NSImage.alloc().initWithContentsOfFile_(str(_LOGO_DIR / entry[0]))
+    img = NSImage.alloc().initWithContentsOfFile_(str(_LOGO_DIR / (_DARK_LOGOS.get(provider_id, entry[0]) if dark else entry[0])))
     if img is None:
         return None
     w, h = img.size()
@@ -143,8 +146,8 @@ def status_image(used_pct: float | None, provider_id: str | None = None, size: f
     if provider_id not in _PROVIDER_LOGOS:
         return glyph
     slot = size * 0.78
-    logo = provider_logo(provider_id, slot)
-    if logo is None:
+    logos = {dark: provider_logo(provider_id, slot, dark) for dark in (False, True)}
+    if None in logos.values():
         return glyph
 
     def tinted(white: float):  # the template glyph in the menu bar's text colour, drawn offscreen
@@ -160,13 +163,13 @@ def status_image(used_pct: float | None, provider_id: str | None = None, size: f
 
     glyphs = {False: tinted(0.0), True: tinted(1.0)}
     gap = size * 0.28
-    lw, lh = logo.size()
+    lw, lh = logos[False].size()
 
     def draw(_rect):
         dark = NSAppearance.currentDrawingAppearance().bestMatchFromAppearancesWithNames_(["NSAppearanceNameAqua", "NSAppearanceNameDarkAqua"]) == "NSAppearanceNameDarkAqua"
         glyphs[dark].drawInRect_(((0, 0), (size, size)))
         # centred in its slot; a scaled-up logo only spills its own transparent padding
-        logo.drawInRect_(((size + gap + (slot - lw) / 2, (size - lh) / 2), (lw, lh)))
+        logos[dark].drawInRect_(((size + gap + (slot - lw) / 2, (size - lh) / 2), (lw, lh)))
         return True
 
     return NSImage.imageWithSize_flipped_drawingHandler_((size + gap + slot, size), False, draw)

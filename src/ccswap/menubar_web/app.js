@@ -12,8 +12,8 @@
   }
   const COLORS = { claude: "#D97757", codex: "#6C74FF", agy: "#7FA8FF", "opencode-ultra": "#9a9aa6" }; // taken from each official logo
   const LOGOS = { claude: "logos/claude.svg", codex: "logos/codex.png", agy: "logos/antigravity.svg",
-    "opencode-ultra": "logos/opencode.svg" }; // sources: docs/provider-logos.md
-  const DARK_LOGOS = { "opencode-ultra": "logos/opencode-dark.svg" }; // a filled tile, so it needs a dark-mode file
+    grok: "logos/grok.svg", "opencode-ultra": "logos/opencode.svg" }; // sources: docs/provider-logos.md
+  const DARK_LOGOS = { grok: "logos/grok-dark.svg", "opencode-ultra": "logos/opencode-dark.svg" }; // one-colour artwork, so it needs a dark-mode file
   const TITLE_PCT = ["off", "5h", "7d", "both"];
   const REFRESH = [15, 30, 60, 120, 300, 600];
   const dark = window.matchMedia("(prefers-color-scheme: dark)");

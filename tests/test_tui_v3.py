@@ -165,15 +165,15 @@ async def test_arrow_keys_step_the_tabs_and_wrap_without_saving(tmp_path):
             await pilot.press("right")
             await settle(pilot)
             seen.append(app._view)
-        assert seen == ["agy", "opencode-ultra", "grok", "combined", "claude", "codex"]  # wraps
+        assert seen == ["agy", "grok", "opencode-ultra", "combined", "claude", "codex"]  # wraps
         await pilot.press("left")
         await settle(pilot)
         assert app._view == "claude"
         await pilot.press("left", "left")
         await settle(pilot)
-        assert app._view == "grok"  # wraps backwards
+        assert app._view == "opencode-ultra"  # wraps backwards
         shown = [p.provider for p in app.screen.query("ProviderPanel") if p.display]
-        assert shown == ["grok"] or shown == []
+        assert shown == ["opencode-ultra"] or shown == []
     assert _saved(tmp_path) == before
 
 
@@ -583,10 +583,10 @@ async def test_sidebar_shows_at_120_cols_and_hides_below_live(tmp_path):
         assert sidebar.display and sidebar.region.width == 44
         assert "#1 → #2 at 90% of 5h" in str(app.screen.query_one("#up-next").render())
         assert "#2 → #1" in str(app.screen.query_one("#recent-switches").render())
-        app.step_view(-1)  # Grok: manual switching only, no switches logged
+        app.step_view(-1)  # OpenCode: manual switching only, no switches logged
         await settle(pilot)
         assert str(app.screen.query_one("#recent-switches").render()) == "no switches logged yet"
-        assert str(app.screen.query_one("#up-next").render()) == "Grok  manual switching only"
+        assert str(app.screen.query_one("#up-next").render()) == "OpenCode  manual switching only"
         app.step_view(1)
         await settle(pilot)
         for width, shown in ((119, False), (120, True), (100, False), (80, False), (125, True)):

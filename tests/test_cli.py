@@ -1321,7 +1321,7 @@ class TestJsonOutputCli:
 
         out = json.loads(capsys.readouterr().out)
         # `providers` is the additive registry view; the v1 sections stay as-is.
-        assert [p["id"] for p in out.pop("providers")] == ["claude", "codex", "agy", "opencode-ultra", "grok"]
+        assert [p["id"] for p in out.pop("providers")] == ["claude", "codex", "agy", "grok", "opencode-ultra"]
         assert out == {
             "claude": claude_payload,
             "codex": codex_payload,

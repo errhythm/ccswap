@@ -46,7 +46,7 @@ def _provider_class(spec):
 
 
 def test_ids_unique_and_ordered():
-    assert list(providers.PROVIDERS) == ["claude", "codex", "agy", "opencode-ultra", "grok"]
+    assert list(providers.PROVIDERS) == ["claude", "codex", "agy", "grok", "opencode-ultra"]
     assert all(k == s.id for k, s in providers.PROVIDERS.items())
     assert providers.get("codex").label == "Codex"
     assert providers.get("opencode-ultra").label == "OpenCode"

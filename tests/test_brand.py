@@ -38,13 +38,25 @@ def test_glyph_image_is_a_template_of_the_requested_size(pct):
     assert (img.size().width, img.size().height) == (22.0, 22.0)
 
 
-@pytest.mark.parametrize("pid", ["claude", "codex", "agy", "opencode-ultra"])
+@pytest.mark.parametrize("pid", ["claude", "codex", "agy", "grok", "opencode-ultra"])
 def test_status_image_adds_the_provider_logo_in_colour(pid):
     pytest.importorskip("AppKit")
     plain = brand.glyph_image(40, 18)
     img = brand.status_image(40, pid, 18)
     assert not img.isTemplate() and img.size()[0] > plain.size()[0]  # glyph plus the logo beside it
     assert brand.provider_logo(pid) is not None
+
+
+def test_grok_logo_is_white_in_a_dark_menu_bar():
+    pytest.importorskip("AppKit")
+    from AppKit import NSBitmapImageRep
+
+    def brightest(dark):
+        rep = NSBitmapImageRep.imageRepWithData_(brand.provider_logo("grok", 32, dark).TIFFRepresentation())
+        pixels = [rep.colorAtX_y_(x, y) for x in range(rep.pixelsWide()) for y in range(rep.pixelsHigh())]
+        return max(p.redComponent() for p in pixels if p.alphaComponent() > 0.9)
+
+    assert brightest(False) < 0.2 and brightest(True) > 0.9
 
 
 def test_provider_logos_are_the_pinned_official_files():

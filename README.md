@@ -25,7 +25,7 @@
   <a href="https://github.com/errhythm/ccswap#documentation">Docs</a>
 </p>
 
-<p align="center"><img src="https://raw.githubusercontent.com/errhythm/ccswap/main/assets/tui-dashboard.png" width="760" alt="ccswap dashboard: usage bars for every Claude Code, Codex, Antigravity and OpenCode account, with what auto-switch does next and the recent switches beside them"></p>
+<p align="center"><img src="https://raw.githubusercontent.com/errhythm/ccswap/main/assets/tui-dashboard.png" width="760" alt="ccswap dashboard: Claude Code, Codex, Antigravity, Grok and OpenCode accounts with their usage, and what auto-switch does next and the recent switches beside them"></p>
 
 ## What it does
 
@@ -86,8 +86,8 @@ Optional [five-hour window warming](docs/auto-switching.md#optional-five-hour-wi
 **Menu bar (macOS).** `ccswap menubar` puts every provider's usage one click away: switch or add accounts, pick a switch strategy, turn auto-switch on and change settings from the popover. Each account also shows its use plan (`use now`, `after 14:30`, `blocked until Dec 9 08:00`), the same label as the `use` row in `ccswap list`. Turn on **Launch at login** in Settings to start the menu bar automatically when you sign in. It needs the extra: `uv tool install --force "ccswap[menubar]"`. Prefer a plain text menu? Set `menubar.style` to `classic`.
 
 <p align="center">
-  <img src="https://raw.githubusercontent.com/errhythm/ccswap/main/assets/menubar-popover.png" width="360" alt="ccswap menu bar popover: Claude Code, Codex and Antigravity cards, each with a usage ring and a Switch button per account">
-  <img src="https://raw.githubusercontent.com/errhythm/ccswap/main/assets/menubar-popover-claude.png" width="360" alt="ccswap menu bar popover on the Claude Code tab: the active account's 5-hour and weekly usage, and a Switch account card with Best, Next available and Consume first strategies">
+  <img src="https://raw.githubusercontent.com/errhythm/ccswap/main/assets/menubar-popover.png" width="360" alt="ccswap menu bar popover: one row each for Claude Code, Codex, Antigravity, Grok and OpenCode, with the account in use, and a usage ring for every provider except Grok">
+  <img src="https://raw.githubusercontent.com/errhythm/ccswap/main/assets/menubar-popover-claude.png" width="360" alt="ccswap menu bar popover on the Claude Code tab: the active account, its auto-switch toggle, 5-hour and weekly usage, and a Switch account card with Best, Next available and Consume first strategies">
 </p>
 
 **Quota in T3 Code.** `ccswap hub install` runs a small read-only server at login that speaks CLIProxyAPI's management API. In T3 Code, add a CLIProxyAPI hub with the URL `http://127.0.0.1:8317` and the key from `ccswap hub key`, and every ccswap account shows its quota there. No token leaves ccswap. [T3 Code hub](docs/hub.md)
